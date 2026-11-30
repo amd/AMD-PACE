@@ -34,6 +34,43 @@ from metrics import (
     FirstTokenTimerStreamer,
     SystemMonitor,
 )
+from benchmark_llm_offline import VLLMOfflineFramework
+
+
+class TestVLLMOfflineFramework(TestCase):
+    def test_sampling_configuration_matches_generation_args(self):
+        for do_sample, seed, expected_temperature in (
+            (False, 0, 0.0),
+            (False, 42, 0.0),
+            (True, 0, 0.7),
+        ):
+            with self.subTest(do_sample=do_sample, seed=seed):
+                vllm = mock.Mock()
+                with mock.patch.dict("sys.modules", {"vllm": vllm}), mock.patch(
+                    "benchmark_llm_offline.torch.rand"
+                ) as random_temperature:
+                    random_temperature.return_value.item.return_value = 0.7
+                    framework = VLLMOfflineFramework(
+                        ModelArgs(model_name="test-model", dtype=torch.float32),
+                        GenerationArgs(
+                            input_tokens=16,
+                            output_tokens=8,
+                            batch_size=1,
+                            kv_cache_type="DYNAMIC",
+                            do_sample=do_sample,
+                            manual_seed=seed,
+                        ),
+                        TokenArgs(),
+                    )
+
+                self.assertEqual(vllm.LLM.call_args.kwargs["seed"], seed)
+                self.assertEqual(
+                    vllm.SamplingParams.call_args.kwargs["temperature"],
+                    expected_temperature,
+                )
+                self.assertIs(framework.sampling_params, vllm.SamplingParams.return_value)
+                if not do_sample:
+                    random_temperature.assert_not_called()
 
 
 @suppress_logging_cls()
