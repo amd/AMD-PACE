@@ -46,9 +46,12 @@ class TestVLLMOfflineFramework(TestCase):
         ):
             with self.subTest(do_sample=do_sample, seed=seed):
                 vllm = mock.Mock()
-                with mock.patch.dict("sys.modules", {"vllm": vllm}), mock.patch(
-                    "benchmark_llm_offline.torch.rand"
-                ) as random_temperature:
+                with (
+                    mock.patch.dict("sys.modules", {"vllm": vllm}),
+                    mock.patch(
+                        "benchmark_llm_offline.torch.rand"
+                    ) as random_temperature,
+                ):
                     random_temperature.return_value.item.return_value = 0.7
                     framework = VLLMOfflineFramework(
                         ModelArgs(model_name="test-model", dtype=torch.float32),
@@ -68,7 +71,9 @@ class TestVLLMOfflineFramework(TestCase):
                     vllm.SamplingParams.call_args.kwargs["temperature"],
                     expected_temperature,
                 )
-                self.assertIs(framework.sampling_params, vllm.SamplingParams.return_value)
+                self.assertIs(
+                    framework.sampling_params, vllm.SamplingParams.return_value
+                )
                 if not do_sample:
                     random_temperature.assert_not_called()
 
