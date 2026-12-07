@@ -244,7 +244,9 @@ class VLLMOfflineFramework(BenchmarkOfflineFramework):
         llm_kwargs = {
             "dtype": model_args.dtype,
             "seed": (
-                generation_args.manual_seed if generation_args.manual_seed else 1
+                generation_args.manual_seed
+                if generation_args.manual_seed is not None
+                else 1
             ),  # New vLLM (V1) sets default seed to 1 but cannot pass None
             "enable_prefix_caching": False,
             "disable_log_stats": not token_args.time_to_first_token,
@@ -263,8 +265,8 @@ class VLLMOfflineFramework(BenchmarkOfflineFramework):
             "min_tokens": generation_args.output_tokens,
             "temperature": (
                 0.0
-                if speculative_config is not None
-                else (torch.rand(1).item() if generation_args.do_sample else 1.0)
+                if speculative_config is not None or not generation_args.do_sample
+                else torch.rand(1).item()
             ),
         }
 
