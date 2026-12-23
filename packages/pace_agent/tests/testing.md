@@ -59,14 +59,15 @@ For a per-op parity + timing view across all registered ops, use the bench CLI (
 [benchmark-methodology.md](../docs/benchmark-methodology.md)):
 
 ```bash
-pace-agent tools --list       # which ops expose a real optimized candidate vs "=naive"
-pace-agent bench tools        # per-op naive-vs-optimized timing + parity
+pace-agent bench --list       # which ops expose a real optimized candidate vs "=naive"
+pace-agent bench              # per-op naive-vs-optimized timing + parity
 ```
 
-## End-to-end optimize loop
+## End-to-end replay loop
 
-Both record a tape with an offline `StubLLM`, then run the real `record -> optimize` loop
-over it — no browser, no live LLM — asserting the loop is valid, parity holds, and every
+Both record a tape with an offline `StubLLM`, then run the real record -> replay loop over it
+(`optimize()`, what `pace-agent replay --scope tools` runs) — no browser, no live LLM —
+asserting the loop is valid, parity holds, and every
 op whose optimized tier is genuinely available is covered:
 
 - `tests/test_e2e_optimize.py` — the deterministic `agent_ops` fixture (synthetic op checklist).
@@ -74,6 +75,8 @@ op whose optimized tier is genuinely available is covered:
   their work (`large_corpus_rag` → `embed`/`dedup`, `customer_support` → `dedup`,
   `tool_agent` → `json_deserialize`/`regex_extract`). Needs the `langgraph` runtime and
   **skips cleanly** without it.
+- `tests/test_sandbox.py` — sandbox ops, `recorded_executor`, and the sandbox re-run behind
+  `pace-agent replay --scope sandbox` (no nsjail needed: the executors are test doubles).
 
 ```bash
 python -m unittest tests.test_e2e_optimize tests.test_e2e_agent_optimize
@@ -170,7 +173,7 @@ lazily, so it is only needed when a Claude route is actually used.
 | Timing / "optimized is faster" | machine-sensitive | `PACE_AGENT_PERF_ASSERT=1` |
 | Browser + WebVoyager agent | need real Chrome + `chromedriver` | [browser-setup.md](../docs/browser-setup.md) |
 | Live-LLM WebVoyager E2E | opt-in; needs real API calls + a reachable model + a browser | `PACE_AGENT_LIVE_LLM=1` |
-| Real-agent E2E optimize | needs `langgraph` | `pip install -e .` (runtime dep) |
+| Real-agent E2E replay | needs `langgraph` | `pip install -e .` (runtime dep) |
 | Telemetry | need CPU perf counters / uProf | lower `perf_event_paranoid`; install uProf |
 | Library-backed optimized tiers | optional accelerator absent | `pip install -e .[fast]` |
 

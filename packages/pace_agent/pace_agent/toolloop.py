@@ -108,6 +108,8 @@ def run_tool_loop(
     final_prompt : optional user nudge appended before the forced final answer.
     on_event : optional ``callable(event: dict)`` called for each tool result.
     """
+    from pace_agent.tracing.session import traced_tool
+
     messages = list(messages)
     events = []
     for _turn in range(max_turns):
@@ -117,7 +119,16 @@ def run_tool_loop(
             return (msg.get("content") or ""), messages, events
         messages.append(assistant_message(msg))
         for call in calls:
-            output = dispatch(call["name"], call.get("arguments") or "{}")
+            arguments = call.get("arguments") or "{}"
+            output = traced_tool(
+                call["name"],
+                arguments,
+                lambda: dispatch(
+                    call["name"], arguments
+                ),  # noqa: B023 - called right away
+                llm=llm,
+                tool_call_id=call.get("id"),
+            )
             event = {
                 "id": call.get("id"),
                 "name": call["name"],

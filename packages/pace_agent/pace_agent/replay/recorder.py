@@ -19,12 +19,26 @@ class Recorder:
         ctx = ctx if ctx is not None else CaptureContext()
         tools = ctx.tool_calls
 
+        from pace_agent.tracing.session import carry_tracing, traced_tool
+
+        within_run = carry_tracing()  # ops dispatched from the agent's worker threads
+
         def hook(op, tier, args, kw):
-            t = time.perf_counter()
-            with shims.tagged(op.bucket):  # suppress shim double-count inside ops
-                out = op.dispatch("naive", *args, **kw)
-            dt = time.perf_counter() - t
-            tools.append(ToolCall(op.name, op.bucket, op.io_pattern, args, kw, out, dt))
+            timing = {}
+
+            def run():
+                t = time.perf_counter()
+                with shims.tagged(op.bucket):  # suppress shim double-count inside ops
+                    out = op.dispatch("naive", *args, **kw)
+                timing["dt"] = time.perf_counter() - t
+                return out
+
+            out = within_run(
+                lambda: traced_tool(op.name, {"args": list(args), "kw": kw}, run, op=op)
+            )
+            tools.append(
+                ToolCall(op.name, op.bucket, op.io_pattern, args, kw, out, timing["dt"])
+            )
             beat(f"tool {op.name} returned")
             return out
 
@@ -39,9 +53,14 @@ class Recorder:
             finally:
                 set_tool_hook(None)
         e2e = time.perf_counter() - t0
+        if ctx.sandbox_seconds and isinstance(result, dict):
+            # what a replay that serves the recorded sandbox outputs keeps as their time
+            result.setdefault("sandbox_seconds", dict(ctx.sandbox_seconds))
         shim_buckets = {k: v for k, v in ctx.shim_totals.items() if k != "model"}
         metrics = dict(llm.metrics()) if hasattr(llm, "metrics") else {}
         metrics.update(nodes_traversed=ctx.node_count(), tool_calls=len(tools))
+        requests_for = getattr(llm, "requests_for", None)
+        requests = (requests_for(tape) if callable(requests_for) else None) or []
         return Trajectory(
             tools=tools,
             llm_tape=tape,
@@ -56,6 +75,7 @@ class Recorder:
                 "replay_mode": "deterministic",
                 "identity": _identity(agent_path),
             },
+            llm_requests=requests,
         )
 
 

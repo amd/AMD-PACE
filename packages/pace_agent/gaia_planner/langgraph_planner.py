@@ -8,7 +8,7 @@
 
 ``LangGraphGaiaPlanner`` is a drop-in alternative to the hand-rolled loop in
 :class:`gaia_planner.planner.GaiaPlanner`, expressed as an explicit LangGraph
-``StateGraph`` (the same style as ``pace_agent.examples.webvoyager``). It subclasses
+``StateGraph`` (the same style as ``pace_agent.benchmarks.webvoyager``). It subclasses
 ``GaiaPlanner`` and reuses *all* of its behavior — the tool schemas, tool dispatch
 (``_call_tool``), the FINAL-ANSWER acceptance / placeholder / empty nudges, the
 context-budget trimming, and the ``PlannerRunResult`` shape — so runs recorded and

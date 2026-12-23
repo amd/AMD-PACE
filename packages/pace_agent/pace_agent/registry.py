@@ -50,6 +50,10 @@ class PaceAgentTool:
     bucket = ""
     io_pattern = False
     side_effect_free = True  # pure, re-runnable CPU compute (see ImplementationInfo)
+    sandbox = False  # runs code in a sandbox: re-run only by a sandbox replay
+    workspace = (
+        False  # fills the sandbox workspace (a download): re-run, unchecked, with it
+    )
 
     def naive(self, *args, **kw):
         raise NotImplementedError
@@ -153,17 +157,52 @@ def register_tool(name, bucket, io_pattern=False):
     return deco
 
 
-def op(name, bucket="custom", io_pattern=False, side_effect_free=True):
+SANDBOX = "sandbox"  # the bucket of every sandbox op
+
+
+def op(
+    name,
+    bucket="custom",
+    io_pattern=False,
+    side_effect_free=True,
+    sandbox=False,
+    kind=None,
+):
     """Decorator: register a plain function as a replayable PaceAgentTool without subclassing.
 
     Calls to the returned wrapper route through the (context-scoped) registry hook, so the
     recorder captures inputs/outputs and the player can dispatch tiers / replay it. The
     wrapped function is the ``naive`` tier; provider candidates can be added later.
 
-    The op MUST be pure and re-runnable: replay re-executes it to time it. If your function
-    has side effects, pass ``side_effect_free=False`` so replay reuses the recorded output
+    ``kind`` is the tool kind of :mod:`pace_agent.bench.tool_kinds`. ``pure`` (the default)
+    MUST be pure and re-runnable: replay re-executes it to time it. ``network`` (a function
+    with side effects; also ``side_effect_free=False``) has replay reuse the recorded output
     instead of re-running it.
+
+    ``sandbox`` (also ``sandbox=True``) is a function that runs code in a sandbox (a Python
+    sandbox, nsjail, a code interpreter). It implies bucket ``sandbox``: the profile
+    attributes its time to the sandbox, and a replay reuses the recorded output and time
+    unless it runs the sandbox again (see :mod:`pace_agent.sandbox`), which re-executes the
+    recorded call. Its inputs and output must be serializable, like any op's.
+
+    ``workspace`` is a network call that fills the sandbox workspace (a download the sandbox
+    code then reads). A replay serves its recorded output, and a sandbox replay runs it again
+    to restore the workspace the sandbox calls read, without checking its output.
     """
+    workspace = False
+    if kind is not None:
+        from pace_agent.bench.tool_kinds import (
+            PURE,
+            SANDBOX as SANDBOX_KIND,
+            WORKSPACE,
+            check_kind,
+        )
+
+        check_kind(kind, f"op {name!r}")
+        sandbox, side_effect_free = kind == SANDBOX_KIND, kind == PURE
+        workspace = kind == WORKSPACE
+    if sandbox:
+        bucket, side_effect_free = SANDBOX, False
 
     def deco(fn):
         @register_tool(name, bucket, io_pattern)
@@ -172,6 +211,8 @@ def op(name, bucket="custom", io_pattern=False, side_effect_free=True):
                 return fn(*args, **kw)
 
         _Op.side_effect_free = side_effect_free
+        _Op.sandbox = sandbox
+        _Op.workspace = workspace
         tool = TOOLS[name]
 
         @functools.wraps(fn)
@@ -189,6 +230,11 @@ def get_tool(name):
         return TOOLS[name]
     except KeyError:
         raise KeyError(f"unknown tool '{name}'; known: {sorted(TOOLS)}") from None
+
+
+def call_op(name, *args, **kw):
+    """Call the registered op ``name`` as an agent does: recorded live, replayed by replay."""
+    return get_tool(name).run("naive", *args, **kw)
 
 
 def list_tools():

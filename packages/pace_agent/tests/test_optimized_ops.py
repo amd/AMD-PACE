@@ -184,6 +184,33 @@ class TestLibOptimized(unittest.TestCase):
                 setattr(_ser, flag, saved)
 
 
+class TestHtmlParseTemplate(unittest.TestCase):
+    """<template> content is not rendered page text: the naive reference and the lexbor
+    candidate must both skip it, so the candidate's parity is not an artefact of the page.
+    """
+
+    PAGE = (
+        "<html><body><p>visible</p>"
+        "<template><div>hidden <b>fragment</b></div></template>"
+        "<template><template><i>nested</i></template>deep</template>"
+        "<span>tail</span></body></html>"
+    )
+
+    def test_naive_skips_template_content(self):
+        out = get_tool("html_parse").dispatch("naive", self.PAGE)
+        self.assertEqual(" ".join(out.split()), "visible tail")
+
+    def test_candidates_agree_on_template_pages(self):
+        op = get_tool("html_parse")
+        with warnings.catch_warnings():
+            _quiet()
+            self.assertTrue(op.parity((self.PAGE,), {}), "naive and candidate disagree")
+
+    def test_text_after_a_closed_template_is_kept(self):
+        out = get_tool("html_parse").dispatch("naive", "<template>x</template>after")
+        self.assertEqual(out, "after")
+
+
 class TestOptimizedSpeed(unittest.TestCase):
     """Timing-sensitive; opt-in via PACE_AGENT_PERF_ASSERT=1 (skipped by default)."""
 

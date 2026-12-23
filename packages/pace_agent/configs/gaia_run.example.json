@@ -1,14 +1,18 @@
 {
   "workload": "gaia",
-  "impl": "pace_agent.examples.run_gaia",
+  "impl": "pace",
   "parallel": 1,
+  "num_runs": 1,
   "out": "pace-agent-gaia",
+  "scoring": {"gold_key": "expected"},
   "llm": {
-    "endpoint": "${OPENAI_BASE_URL}",
-    "model": "${OPENAI_MODEL}",
-    "api_key_env": "OPENAI_API_KEY"
+    "endpoint": "${LLM_GATEWAY_BASE_URL:-${OPENAI_BASE_URL}}",
+    "model": "${LLM_GATEWAY_MODEL:-${OPENAI_MODEL}}",
+    "api_key_env": ["LLM_GATEWAY_KEY", "OPENAI_API_KEY"],
+    "subscription_header": {"LLM_GATEWAY_KEY": "Ocp-Apim-Subscription-Key"},
+    "max_tokens": 4096
   },
-  "gaia": {
+  "benchmark": {
     "engine": "langgraph",
     "huggingface": true,
     "level": 1,

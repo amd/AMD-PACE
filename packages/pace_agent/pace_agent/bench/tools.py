@@ -7,7 +7,7 @@
 from pace_agent.registry import SkipTool, list_tools
 from pace_agent.stats import measure, speedup_ci, summarize
 
-# Built-in default sizes for `pace-agent bench tools` when no --config is given.
+# Built-in default sizes for `pace-agent bench` when no --config is given.
 # The same values ship as configs/bench_tools.json for users to copy and tweak.
 DEFAULT_TOOLS = {
     "embed": {"n": 512, "dim": 256, "toklen": 32},

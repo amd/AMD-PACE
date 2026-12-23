@@ -1,0 +1,6 @@
+# OpenTelemetry tracing: OTLP export, the OTLP JSON span file and the DuckDB tables derived
+# from it. Installed via the 'otel' extra: `pip install pace-agent[otel]`.
+duckdb>=1.1.0
+opentelemetry-api>=1.27.0
+opentelemetry-sdk>=1.27.0
+opentelemetry-exporter-otlp-proto-http>=1.27.0

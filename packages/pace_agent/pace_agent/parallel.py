@@ -106,7 +106,7 @@ def _pool_round(fn, work, workers, cores_per_worker, out, cpus):
     return settled, died
 
 
-def run_parallel(fn, items, workers=1, cores_per_worker=2):
+def run_parallel(fn, items, workers=1, cores_per_worker=1):
     """Run `fn(item)` for each item, returning results in input order.
 
     workers<=1 -> sequential, in-process (no pickling; default, backwards-compatible).

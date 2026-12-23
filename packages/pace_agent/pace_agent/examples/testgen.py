@@ -25,15 +25,18 @@ pass/fail/errors — that's the feedback signal. `improve` feeds those results
 always runs at least one improve round and keeps looping while tests fail (up to
 `_MAX_ROUNDS`), so the looped nodes accumulate several samples (real median/p95/p99).
 
-Replay-safe: the only non-determinism is the LLM calls (captured in the tape);
-test execution is deterministic, so the recorded trajectory.msgpack replays exactly
-and the control flow (how many refine rounds) reproduces.
+Replay-safe: the LLM calls are captured in the tape, and running the generated tests is
+the sandbox op `run_generated_tests`: a replay reuses its recorded results and time, so
+the recorded trajectory.msgpack replays exactly and the control flow (how many refine
+rounds) reproduces.
 """
 
 import ast
 import re
 import time
 from typing import TypedDict
+
+from pace_agent.registry import op
 
 NAME = "testgen"
 KIND = "showcase"
@@ -78,6 +81,7 @@ def _step(state, node, **fields):
     return {"per_step": state.get("per_step", []) + [entry]}
 
 
+@op("run_generated_tests", sandbox=True)
 def _run_tests(source, module, fn_name):
     """Execute each test in `module` against the function defined in `source`."""
     ns = {}

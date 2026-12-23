@@ -5,5 +5,6 @@
 # ******************************************************************************
 
 from pace_agent.llm.client import LLMClient
+from pace_agent.llm.openai_compat import as_openai_client
 
-__all__ = ["LLMClient"]
+__all__ = ["LLMClient", "as_openai_client"]

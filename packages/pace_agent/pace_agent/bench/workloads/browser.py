@@ -4,10 +4,13 @@
 # Portions of this file consist of AI-generated content
 # *******************************************************************************
 
+import contextlib
 import glob
 import os
 import shutil
 import sys
+
+from pace_agent.errors import BrowserUnavailable as _BrowserUnavailable
 
 # pace observe: ONE execute_script that also STAMPS each element with a stable data-pace-agent-idx.
 # Actions later resolve elements by that id (not by re-querying position), so a DOM mutation
@@ -29,8 +32,13 @@ _STAMP_JS = """
 """
 
 
-class BrowserUnavailable(RuntimeError):
-    pass
+class BrowserUnavailable(_BrowserUnavailable, RuntimeError):
+    """Browser could not be started or used.
+
+    Subclasses the canonical :class:`pace_agent.errors.BrowserUnavailable` (``PaceAgentError``,
+    exit code 3) so a missing/broken browser aborts a benchmark suite with the right exit code,
+    while staying a ``RuntimeError`` for existing callers that catch it as one.
+    """
 
 
 def _chrome_binary():
@@ -122,6 +130,11 @@ class SeleniumBrowser:
         try:
             self.driver = webdriver.Chrome(options=opts, service=service)
         except Exception as e:
+            # Chrome never launched: drop the per-instance profile we just created so a
+            # repeated failure (e.g. one per benchmark task) can't leak a /tmp dir each time.
+            if self._profile:
+                shutil.rmtree(self._profile, ignore_errors=True)
+                self._profile = None
             raise BrowserUnavailable(
                 f"could not start chrome: {str(e)[:160]} (see docs/browser-setup.md)"
             )
@@ -311,6 +324,13 @@ class SeleniumBrowser:
         self.driver.back()
         self.await_ready()
 
+    def wait(self, seconds):
+        """The agent's ``Wait`` action: give the page time to change. A replay's browser
+        stand-in overrides this to skip the delay."""
+        import time
+
+        time.sleep(seconds)
+
     def read_text(self, limit=4000):
         return (self.driver.execute_script("return document.body.innerText") or "")[
             :limit
@@ -455,3 +475,67 @@ class SeleniumBrowser:
             import shutil
 
             shutil.rmtree(self._profile, ignore_errors=True)
+
+
+_BROWSER_FACTORY = None
+
+
+def open_browser(headless=True):
+    """The browser an agent drives: a live ``SeleniumBrowser``, unless a replay has installed a
+    stand-in with ``browser_override`` (the end-to-end browser replay serves recorded pages).
+    """
+    if _BROWSER_FACTORY is not None:
+        return _BROWSER_FACTORY(headless=headless)
+    return SeleniumBrowser(headless=headless)
+
+
+def offline_replay_active():
+    """True while ``browser_override`` is installed, i.e. inside the end-to-end browser replay.
+    Agents use it to skip tools that would touch the live world (network, sandbox)."""
+    return _BROWSER_FACTORY is not None
+
+
+_REPLAY_TOOL_OUTPUTS = None
+_REPLAY_TOOL_SECONDS = None
+
+
+@contextlib.contextmanager
+def replay_tool_outputs(outputs, seconds=None):
+    """Install ``{tool_call_id: recorded output}`` for the replay: an agent that skips a live
+    tool returns the output recorded for that call, so the agent sees what it saw live and
+    takes the same next step (the recorded model responses are fixed to that step).
+    ``seconds`` holds ``{tool_call_id: recorded duration}`` for the calls whose time the
+    replay keeps (the sandbox calls)."""
+    global _REPLAY_TOOL_OUTPUTS, _REPLAY_TOOL_SECONDS
+    prev = _REPLAY_TOOL_OUTPUTS, _REPLAY_TOOL_SECONDS
+    _REPLAY_TOOL_OUTPUTS, _REPLAY_TOOL_SECONDS = dict(outputs), dict(seconds or {})
+    try:
+        yield
+    finally:
+        _REPLAY_TOOL_OUTPUTS, _REPLAY_TOOL_SECONDS = prev
+
+
+def recorded_tool_output(tool_call_id):
+    """The output recorded for ``tool_call_id`` in the replayed run, or None."""
+    if _REPLAY_TOOL_OUTPUTS is None or not tool_call_id:
+        return None
+    return _REPLAY_TOOL_OUTPUTS.get(tool_call_id)
+
+
+def recorded_tool_seconds(tool_call_id):
+    """The duration recorded for ``tool_call_id`` in the replayed run, or 0.0."""
+    if _REPLAY_TOOL_SECONDS is None or not tool_call_id:
+        return 0.0
+    return float(_REPLAY_TOOL_SECONDS.get(tool_call_id) or 0.0)
+
+
+@contextlib.contextmanager
+def browser_override(factory):
+    """Make ``open_browser`` return ``factory(headless=...)`` for the duration of the block.
+    Process-wide: parallel replays run in separate worker processes, never threads."""
+    global _BROWSER_FACTORY
+    prev, _BROWSER_FACTORY = _BROWSER_FACTORY, factory
+    try:
+        yield
+    finally:
+        _BROWSER_FACTORY = prev

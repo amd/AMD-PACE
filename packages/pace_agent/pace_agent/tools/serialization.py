@@ -21,7 +21,12 @@ except ImportError:  # pragma: no cover
     _HAS_ORJSON = False
 
 try:
-    from selectolax.parser import HTMLParser as _SelectolaxParser  # lexbor-backed HTML
+    # selectolax >= 1.0 removed the Modest backend that `selectolax.parser` imports, so use
+    # the lexbor backend it recommends (same API); fall back to `parser` on older releases.
+    try:
+        from selectolax.lexbor import LexborHTMLParser as _SelectolaxParser
+    except ImportError:  # pragma: no cover
+        from selectolax.parser import HTMLParser as _SelectolaxParser
 
     _HAS_SELECTOLAX = True
 except ImportError:  # pragma: no cover
@@ -101,11 +106,26 @@ class PaceAgentTokenize(PaceAgentTool):
 
 
 class _Text(HTMLParser):
+    """Visible-text extraction. Like a browser's rendered text, the content of
+    <template> is inert (it is a document fragment, not part of the page), so it
+    is skipped; the lexbor-backed candidate already drops it."""
+
     def __init__(self):
         super().__init__()
         self.out = []
+        self._template_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "template":
+            self._template_depth += 1
+
+    def handle_endtag(self, tag):
+        if tag == "template" and self._template_depth:
+            self._template_depth -= 1
 
     def handle_data(self, d):
+        if self._template_depth:
+            return
         d = d.strip()
         if d:
             self.out.append(d)

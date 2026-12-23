@@ -124,6 +124,22 @@ execute_code = make_langchain_tool()   # drop-in LangChain Tool
 
 See [`pace_agent.examples.nsjail_langgraph_example`](../pace_agent/examples/nsjail_langgraph_example.py) for the full ReAct graph.
 
+### Recording executions in a PACE Agent profile
+
+Wrap the executor an adapter calls with `recorded_executor`: every execution is then a PACE Agent
+sandbox call, recorded with its request and result. A replay hands the agent the recorded result,
+and `pace-agent replay --scope sandbox` runs the recorded code again (see
+[pace-agent-commands.md](pace-agent-commands.md#sandbox-calls)). `nsjail_agent` itself does not
+depend on PACE Agent.
+
+```python
+from nsjail_agent.local_executor import make_executor
+from nsjail_agent.tool_adapter import make_langchain_tool
+from pace_agent.sandbox import recorded_executor
+
+execute_code = make_langchain_tool(recorded_executor(make_executor()))
+```
+
 ### OpenAI function calling
 
 ```python

@@ -4,77 +4,34 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
-"""Run gaia-planner GAIA tasks with PACE Agent WebVoyager and parallel workers.
+"""Run GAIA tasks through ``pace-agent profile``.
 
-This is the PACE Agent-side integration point: it reuses gaia-planner's own CLI (adapters,
-nsjail mounts, task loading, scoring) *unchanged* and only
+Planner LLM turns and in-process WebVoyager share the profile ``LLMClient``, so
+trajectories and traces are recorded the same way as other profile agents.
 
-  1. uses gaia-planner's native OpenAI-compatible client (same as ``gaia-planner`` CLI),
-  2. serves ``browse_web`` with PACE Agent's own in-process LangGraph WebVoyager
-     (``pace_agent.examples.webvoyager``) instead of shelling out to an external
-     ``WebVoyager/run.py`` — so ``--webvoyager-root`` and an external checkout are no longer
-     needed. Set ``GAIA_USE_EXTERNAL_WEBVOYAGER=1`` to restore the subprocess behavior, and
-  3. optionally fans selected tasks across N processes (``parallel`` / ``workers`` in
-     ``--config``) with a shared work queue.
+Usage::
 
-gaia-planner is left completely untouched; the wiring lives here via lightweight
-monkeypatching of a few module-level helpers.
+    pace-agent profile --benchmark gaia --config packages/pace_agent/configs/gaia_run.example.json
 
-Usage (same arguments as ``python -m gaia_planner.cli``, plus PACE Agent ``--config``)::
-
-    export LLM_GATEWAY_KEY=...  LLM_GATEWAY_BASE_URL=https://.../v1  LLM_GATEWAY_MODEL=gpt-4o
-
-    # Local sample tasks (config + attachments under configs/ and examples/fixtures/gaia/):
-    python -m pace_agent.examples.run_gaia \
-        packages/pace_agent/configs/gaia_sample_tasks.json --task-id gaia_015 \
-        --model "$LLM_GATEWAY_MODEL" --base-url "$LLM_GATEWAY_BASE_URL" --api-key "$LLM_GATEWAY_KEY"
-
-    # PACE Agent run config (workers/engine/HF selection/LLM endpoint/task_id) — see
-    # packages/pace_agent/configs/gaia_run.example.json. Worker count is config-only
-    # (``parallel`` or ``workers``); CLI ``--workers`` is rejected:
+    # Same path via this module (delegates to profile):
     python -m pace_agent.examples.run_gaia --config packages/pace_agent/configs/gaia_run.example.json
 
-    # Official GAIA dataset from HuggingFace (gated: accept its terms on the Hub and set
-    # HF_TOKEN). --level implies --huggingface; --max-tasks caps how many run. Attachments
-    # are pulled from the HuggingFace cache, so no local task/attachment files are needed:
-    export HF_TOKEN=hf_...
-    python -m pace_agent.examples.run_gaia \
-        --level 1 --split validation --max-tasks 5 \
-        --model "$LLM_GATEWAY_MODEL" --base-url "$LLM_GATEWAY_BASE_URL" --api-key "$LLM_GATEWAY_KEY"
-
-Per-task PACE Agent ``result.json`` summaries are written under ``$PACE_AGENT_GAIA_OUT`` (default
-``pace-agent-gaia/<timestamp>/``), one directory per task id. The GAIA answers/scores still land
-in gaia-planner's own ``--output-dir`` exactly as before.
-
-Parallelism: set ``"parallel": N`` (or ``"workers": N``) in the PACE Agent run config to fan the
-selected tasks across N isolated processes fed by ONE shared work queue. Each worker loads
-the dataset and builds its own client/browser/sandbox state once, then pulls the next task
-off the queue as soon as it is free — so the workers stay busy end-to-end and finish at
-roughly the same time (dynamic load balancing). Each task still runs in exactly one worker
-(keyed by a unique id). A single gateway preflight runs up front, and per-task summaries
-plus a merged ``results.jsonl``/``summary.json`` are written just like the sequential run.
-
-A single task (or an explicit list) can be selected in the same config via ``gaia.task_id``
-or ``gaia.task_ids`` — see ``gaia_run.example.json``.
-
-No-tools mode: pass ``--no-tools`` (or set ``GAIA_NO_TOOLS=1``) to hide every tool from the
-model so it answers each question directly from its own knowledge — no ``tools`` schema and no
-``tool_choice="auto"`` is ever sent. This also lets models whose deployment lacks tool-calling
-config (which otherwise 400 on ``"auto" tool choice requires --enable-auto-tool-choice``) run
-GAIA. The planner's ``CLOSED_BOOK_PROMPT`` is used (including inlined attachment text), and the
-langgraph verify-by-execution gate is turned off automatically.
+Without ``--config``, the usual gaia-planner flags are translated into a profile run.
+Set ``PACE_AGENT_GAIA_LEGACY=1`` to restore the previous runner (OpenAI SDK client and
+the shared-queue worker pool). See docs/gaia-planner.md.
 """
 
 from __future__ import annotations
 
 import contextvars
+import functools
 import json
 import os
-import re
 import sys
 import time
 from pathlib import Path
 
+from pace_agent.benchmarks.gaia.web import InProcessWebVoyager
 from pace_agent.harness import (
     count_tool_failures as _count_tool_failures,
     preflight_chat_gateway as _preflight_gateway,
@@ -83,36 +40,13 @@ from pace_agent.harness import (
 )
 
 # Shared between the patched _build_client (OpenAI client + optional PACE Agent LLMClient for
-# in-process WebVoyager) and the WebVoyager adapter. Reset at the start of every main() call.
+# in-process WebVoyager) and the browse_web tool. Reset at the start of every main() call.
 _STATE: dict[str, object] = {}
 
 # Set in a parallel worker process (see :func:`_worker_loop`) to the shared task-id queue.
 # When present, :func:`main` installs a selector that drains it, so gaia's own task loop pulls
 # the next task dynamically instead of running a fixed, pre-assigned shard.
 _WORKER_TASK_QUEUE = None
-
-
-_TRANSIENT_BROWSER_SIGNS = (
-    "invalidsessionid",
-    "session deleted",
-    "invalid session id",
-    "disconnected",
-    "chrome not reachable",
-    "err_connection",
-    "err_timed_out",
-    "err_name_not_resolved",
-    "err_internet_disconnected",
-    "connection_timed_out",
-    "renderer",
-)
-
-
-def _is_transient_browser_error(exc: BaseException) -> bool:
-    """True for Selenium/Chrome crashes that a fresh browser session can recover from
-    (session lost, renderer gone, transient network) — as opposed to a gateway/LLM 400,
-    which retrying would only repeat."""
-    blob = f"{type(exc).__name__} {exc}".lower()
-    return any(sign in blob for sign in _TRANSIENT_BROWSER_SIGNS)
 
 
 def _make_llm_client(*, model: str, base_url: str, api_key: str):
@@ -420,84 +354,6 @@ def _attributed_call_tool(original_call_tool):
     return _call_tool
 
 
-class _PaceAgentWebVoyagerAdapter:
-    """Serve ``browse_web`` with PACE Agent's in-process LangGraph WebVoyager
-    (``pace_agent.examples.webvoyager``) instead of shelling out to an external ``WebVoyager/run.py``.
-
-    Drives an in-process ``SeleniumBrowser`` via a dedicated PACE Agent ``LLMClient`` stored in
-    ``_STATE["llm"]`` (the planner uses a separate OpenAI SDK client). Constructed by
-    gaia-planner's CLI with a ``WebVoyagerConfig``; only ``max_iterations`` is honored
-    (headless text-only browser).
-    """
-
-    def __init__(self, config: object) -> None:
-        self.config = config
-
-    def call(self, goal: str, start_url: str = "https://duckduckgo.com/") -> str:
-        import json as _json
-
-        llm = _STATE.get("llm")
-        if llm is None:
-            return _json.dumps(
-                {
-                    "status": "error",
-                    "answer": None,
-                    "error": "PACE Agent LLM client not initialized for WebVoyager",
-                }
-            )
-        from pace_agent.examples import webvoyager as _wv
-
-        task = {
-            "query": goal,
-            "start_url": start_url or "https://duckduckgo.com/",
-            "max_iter": int(getattr(self.config, "max_iterations", 15) or 15),
-            "capture_snapshots": True,
-        }
-        ctx_obs = os.getenv("PACE_AGENT_WEBVOYAGER_MAX_CTX_OBS")
-        if ctx_obs:
-            task["max_context_obs"] = int(ctx_obs)
-        try:
-            max_seconds = float(os.getenv("PACE_AGENT_WEBVOYAGER_MAX_SECONDS", "180"))
-        except ValueError:
-            max_seconds = 180.0
-        if max_seconds > 0:
-            task["max_seconds"] = max_seconds
-        out = None
-        for attempt in range(2):
-            try:
-                out = _wv.run(llm, task)
-                break
-            except Exception as exc:  # noqa: BLE001 - must not crash the task
-                if attempt == 0 and _is_transient_browser_error(exc):
-                    continue
-                return _json.dumps(
-                    {
-                        "status": "error",
-                        "answer": None,
-                        "error": f"{type(exc).__name__}: {exc}",
-                    }
-                )
-        snaps = [
-            s.get("html")
-            for s in (out.get("per_step") or [])
-            if isinstance(s, dict) and s.get("html")
-        ]
-        if snaps:
-            _STATE.setdefault("snapshots", []).extend(snaps)
-        answer = out.get("answer")
-        return _json.dumps(
-            {
-                "status": "success" if out.get("reached_answer") else "failed",
-                "answer": answer,
-                "final_output": out.get("final_output"),
-                "iterations": out.get("iterations"),
-                "timed_out": out.get("timed_out", False),
-                "impl": "pace-agent-webvoyager",
-            },
-            ensure_ascii=False,
-        )
-
-
 def _strip_opts(argv: list[str], names: set[str]) -> list[str]:
     """Drop ``--name value`` and ``--name=value`` occurrences for each name in *names*."""
     out: list[str] = []
@@ -541,35 +397,9 @@ def _argv_has(argv: list[str], *flags: str) -> bool:
     return False
 
 
-_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-
-
-def _expand_env_refs(obj, missing: set[str]):
-    """Substitute ``${VAR}`` references in every string of a loaded config.
-
-    Lets a checked-in config name the endpoint/model/token it needs without carrying the
-    values (or a secret) itself. Unset names are collected rather than left in place, so the
-    caller can fail with the variable name instead of letting ``${VAR}`` reach the gateway.
-    """
-    if isinstance(obj, dict):
-        return {k: _expand_env_refs(v, missing) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_expand_env_refs(v, missing) for v in obj]
-    if isinstance(obj, str):
-
-        def _sub(m):
-            name = m.group(1)
-            val = os.getenv(name)
-            if val is None or val == "":
-                missing.add(name)
-                return m.group(0)
-            return val
-
-        return _ENV_REF.sub(_sub, obj)
-    return obj
-
-
-def _extract_pace_agent_config(argv: list[str]) -> tuple[dict | None, list[str]]:
+def _extract_pace_agent_config(
+    argv: list[str],
+) -> tuple[dict | None, list[str], str | None]:
     """Pull PACE Agent ``--config PATH`` (run knobs) out of *argv*; not a GAIA task JSON."""
     out: list[str] = []
     path: str | None = None
@@ -590,11 +420,13 @@ def _extract_pace_agent_config(argv: list[str]) -> tuple[dict | None, list[str]]
         out.append(a)
         i += 1
     if not path:
-        return None, out
+        return None, out, None
     with open(path, encoding="utf-8") as fh:
         cfg = json.load(fh)
     if not isinstance(cfg, dict):
         raise SystemExit(f"--config must be a JSON object: {path}")
+    from pace_agent.config import _expand_env_refs
+
     missing: set[str] = set()
     cfg = _expand_env_refs(cfg, missing)
     if missing:
@@ -603,7 +435,7 @@ def _extract_pace_agent_config(argv: list[str]) -> tuple[dict | None, list[str]]
             f"{path} references environment variable(s) that are unset or empty: {names}\n"
             "Export them, or replace the ${...} reference in the config with a literal value."
         )
-    return cfg, out
+    return cfg, out, path
 
 
 def _apply_pace_agent_config(
@@ -631,7 +463,10 @@ def _apply_pace_agent_config(
             "model": lb.get("model"),
             "api_key_env": lb.get("api_key_env"),
         }
-    gaia = cfg.get("gaia") if isinstance(cfg.get("gaia"), dict) else {}
+    # the benchmark block; older configs name it "gaia"
+    gaia = next(
+        (cfg[k] for k in ("benchmark", "gaia") if isinstance(cfg.get(k), dict)), {}
+    )
 
     sandbox = gaia.get("sandbox") if isinstance(gaia.get("sandbox"), dict) else None
     if sandbox is None and isinstance(cfg.get("sandbox"), dict):
@@ -1110,14 +945,162 @@ def _run_parallel(gcli, args, argv: list[str], workers: int) -> int:
     return exit_code
 
 
+def _flag_value(argv: list[str], flag: str) -> str | None:
+    for i, a in enumerate(argv):
+        if a == flag and i + 1 < len(argv):
+            return argv[i + 1]
+        prefix = flag + "="
+        if a.startswith(prefix):
+            return a[len(prefix) :]
+    return None
+
+
+_CLI_KEY_ENV = "PACE_AGENT_GAIA_API_KEY"
+
+
+def _api_key_env(api_key: str | None) -> list[str]:
+    """Env var(s) that hold ``api_key``; a key no variable holds is parked in one."""
+    names = ["LLM_GATEWAY_KEY", "OPENAI_API_KEY"]
+    if not api_key:
+        return names
+    for name in names:
+        if os.getenv(name) == api_key:
+            return [name]
+    os.environ[_CLI_KEY_ENV] = api_key
+    return [_CLI_KEY_ENV]
+
+
+def _run_via_profile(
+    cfg: dict | None, argv_list: list[str], cfg_path: str | None
+) -> int:
+    """Dispatch GAIA through ``pace-agent profile --benchmark gaia`` so traces match other agents."""
+    import tempfile
+    from argparse import Namespace
+
+    from pace_agent.cli import cmd_profile
+
+    if "--no-tools" in argv_list or os.getenv("GAIA_NO_TOOLS") == "1":
+        os.environ["GAIA_NO_TOOLS"] = "1"
+        os.environ.setdefault("GAIA_ENFORCE_VERIFY", "0")
+
+    cleanup = None
+    if cfg_path:
+        path = cfg_path
+        out = (
+            _flag_value(argv_list, "--output-dir")
+            or _flag_value(argv_list, "--out")
+            or (cfg or {}).get("out")
+            or os.getenv("PACE_AGENT_GAIA_OUT")
+        )
+        ignored = [
+            a
+            for a in argv_list
+            if a.startswith("--")
+            and a.split("=", 1)[0] not in ("--out", "--output-dir", "--no-tools")
+        ]
+        if ignored:
+            print(
+                f"[run_gaia] --config given; ignoring {' '.join(ignored)} "
+                "(set task selection and knobs in the config's benchmark block)",
+                file=sys.stderr,
+            )
+    else:
+        from pace_agent.gaia_planner import cli as gcli
+
+        argv = list(argv_list)
+        if not _argv_has(argv, "--engine"):
+            argv += ["--engine", "langgraph"]
+        args = gcli.parse_args(argv)
+        # profile copies this config into the run dir, so secrets travel through the
+        # environment and only their variable names are written
+        if args.hf_token:
+            os.environ["HF_TOKEN"] = args.hf_token
+        if args.local_api_key:
+            os.environ["GAIA_LOCAL_KEY"] = args.local_api_key
+        payload = {
+            "workload": "gaia",
+            "impl": "pace",
+            "num_runs": 1,
+            "scoring": {"gold_key": "expected"},
+            "llm": {
+                "endpoint": args.base_url,
+                "model": args.model,
+                "api_key_env": _api_key_env(args.api_key),
+                "subscription_header": {"LLM_GATEWAY_KEY": "Ocp-Apim-Subscription-Key"},
+                "max_tokens": 4096,
+            },
+            "benchmark": {
+                "engine": args.engine,
+                "huggingface": bool(args.huggingface or args.level != "all"),
+                "level": args.level,
+                "split": args.split,
+                "hf_config": args.hf_config,
+                "task_id": args.task_id,
+                "source": args.source,
+                "max_tasks": args.max_tasks,
+                "no_tools": bool(args.no_tools),
+                "max_turns": args.max_turns,
+                "web_max_iterations": args.web_max_iterations,
+                "allow_local_executor": args.allow_local_executor,
+                "video_model": args.video_model,
+                "image_model": args.image_model,
+                "audio_model": args.audio_model,
+                "local_base_url": args.local_base_url,
+                "video_max_frames": args.video_max_frames,
+                "video_max_height": args.video_max_height,
+                "video_download_timeout": args.video_download_timeout,
+                "audio_whisper_size": args.audio_whisper_size,
+                "audio_download_timeout": args.audio_download_timeout,
+                "sandbox_memory_mb": args.sandbox_memory_mb,
+                "sandbox_cpu_seconds": args.sandbox_cpu_seconds,
+                "sandbox_wall_seconds": args.sandbox_wall_seconds,
+            },
+        }
+        if args.task_file is not None:
+            payload["benchmark"]["task_file"] = str(args.task_file)
+        fd, path = tempfile.mkstemp(prefix="gaia_profile_", suffix=".json")
+        os.close(fd)
+        cleanup = path
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, default=str)
+        out = (
+            _flag_value(argv_list, "--output-dir")
+            or _flag_value(argv_list, "--out")
+            or os.getenv("PACE_AGENT_GAIA_OUT")
+        )
+
+    ns = Namespace(
+        benchmark="gaia",
+        agent=None,
+        config=path,
+        out=out,
+        query=None,
+        list=False,
+    )
+    try:
+        return cmd_profile(ns)
+    finally:
+        if cleanup:
+            try:
+                os.remove(cleanup)
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    _reject_cli_workers(argv_list)
+    cfg, argv_list, cfg_path = _extract_pace_agent_config(argv_list)
+    if os.getenv("PACE_AGENT_GAIA_LEGACY") == "1":
+        return _main_legacy(cfg, argv_list)
+    return _run_via_profile(cfg, argv_list, cfg_path)
+
+
+def _main_legacy(cfg: dict | None, argv_list: list[str]) -> int:
     from pace_agent.gaia_planner import GaiaPlanner, cli as gcli
 
     # Default this PACE Agent entry point to the LangGraph planner engine (the loop engine is
     # still available via an explicit `--engine loop` or config ``gaia.engine``).
-    argv_list = list(sys.argv[1:] if argv is None else argv)
-    _reject_cli_workers(argv_list)
-    cfg, argv_list = _extract_pace_agent_config(argv_list)
     # Worker count and task selection knobs come from --config (``parallel`` / ``workers``,
     # ``gaia.task_id`` / ``gaia.task_ids``). Remaining CLI flags still override config.
     argv_list, workers = _apply_pace_agent_config(cfg, argv_list)
@@ -1354,7 +1337,7 @@ def main(argv: list[str] | None = None) -> int:
     gcli._build_local_client = _build_local_client
     gcli._run_task = _run_task
     if not use_external_wv:
-        gcli.WebVoyagerAdapter = _PaceAgentWebVoyagerAdapter
+        gcli.WebVoyagerAdapter = functools.partial(InProcessWebVoyager, state=_STATE)
     status = None
     try:
         status = gcli.main(argv)

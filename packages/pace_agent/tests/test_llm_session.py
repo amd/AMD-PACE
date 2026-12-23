@@ -75,6 +75,36 @@ class TestClientSession(unittest.TestCase):
         self.assertEqual(len(calls), 4)
         self.assertTrue(all(call["tool_choice"] == "none" for call in calls))
 
+    def test_responses_omits_seed_and_keeps_temperature(self):
+        from pace_agent.llm.client import sampling
+
+        calls = []
+
+        class Responses:
+            def create(self, **kwargs):
+                calls.append(kwargs)
+                return SimpleNamespace(output_text="ok", output=[], usage=None, id="r")
+
+        responses = object.__new__(_ResponsesApi)
+        responses.client = SimpleNamespace(responses=Responses())
+        responses.model = "m"
+        responses.temperature = 0
+        responses.seed = 3
+        responses.max_tokens = 16
+        responses.extra_body = None
+        responses._send_temp = True
+
+        responses._create([{"role": "user", "content": "hello"}])
+        responses.call_stateful([{"role": "user", "content": "hello"}], None)
+        with sampling(seed=9, temperature=0.7):
+            responses._create([{"role": "user", "content": "hello"}])
+            responses.call_stateful([{"role": "user", "content": "again"}], "prev")
+
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all("seed" not in call for call in calls))
+        self.assertEqual([call["temperature"] for call in calls], [0, 0, 0.7, 0.7])
+        self.assertEqual(calls[3]["previous_response_id"], "prev")
+
 
 class TestAnthropicBackendSelection(unittest.TestCase):
     """Offline (no network / no `anthropic` install needed): the Claude routing gate and the
@@ -220,6 +250,39 @@ class TestAnthropicToolCalling(unittest.TestCase):
                 },
             ],
         )
+
+    def test_openai_image_blocks_become_anthropic_image_blocks(self):
+        """The GAIA vision/video adapters send OpenAI ``image_url`` parts."""
+        content = [
+            {"type": "text", "text": "what is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+            {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
+            {"type": "image", "source": {"type": "base64", "data": "WFla"}},
+        ]
+        _, convo = _AnthropicApi._split_tool_messages(
+            [{"role": "user", "content": content}]
+        )
+        self.assertEqual(
+            convo[0]["content"],
+            [
+                {"type": "text", "text": "what is this?"},
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": "QUJD",
+                    },
+                },
+                {
+                    "type": "image",
+                    "source": {"type": "url", "url": "https://x.test/a.png"},
+                },
+                {"type": "image", "source": {"type": "base64", "data": "WFla"}},
+            ],
+        )
+        _, plain = _AnthropicApi._split([{"role": "user", "content": content}])
+        self.assertEqual(plain[0]["content"], convo[0]["content"])
 
     def test_tool_results_merge_into_one_user_turn(self):
         """Anthropic requires all tool_results for one assistant turn in a single message."""

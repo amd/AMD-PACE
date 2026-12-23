@@ -2,7 +2,9 @@
 
 A trajectory is the recording of a run — tool calls (inputs, output, timing), the LLM tape,
 shim totals, run metrics, and metadata — that makes deterministic replay possible. It is
-written as `trajectory.msgpack`.
+written as `trajectory.msgpack`, except under `profile --otel`, which stores it in the trace
+dump `otel_traces.duckdb` (tables `pace_llm`, `pace_ops`, `page_snapshots`, `run_meta`)
+instead; `replay` reads either.
 
 ## Safe by default: msgpack, not pickle
 

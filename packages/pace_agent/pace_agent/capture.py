@@ -34,6 +34,9 @@ class CaptureContext:
     node_samples: dict = field(default_factory=dict)  # node name -> [seconds, ...]
     node_order: list = field(default_factory=list)
     tool_calls: list = field(default_factory=list)  # replay.trajectory.ToolCall
+    # tool calls the agent dispatched itself (``traced_tool`` without an op)
+    agent_tool_calls: int = 0
+    sandbox_seconds: dict = field(default_factory=dict)  # tool call id -> seconds, live
     shim_totals: dict = field(default_factory=dict)  # bucket -> seconds
     llm_tape: list = field(default_factory=list)
     tool_hook: object = None  # active registry hook for this run (see registry)

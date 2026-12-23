@@ -8,6 +8,7 @@ import json
 import os
 
 from pace_agent.rundir import RunDir
+from pace_agent.sandbox import describe
 
 
 def _ms(x):
@@ -62,15 +63,25 @@ def _render_multi(L, res, opt=None):
                 else ""
             )
         )
+        if not agg.get("pass_k"):
+            L.append(
+                "- both are normalized string/number heuristics, not a benchmark's official metric: "
+                "strict is a floor (a right answer in a sentence fails it), loose is a ceiling "
+                "(containment over-credits). Read the answers before quoting accuracy."
+            )
+    hats = agg.get("pass_k")
+    if hats:
+        shown = ", ".join(
+            f"pass^{k}={float(hats[k]):.3f}" for k in sorted(hats, key=lambda s: int(s))
+        )
         L.append(
-            "- both are normalized string/number heuristics, not a benchmark's official metric: "
-            "strict is a floor (a right answer in a sentence fails it), loose is a ceiling "
-            "(containment over-credits). Read the answers before quoting accuracy."
+            f"- pass^k: {shown} (chance that k independent trials of a task all succeed; "
+            "success is the strict reward, averaged over tasks)"
         )
     if agg.get("observe_speedup_median"):
         L.append(
             f"- in-run observe A/B: {agg['observe_speedup_median']:.1f}x median "
-            "(projection onto E2E comes from `pace-agent optimize`)"
+            "(projection onto E2E comes from `pace-agent replay`)"
         )
     ch = agg.get("characterization")
     if ch:
@@ -101,7 +112,59 @@ def _render_multi(L, res, opt=None):
         )
     oa = (opt or {}).get("aggregate") or {}
     oe = oa.get("e2e") or {}
-    if oe:
+    if oe and opt.get("mode") == "baseline":
+        L += [
+            "",
+            f"## {_BASELINE_TITLE}",
+            "",
+            f"- replayed E2E: {oe.get('reference_total_s', 0):.3f}s over "
+            f"{oa.get('n_scored')}/{oa.get('n_tasks')} task(s), "
+            f"{oa.get('n_failed', 0)} failed"
+            + (
+                f", {oa['n_no_browser']} with nothing to replay"
+                if oa.get("n_no_browser")
+                else ""
+            ),
+        ]
+        if not oa.get("valid", True):
+            L.append(f"- **INVALID: {oa.get('invalid_reason')}**")
+    elif oe and opt.get("mode") == "browser-e2e":
+        live, src = oa.get("live_equivalent") or {}, oa.get("e2e_source") or {}
+        L += [
+            "",
+            "## Optimize — end-to-end browser replay (naive observe vs pace observe)",
+            "",
+            f"- replayed E2E: naive {oe.get('reference_total_s', 0):.1f}s "
+            f"({src.get('reference')}) -> pace {oe.get('candidate_total_s', 0):.1f}s "
+            f"({src.get('candidate')})",
+            (
+                f"- **E2E speedup: {oe['speedup']}x ({oe.get('pct_faster')}% faster), "
+                f"per-task median {oe.get('speedup_median')}x**"
+                if oe.get("speedup") is not None and oa.get("valid", True)
+                else "- **E2E speedup: not claimed** (the run is not valid)"
+            ),
+            f"- live-equivalent E2E: {live.get('reference_total_s', 0):.0f}s -> "
+            f"{live.get('candidate_total_s', 0):.0f}s"
+            + (
+                f" ({live['pct_faster']}% faster)"
+                if live.get("pct_faster") is not None
+                else ""
+            ),
+            f"- {oa.get('n_scored')}/{oa.get('n_tasks')} valid tasks, "
+            f"{oa.get('n_parity_fail', 0)} parity-fail, {oa.get('n_failed', 0)} "
+            f"diverged/error"
+            + (
+                f", {oa['n_no_browser']} without browser (nothing to replay)"
+                if oa.get("n_no_browser")
+                else ""
+            )
+            + f" / {oa.get('total_snapshots')} pages",
+        ]
+        if not oa.get("valid", True):
+            L.append(
+                f"- **INVALID: {oa.get('invalid_reason')}** — speedup not claimed for the run."
+            )
+    elif oe:
         L += [
             "",
             "## Optimize — observe A/B + end-to-end projection",
@@ -110,8 +173,13 @@ def _render_multi(L, res, opt=None):
             f"pace {oa.get('observe_pace_ms_median', 0):.1f} ms/observe "
             f"({oa.get('observe_speedup_median')}x median, "
             f"{oa.get('n_scored', oa.get('n_tasks'))}/{oa.get('n_tasks')} valid tasks, "
-            f"{oa.get('n_parity_fail', 0)} parity-fail, {oa.get('n_failed', 0)} error / "
-            f"{oa.get('total_snapshots')} snapshots)",
+            f"{oa.get('n_parity_fail', 0)} parity-fail, {oa.get('n_failed', 0)} error"
+            + (
+                f", {oa['n_no_browser']} without browser (nothing to optimize)"
+                if oa.get("n_no_browser")
+                else ""
+            )
+            + f" / {oa.get('total_snapshots')} snapshots)",
             f"- **E2E: {oe.get('reference_total_s', 0):.0f}s -> "
             f"{oe.get('candidate_total_s', 0):.0f}s "
             f"({oe.get('speedup')}x, {oe.get('pct_faster')}% faster)**",
@@ -250,6 +318,162 @@ def _render_characterization(L, res, run_dir):
         )
 
 
+def _read_replays(run_dir):
+    """Every model replay (``replay --scope llm[,tools]``, formerly ``trace-replay``) written
+    into this run dir, oldest first."""
+    import glob
+
+    out = []
+    for path in sorted(glob.glob(os.path.join(run_dir, "replay_*.json"))):
+        try:
+            with open(path) as f:
+                out.append(json.load(f))
+        except (OSError, ValueError):
+            continue
+    return [r for r in out if r.get("cmd") == "trace-replay"]
+
+
+def _render_replays(L, run_dir):
+    """The platforms this trace was re-timed on, side by side: one workload (the digest
+    column must agree), different hardware and serving stacks."""
+    reps = _read_replays(run_dir)
+    if not reps:
+        return
+
+    def sec(x):
+        return f"{x:.1f}" if isinstance(x, (int, float)) else "-"
+
+    def num(x, fmt):
+        return format(x, fmt) if isinstance(x, (int, float)) else "-"
+
+    L += [
+        "",
+        "## Platform replays (`replay --scope llm`, `llm,tools` or `llm,tools,sandbox`)",
+        "",
+        "Each row re-sent the recorded model requests to that platform and re-timed the "
+        "recorded CPU work on its host; the agent's path is the recording's on every row.",
+        "",
+        "| platform | model | host CPU | calls | model recorded (s) | model here (s) "
+        "| TTFT p50 (s) | decode tok/s p50 | E2E here (s) | E2E, candidate CPU tier (s) "
+        "| sandbox here (s) | model share | identical responses | workload |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    digests, invalid, substituted, unsubstituted = set(), [], False, []
+    sandbox_notes = []
+    for r in reps:
+        agg, p = r.get("aggregate") or {}, r.get("platform") or {}
+        same = agg.get("response_match") or {}
+        digests.add(agg.get("workload_digest"))
+        label = _text(p.get("label"), 30)
+        observe = [
+            ((t.get("e2e") or {}).get("basis") or {}).get("observe")
+            for t in r.get("tasks") or []
+        ]
+        substituted = substituted or "this host" in observe
+        if "capture host" in observe:
+            unsubstituted.append(label)
+        if agg.get("valid") is False:
+            invalid.append((label, agg.get("invalid_reason")))
+            label += " **(invalid)**"
+        # a replay of the original tools alone has no candidate by design, not by failure
+        candidate = (
+            "off"
+            if r.get("optimized_tools") is False
+            else sec(agg.get("e2e_candidate_s"))
+        )
+        sandbox = r.get("sandbox")
+        if sandbox:
+            sandbox_notes.append(f"- {p.get('label')}: {describe(sandbox)}")
+        L.append(
+            f"| {label} | {_text(p.get('model'), 30)} "
+            f"| {_text((p.get('env') or {}).get('cpu_model'), 32)} | {agg.get('llm_calls')} "
+            f"| {sec(agg.get('llm_recorded_s'))} | {sec(agg.get('llm_platform_s'))} "
+            f"| {num(agg.get('ttft_median_s'), '.3f')} "
+            f"| {num(agg.get('decode_tok_s_median'), '.1f')} "
+            f"| {sec(agg.get('e2e_reference_s'))} | {candidate} "
+            f"| {_sandbox_cell(sandbox)} "
+            f"| {num(agg.get('model_share'), '.0%')} "
+            f"| {same.get('identical', '-')}/{same.get('n', '-')}"
+            + (f" ({same['unavailable']} n/a)" if same.get("unavailable") else "")
+            + f" | `{agg.get('workload_digest')}` |"
+        )
+    L.append(
+        f"\n- all {len(reps)} replay(s) ran workload `{next(iter(digests))}`: the same "
+        "requests, recorded responses and CPU work, so the rows differ only by platform"
+        if len(digests) == 1
+        else f"\n- **{len(digests)} different workload digests** — these rows did not "
+        "replay the same trace and must not be compared"
+    )
+    for label, reason in invalid:
+        L.append(
+            f"- **{label}: invalid — {_text(reason, 300)}**; its model and end-to-end "
+            "times are not reported"
+        )
+    if substituted:
+        L.append(
+            "- a browser row's E2E is the platform's model time + page observation timed on "
+            "its host + the other browser work recorded on the capture host (page loads, "
+            "typing, scrolling — an estimate: the capture's non-model time minus the capture "
+            "host's page observation)"
+        )
+    for label in unsubstituted:
+        L.append(
+            f"- **{label}: page observation at the capture host's cost** — the trace has no "
+            "capture-host observation baseline, so this row's E2E does not include its own "
+            "host's observation cost"
+        )
+    L += sandbox_notes
+
+
+def _sandbox_cell(sandbox):
+    """A platform replay's sandbox time: run again on its host, or the recorded time kept."""
+    if not sandbox:
+        return "-"
+    if not sandbox.get("rerun"):
+        return "recorded"
+    here = (sandbox.get("replayed_s") or {}).get("median")
+    return f"{here:.1f}" if isinstance(here, (int, float)) else "-"
+
+
+_BASELINE_TITLE = "Replay — original tools only (`--optimized-tools off`)"
+
+
+def _render_baseline(L, opt):
+    """A replay with the optimized tools off: the original tools' end to end, no comparison."""
+    L += ["", f"## {_BASELINE_TITLE}", ""]
+    tasks = opt.get("tasks")
+    if tasks is not None:
+        L += ["| task | replay | E2E naive (s) |", "|---|---|---|"]
+        for t in tasks:
+            name = t.get("task") or t.get("trajectory") or "-"
+            ref = ((t.get("e2e") or {}).get("reference") or {}).get("median")
+            if ref is None or t.get("error") or not t.get("valid", True):
+                why = t.get("error") or t.get("invalid_reason") or "-"
+                L.append(f"| {name} | {t.get('replay_mode', '-')} | {_text(why, 80)} |")
+            else:
+                L.append(f"| {name} | {t.get('replay_mode')} | {ref:.3f} |")
+        return
+    if not opt.get("valid", True):
+        L.append(f"- **INVALID: {opt.get('invalid_reason')}**")
+    ref = (opt.get("e2e") or {}).get("reference") or {}
+    if isinstance(ref.get("median"), (int, float)):
+        shown = (
+            _ms(ref["median"])
+            if opt.get("replay_mode") in ("deterministic", "otel-dump")
+            else f"{ref['median']:.3f}s"
+        )
+        source = (opt.get("e2e_source") or {}).get("reference", "measured")
+        L.append(
+            f"- replayed E2E (naive): {shown} ({source}, {opt.get('replay_mode')}, "
+            f"n={ref.get('n')})"
+        )
+    per_tool = opt.get("per_tool") or {}
+    if per_tool:
+        L += ["", "| op | naive |", "|---|---|"]
+        for name, d in per_tool.items():
+            L.append(f"| {name} | {_ms((d.get('reference') or {}).get('median'))} |")
+
+
 def _headline(L, res, opt):
     """One-line verdict at the very top of the report. This is the line that gets quoted, so an
     invalid run says so here rather than only further down the page."""
@@ -260,6 +484,24 @@ def _headline(L, res, opt):
         L.append(
             f"- **verdict: INVALID — {verdict.get('invalid_reason', 'the run did not validate')}; "
             "no speedup is claimed**"
+        )
+    elif oe and oe.get("speedup") and (opt or {}).get("mode") == "browser-e2e":
+        pf = oe.get("pct_faster")
+        src = (agg or opt).get("e2e_source") or {}
+        how = "measured" if set(src.values()) == {"measured"} else "partly projected"
+        L.append(
+            f"- **verdict: replayed E2E {oe['speedup']:.2f}x"
+            + (f" ({pf}% faster)" if pf is not None else "")
+            + f" ({how}, naive vs pace observe)**"
+        )
+    elif oe and oe.get("speedup") and (opt or {}).get("e2e_source"):
+        # an op-replay (deterministic) result: say which side was measured
+        src = opt["e2e_source"]
+        how = "measured" if set(src.values()) == {"measured"} else "partly projected"
+        L.append(
+            f"- **verdict: replayed E2E {oe['speedup']:.2f}x ({how}: naive "
+            f"{src.get('reference')}, {opt.get('candidate_impl', 'candidate')} "
+            f"{src.get('candidate')})**"
         )
     elif oe and oe.get("speedup"):
         pf = oe.get("pct_faster")
@@ -279,8 +521,17 @@ def render(run_dir):
     from pace_agent.optimize import read_latest_optimize
 
     rd = RunDir(run_dir)
-    res = rd.read_result()
+    # a bare trace dump optimized on its own has no profile result beside it
     opt = read_latest_optimize(run_dir)
+    res = (
+        rd.read_result()
+        if os.path.exists(os.path.join(run_dir, "result.json"))
+        else {
+            "cmd": "optimize",
+            "agent": (opt or {}).get("agent") or "-",
+            "impl": (opt or {}).get("candidate_impl") or "naive",
+        }
+    )
     L = [f"# PACE Agent report — {res.get('cmd', '')}", ""]
     L.append(f"- agent: `{res.get('agent', '-')}` · impl: {res.get('impl', '-')}")
     if res.get("query"):
@@ -416,7 +667,9 @@ def render(run_dir):
             for b, t in attr["buckets"].items():
                 L.append(f"| {b} | {_ms(t)} |")
 
-    if opt and opt.get("mode") in ("html-replay", "browser-snapshot"):
+    if opt and opt.get("optimized_tools") is False:
+        _render_baseline(L, opt)
+    elif opt and opt.get("mode") in ("html-replay", "browser-snapshot"):
         rows = opt.get("tasks") or [opt]
         L += [
             "",
@@ -437,6 +690,79 @@ def render(run_dir):
                 f"| {on.get('median', 0):.2f} ms | {op_.get('median', 0):.3f} ms "
                 f"| {f'{sp:.0f}×' if sp else '-'} |"
             )
+    elif opt and opt.get("mode") == "browser-e2e" and opt.get("tasks") is not None:
+        L += [
+            "",
+            "## Optimize (end-to-end browser replay: naive vs pace observe)",
+            "",
+            "| task | pages | E2E naive | E2E pace | faster | live-equivalent | parity |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for t in opt["tasks"]:
+            name = t.get("task") or t.get("trajectory") or "-"
+            e = t.get("e2e")
+            if not e or not e.get("candidate"):
+                why = t.get("error") or t.get("invalid_reason")
+                L.append(f"| {name} | {_text(why, 80)} | - | - | - | - | - |")
+                continue
+            live = t.get("live_equivalent") or {}
+            L.append(
+                f"| {name} | {t.get('n_snapshots')} | {e['reference']['median']:.2f}s "
+                f"| {e['candidate']['median']:.2f}s | {e.get('pct_faster')}% "
+                f"| {live.get('pct_faster')}% | {t.get('observe_parity_all')} |"
+            )
+    elif opt and opt.get("mode") == "browser-e2e":
+        L += ["", "## Optimize (end-to-end browser replay: naive vs pace observe)", ""]
+        if not opt.get("valid", True):
+            L.append(
+                f"- **INVALID: {opt.get('invalid_reason')}** — no speedup is claimed."
+            )
+        e2e = opt.get("e2e")
+        if e2e and not e2e.get("candidate"):
+            L.append(
+                f"- E2E naive: {e2e['reference']['median']:.3f}s (measured) · "
+                f"{opt.get('n_snapshots')} pages x{opt.get('reps')}"
+            )
+        elif e2e:
+            src, live = opt.get("e2e_source") or {}, opt.get("live_equivalent") or {}
+            proj = opt.get("e2e_projected_candidate")
+            sp = e2e.get("speedup")
+            L += [
+                f"- replayed paths: {opt.get('replay')} · {opt.get('n_snapshots')} pages "
+                f"x{opt.get('reps')}",
+                f"- E2E naive: {e2e['reference']['median']:.3f}s ({src.get('reference')})",
+                f"- E2E pace: {e2e['candidate']['median']:.3f}s ({src.get('candidate')})",
+                f"- E2E pace (projected): {proj['median']:.3f}s" if proj else None,
+                f"- **E2E speedup: {sp:.2f}×**" if sp else "- E2E speedup: n/a",
+                (
+                    f"- live-equivalent E2E: {live.get('reference_s', 0):.1f}s -> "
+                    f"{live.get('candidate_s', 0):.1f}s ({live.get('pct_faster')}% faster; "
+                    f"{live.get('not_replayed_s', 0):.1f}s of live page loads and action "
+                    "waits not replayed)"
+                    if live.get("pct_faster") is not None
+                    else None
+                ),
+                f"- observe and op parity all pass: {opt.get('parity_all_pass')}",
+                "",
+                "| page | observe naive | observe pace | parity |",
+                "|---|---|---|---|",
+            ]
+            for p in opt.get("per_step") or []:
+                L.append(
+                    f"| {p['step']} | {p['naive_ms']:.2f} ms | {p['pace_ms']:.3f} ms "
+                    f"| {p['parity']} |"
+                )
+            if opt.get("ops"):
+                L += [
+                    "",
+                    "| op | calls | naive | candidate | parity |",
+                    "|---|---|---|---|---|",
+                ]
+                for name, o in opt["ops"].items():
+                    L.append(
+                        f"| {name} | {o['calls']} | {_ms(o['naive_s'])} "
+                        f"| {_ms(o['candidate_s'])} | {'PASS' if o['parity'] else 'FAIL'} |"
+                    )
     elif opt and (opt.get("e2e") or opt.get("e2e_naive")):
         ref = opt.get("reference_impl", "naive")
         cand = opt.get("candidate_impl", opt.get("impl", "optimized"))
@@ -446,6 +772,10 @@ def render(run_dir):
             "speedup": opt.get("e2e_speedup"),
         }
         valid = opt.get("valid", True)
+        src = opt.get("e2e_source") or {}
+        ref_src = f" ({src['reference']})" if src else ""
+        cand_src = f" ({src['candidate']})" if src else ""
+        proj = opt.get("e2e_projected_candidate")
         L += ["", f"## Optimize (replayed E2E: {ref} vs {cand})", ""]
         if not valid:
             L.append(
@@ -453,8 +783,10 @@ def render(run_dir):
                 "— no speedup is claimed."
             )
         L += [
-            f"- E2E {ref}: {_ms(e2e['reference']['median'])}",
-            f"- E2E {cand}: {_ms(e2e['candidate']['median'])}",
+            f"- replayed paths: {opt['replay']}" if opt.get("replay") else None,
+            f"- E2E {ref}: {_ms(e2e['reference']['median'])}{ref_src}",
+            f"- E2E {cand}: {_ms(e2e['candidate']['median'])}{cand_src}",
+            f"- E2E {cand} (projected): {_ms(proj['median'])}" if proj else None,
             (
                 f"- **E2E speedup: {e2e['speedup']:.2f}×**"
                 if e2e.get("speedup")
@@ -492,6 +824,11 @@ def render(run_dir):
                 f"| {name} | {_ms(refc.get('median', 0))} | {_ms(cdc.get('median', 0))} "
                 f"| {sp} | {par} |"
             )
+
+    if opt and opt.get("sandbox"):
+        L += ["", "## Sandbox", "", f"- {describe(opt['sandbox'])}"]
+
+    _render_replays(L, run_dir)
 
     tel = res.get("telemetry")
     if tel:

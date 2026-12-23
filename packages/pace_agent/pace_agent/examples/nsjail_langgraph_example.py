@@ -26,7 +26,9 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph, add_messages
 from langgraph.prebuilt import ToolNode
 
+from nsjail_agent.local_executor import make_executor
 from nsjail_agent.tool_adapter import make_langchain_tool
+from pace_agent.sandbox import recorded_executor
 
 
 class AgentState(TypedDict):
@@ -42,8 +44,9 @@ def _env(*names: str) -> str:
 
 
 def build_app(*, model: str, base_url: str, api_key: str):
-    """Compile a LangGraph agent with nsjail-backed ``execute_code``."""
-    execute_code = make_langchain_tool()
+    """Compile a LangGraph agent with nsjail-backed ``execute_code``, each execution
+    recorded as a PACE Agent sandbox op."""
+    execute_code = make_langchain_tool(recorded_executor(make_executor()))
     tools = [execute_code]
     llm_kwargs = {
         "model": model,

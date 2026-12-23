@@ -142,6 +142,9 @@ def characterize(
 ):
     """Run ``agent`` live ``n`` times and return the :class:`Characterization`. A failed
     run is recorded and skipped; fewer than ``min_success`` successes is fatal."""
+    from pace_agent.tracing.store import live_run
+    from pace_agent.otel import set_task_status, task_completed
+
     n = max(1, int(n or 1))
     trajectories, contexts, columns, failures, run_ids = [], [], [], [], []
     t0 = time.perf_counter()
@@ -150,7 +153,10 @@ def characterize(
         ctx = CaptureContext()
         try:
             label = f"characterization run {i + 1}/{n}"
-            traj, cols = _one_run(agent, llm, agent_path, task, ctx, label)
+            # a trace dump tags this run's model and tool calls with its run id
+            with live_run(i, agent=getattr(agent, "NAME", None) or agent_path) as span:
+                traj, cols = _one_run(agent, llm, agent_path, task, ctx, label)
+                set_task_status(span, task_completed(traj.meta.get("result")))
         except Exception as e:  # noqa: BLE001 - a flaky live run must not end the sweep
             failures.append({"run": i, "error": f"{type(e).__name__}: {e}"[:200]})
             _announce(

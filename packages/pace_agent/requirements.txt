@@ -4,5 +4,6 @@
 -r runtime_requirements.txt
 -r pdf_requirements.txt
 -r fast_requirements.txt
+-r otel_requirements.txt
 flake8>=7.1.1
 black==26.3.1

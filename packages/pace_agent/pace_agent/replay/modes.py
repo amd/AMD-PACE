@@ -18,7 +18,10 @@ Handler contract: ``handler(trajectory, run_dir, opts) -> dict`` where ``opts`` 
 
 _MODES = {}
 # built-in modes registered on demand (avoids importing selenium unless actually needed)
-_LAZY = {"browser-snapshot": "pace_agent.replay.browser_snapshot"}
+_LAZY = {
+    "browser-snapshot": "pace_agent.replay.browser_snapshot",
+    "browser-e2e": "pace_agent.replay.browser_replay",
+}
 
 
 def register_replay_mode(name, handler):

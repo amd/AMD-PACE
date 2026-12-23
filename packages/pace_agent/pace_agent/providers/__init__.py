@@ -66,6 +66,12 @@ def get_provider_impl(provider, op_name):
     return _PROVIDERS.get((provider, op_name))
 
 
+def provider_registered(provider):
+    """Whether ``provider`` has registered an implementation for any op."""
+    _discover()
+    return any(p == provider for (p, _o) in _PROVIDERS)
+
+
 def providers_for(op_name):
     """Sorted provider names that have registered an impl for ``op_name``."""
     _discover()

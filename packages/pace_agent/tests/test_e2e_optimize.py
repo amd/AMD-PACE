@@ -92,6 +92,22 @@ class TestE2EOptimize(unittest.TestCase):
         self.assertIsNotNone(self.rep.get("e2e_speedup"))
         self.assertGreater(self.rep["e2e"]["reference"]["median"], 0.0)
 
+    def test_original_tools_only_replays_the_naive_path(self):
+        out = tempfile.mkdtemp(prefix="pace_agent_e2e_baseline_")
+        self.addCleanup(shutil.rmtree, out, True)
+        shutil.copytree(self.out, out, dirs_exist_ok=True)
+        rep = optimize(out, num_runs=2, optimized_tools=False)
+        self.assertIs(rep["optimized_tools"], False)
+        self.assertTrue(rep["valid"])
+        self.assertTrue(rep["replay_contract"]["validated"])
+        self.assertEqual(rep["replay_contract"]["paths"], ["naive"])
+        self.assertGreater(rep["e2e"]["reference"]["median"], 0.0)
+        self.assertIsNone(rep["e2e"]["candidate"])
+        self.assertIsNone(rep["e2e_speedup"])
+        self.assertEqual(set(rep["per_tool"]), self.recorded_ops)
+        with open(os.path.join(out, "report.md")) as f:
+            self.assertIn("original tools only", f.read())
+
     @unittest.skipUnless(
         os.environ.get("PACE_AGENT_PERF_ASSERT"),
         "timing-sensitive; set PACE_AGENT_PERF_ASSERT=1 to enable",

@@ -47,12 +47,13 @@ def _run(cmd):
 def _llm_up(endpoint):
     if not endpoint:
         return None
+    # with or without a trailing /v1, as an `llm` endpoint in a run config
+    base = endpoint.rstrip("/")
+    base = base[:-3] if base.endswith("/v1") else base
     try:
         import urllib.request
 
-        with urllib.request.urlopen(
-            endpoint.rstrip("/") + "/v1/models", timeout=4
-        ) as r:
+        with urllib.request.urlopen(base + "/v1/models", timeout=4) as r:
             r.read(0)
         return True
     except Exception:
@@ -124,6 +125,23 @@ def run_checks(llm_endpoint=None):
     )
     chrome = _chrome_binary()
     add("chrome", chrome is not None, chrome or "browser binary not found")
+
+    # Optional — OpenTelemetry tracing (`--otel`): DuckDB dump and OTLP export.
+    add(
+        "duckdb",
+        _import_ok("duckdb"),
+        "needed for --otel trace dumps; pip install 'pace-agent[otel]'",
+    )
+    add(
+        "opentelemetry",
+        _import_ok("opentelemetry.sdk"),
+        "OTel SDK for GenAI spans; pip install 'pace-agent[otel]'",
+    )
+    add(
+        "otlp exporter",
+        _import_ok("opentelemetry.exporter.otlp.proto.http.trace_exporter"),
+        "OTLP/HTTP export to a collector; pip install 'pace-agent[otel]'",
+    )
 
     up = _llm_up(llm_endpoint)
     if up is not None:

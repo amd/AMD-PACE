@@ -4,6 +4,7 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
+import json
 import os
 import tempfile
 from dataclasses import dataclass, field
@@ -22,6 +23,9 @@ ARTIFACT_CLASS = {
     "characterization.json": "diagnostic",
     "trajectory.msgpack": "confidential",
     "trajectory.pkl": "confidential",
+    "otel_traces.duckdb": "confidential",
+    # the run's OpenTelemetry spans, prompts and replies included
+    "otel_traces.jsonl": "confidential",
 }
 
 _REDACTORS = []
@@ -59,6 +63,9 @@ class Trajectory:
     shim_buckets: dict = field(default_factory=dict)
     run_metrics: dict = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
+    # one request per llm_tape entry (messages, params, usage, latency) when the run was
+    # recorded by `profile --trace`; empty for a plain `profile` recording
+    llm_requests: list = field(default_factory=list)
 
     def _for_persist(self):
         """Self, or a redacted copy when redactors are registered."""
@@ -84,6 +91,7 @@ class Trajectory:
             shim_buckets=self.shim_buckets,
             run_metrics=self.run_metrics,
             meta=self.meta,
+            llm_requests=[_redact(r) for r in self.llm_requests],
         )
 
     def save(self, run_dir):
@@ -110,7 +118,15 @@ class Trajectory:
 
             with open(pkl, "rb") as f:
                 return pickle.load(f)  # nosec
-        raise FileNotFoundError(f"no trajectory (.msgpack or .pkl) in {run_dir}")
+        dump = os.path.join(run_dir, "otel_traces.duckdb")
+        if os.path.exists(dump):
+            # a run stored with --otel: the dump holds the whole recording
+            from pace_agent.tracing.dump import trajectory_from_duckdb
+
+            return trajectory_from_duckdb(dump)
+        raise FileNotFoundError(
+            f"no trajectory (.msgpack, .pkl or otel_traces.duckdb) in {run_dir}"
+        )
 
     def summary(self):
         def shape(x):
@@ -141,6 +157,27 @@ class Trajectory:
             ],
             "meta": {k: v for k, v in self.meta.items() if k != "result"},
         }
+
+
+def has_trajectory(run_dir):
+    """Whether this capture has a recording for trace discovery."""
+    try:
+        with open(os.path.join(run_dir, "result.json")) as f:
+            if json.load(f).get("error"):
+                return False
+    except (OSError, ValueError, AttributeError):
+        pass
+    if any(
+        os.path.isfile(os.path.join(run_dir, name))
+        for name in ("trajectory.msgpack", "trajectory.pkl")
+    ):
+        return True
+    dump = os.path.join(run_dir, "otel_traces.duckdb")
+    if not os.path.isfile(dump):
+        return False
+    from pace_agent.tracing.dump import dump_has_trajectory
+
+    return dump_has_trajectory(dump)
 
 
 def _atomic_write(path, data, mode=0o600):
@@ -184,7 +221,7 @@ def _toolcall_from_dict(d):
 
 
 def _trajectory_to_dict(t):
-    return {
+    d = {
         "tools": t.tools,
         "llm_tape": t.llm_tape,
         "llm_time": t.llm_time,
@@ -193,6 +230,9 @@ def _trajectory_to_dict(t):
         "run_metrics": t.run_metrics,
         "meta": t.meta,
     }
+    if t.llm_requests:  # absent unless recorded, so a `profile` trajectory is unchanged
+        d["llm_requests"] = t.llm_requests
+    return d
 
 
 def _trajectory_from_dict(d):
@@ -204,6 +244,7 @@ def _trajectory_from_dict(d):
         shim_buckets=d.get("shim_buckets", {}),
         run_metrics=d.get("run_metrics", {}),
         meta=d.get("meta", {}),
+        llm_requests=list(d.get("llm_requests", [])),
     )
 
 

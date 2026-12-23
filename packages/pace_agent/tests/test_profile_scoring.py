@@ -204,7 +204,11 @@ class TestMultiTaskRollup(unittest.TestCase):
     def test_env_records_the_worker_core_layout(self):
         import json
 
-        self._run(parallel=2, cores_per_worker=3)
+        with patch(
+            "pace_agent.parallel.usable_cpus",
+            return_value=list(range(8)),
+        ):
+            self._run(parallel=2, cores_per_worker=3)
         with open(os.path.join(self.tmp, "multi", "env.json")) as f:
             pin = json.load(f)["pinning"]
         self.assertEqual(pin["parallel"], 2)

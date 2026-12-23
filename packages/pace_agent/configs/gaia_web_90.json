@@ -6,13 +6,13 @@
     "notes": [
         "gold holds the GAIA reference answer. PACE Agent withholds it from the agent and grades the recorded answer against it, reporting a strict and a loose verdict; both are normalized string/number heuristics, not GAIA's official scorer.",
         "start_url is duckduckgo.com, not GAIA's google.com: Google serves a consent/CAPTCHA wall to an automated browser, which ends the run before the agent has done anything measurable.",
-        "task_defaults fills in what a task does not name itself: max_iter is the step budget (25 covers the level-2 questions, which need the most steps), and adding \"capture_snapshots\": false sweeps without the snapshots `pace-agent optimize` replays."
+        "task_defaults fills in what a task does not name itself: max_iter is the step budget (25 covers the level-2 questions, which need the most steps), and adding \"capture_snapshots\": false sweeps without the snapshots `pace-agent replay` replays."
     ],
     "task_defaults": {"max_iter": 25},
     "scoring": {"gold_key": "gold"},
-    "llm_backend": {"type": "openai", "base_url": "ADD YOUR LLM ENDPOINT HERE (e.g. http://localhost:8000/v1)", "model": "ADD YOUR MODEL NAME HERE", "temperature": 0.0, "seed": 0, "max_tokens": 2048, "api_key_env": "ADD YOUR API-KEY ENV VAR HERE (if the endpoint needs auth)", "subscription_header": "ADD YOUR GATEWAY KEY HEADER HERE (e.g. Ocp-Apim-Subscription-Key; omit if none)"},
-    "parallel": 12,
-    "cores_per_worker": 4,
+    "llm_backend": {"type": "openai", "base_url": "${LLM_GATEWAY_BASE_URL:-${OPENAI_BASE_URL}}", "model": "${LLM_GATEWAY_MODEL:-${OPENAI_MODEL}}", "api": "chat", "temperature": 0.0, "seed": 0, "max_tokens": 2048, "api_key_env": ["LLM_GATEWAY_KEY", "OPENAI_API_KEY"], "subscription_header": {"LLM_GATEWAY_KEY": "Ocp-Apim-Subscription-Key"}},
+    "parallel": 1,
+    "cores_per_worker": 1,
     "num_runs": 1,
     "warmup_runs": 0,
     "tasks": [

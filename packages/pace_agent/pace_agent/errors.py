@@ -43,3 +43,10 @@ class CharacterizationFailed(PaceAgentError):
     """Characterization could not collect enough live runs to choose a representative from."""
 
     exit_code = 9
+
+
+class TraceNotReplayable(PaceAgentError):
+    """A trace lacks what ``replay --scope llm`` needs, e.g. it was recorded without its model
+    requests (a ``profile`` run without ``--trace`` keeps only the responses)."""
+
+    exit_code = 10

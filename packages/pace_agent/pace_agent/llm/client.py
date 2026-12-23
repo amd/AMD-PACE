@@ -4,11 +4,44 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
+import contextvars
+import copy as _copy
 import json as _json
 import re as _re
 import time
 
 from pace_agent.watchdog import beat
+
+# (seed, temperature). None keeps the value configured on the client.
+_SAMPLING = contextvars.ContextVar("pace_agent_llm_sampling", default=None)
+
+
+class sampling:
+    """Use this seed and temperature for LLM calls on this thread until the block ends.
+
+    A ``None`` field keeps the client's configured value. TAU-Bench sets a distinct seed
+    per trial and samples the customer separately from the agent's temperature.
+    """
+
+    def __init__(self, seed=None, temperature=None):
+        self._over = (seed, temperature)
+        self._token = None
+
+    def __enter__(self):
+        self._token = _SAMPLING.set(self._over)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _SAMPLING.reset(self._token)
+        return False
+
+
+def _effective_sampling(seed, temperature):
+    over = _SAMPLING.get()
+    if not over:
+        return seed, temperature
+    oseed, otemp = over
+    return (seed if oseed is None else oseed, temperature if otemp is None else otemp)
 
 
 def _get(obj, key):
@@ -72,6 +105,22 @@ def _parse_inline_tool_calls(content):
         return [], content
     cleaned = _INLINE_TOOL_SECTION_RE.sub("", content).strip() or None
     return calls, cleaned
+
+
+def _add_tool_call_delta(calls, delta):
+    """Fold one streamed tool-call delta into ``calls`` (index -> ``{"id", "name",
+    "arguments"}``, the shape ``_parse_tools`` returns): the id and the name arrive once, the
+    arguments as string fragments in order."""
+    index = _get(delta, "index")
+    call = calls.setdefault(
+        len(calls) if index is None else index,
+        {"id": None, "name": "", "arguments": ""},
+    )
+    if _get(delta, "id"):
+        call["id"] = _get(delta, "id")
+    fn = _get(delta, "function")
+    call["name"] += _get(fn, "name") or ""
+    call["arguments"] += _get(fn, "arguments") or ""
 
 
 def _json_object(raw):
@@ -170,17 +219,38 @@ class _Api:
     """
 
     kind = "?"
+    # extra request-body fields merged into every call, e.g. ``chat_template_kwargs`` for a
+    # served chat template; set by LLMClient from the config's ``extra_body``
+    extra_body = None
 
     def __init__(
-        self, endpoint, model, temperature, seed, max_tokens, api_key, headers
+        self,
+        endpoint,
+        model,
+        temperature,
+        seed,
+        max_tokens,
+        api_key,
+        headers,
+        api_version=None,
     ):
         from openai import OpenAI
 
         base = endpoint.rstrip("/")
-        if not base.endswith("/v1"):
+        query = None
+        if api_version:
+            # Azure-style gateway (e.g. an Azure OpenAI deployment): the endpoint already points at
+            # the deployment path and the API version travels as the `api-version` query param,
+            # so we must NOT append the plain-OpenAI `/v1` route segment.
+            query = {"api-version": api_version}
+        elif not base.endswith("/v1"):
             base += "/v1"
         self.client = OpenAI(
-            base_url=base, api_key=api_key, default_headers=headers, timeout=120
+            base_url=base,
+            api_key=api_key,
+            default_headers=headers,
+            default_query=query,
+            timeout=120,
         )
         self.model = model
         self.temperature = temperature
@@ -226,15 +296,18 @@ class _ChatApi(_Api):
         self._max_key = "max_tokens"  # reasoning models want "max_completion_tokens"
 
     def _create(self, messages):
+        seed, temperature = _effective_sampling(self.seed, self.temperature)
         kw = {
             "model": self.model,
             "messages": messages,
-            "seed": self.seed,
+            "seed": seed,
             self._max_key: self.max_tokens,
             "tool_choice": "none",
         }
         if self._send_temp:
-            kw["temperature"] = self.temperature
+            kw["temperature"] = temperature
+        if self.extra_body:
+            kw["extra_body"] = self.extra_body
         return self.client.chat.completions.create(**kw)
 
     def _parse(self, r):
@@ -267,18 +340,121 @@ class _ChatApi(_Api):
                 raise
 
     def _create_tools(self, messages, tools, tool_choice):
+        seed, temperature = _effective_sampling(self.seed, self.temperature)
         kw = {
             "model": self.model,
             "messages": messages,
-            "seed": self.seed,
+            "seed": seed,
             self._max_key: self.max_tokens,
         }
         if self._send_temp:
-            kw["temperature"] = self.temperature
+            kw["temperature"] = temperature
         if tools:
             kw["tools"] = tools
             kw["tool_choice"] = tool_choice
+        if self.extra_body:
+            kw["extra_body"] = self.extra_body
         return self.client.chat.completions.create(**kw)
+
+    def stream(self, messages, max_tokens=None, min_tokens=None, **request):
+        """One streamed /chat/completions turn, timed client-side: time to the first
+        generated token (queueing + prefill), total latency, and the usage the server
+        reports. ``min_tokens`` (with ``max_tokens``) pins the decode length so two
+        platforms generate the same amount of work. ``request`` may override ``tools``,
+        ``tool_choice``, ``temperature``, ``seed`` and ``extra_body`` for this call. Relaxes
+        the same rejected params as ``call``, plus ``stream_options`` and ``min_tokens``
+        for servers without them."""
+        while True:
+            try:
+                return self._stream_once(messages, max_tokens, min_tokens, request)
+            except Exception as e:  # noqa: BLE001
+                if self._relax_stream(e):
+                    continue
+                raise
+
+    def _stream_once(self, messages, max_tokens, min_tokens, request):
+        tools = request.get("tools")
+        seed, temperature = request.get("seed"), request.get("temperature")
+        cap = max_tokens or self.max_tokens
+        floor = getattr(self, "_min_cap", None)
+        if floor and cap and cap < floor:
+            cap = floor
+        kw = {
+            "model": self.model,
+            "messages": messages,
+            "seed": self.seed if seed is None else seed,
+            self._max_key: cap,
+            "tool_choice": (request.get("tool_choice") or "auto") if tools else "none",
+            "stream": True,
+        }
+        if tools:
+            kw["tools"] = tools
+        if getattr(self, "_stream_usage", True):
+            kw["stream_options"] = {"include_usage": True}
+        if self._send_temp:
+            kw["temperature"] = self.temperature if temperature is None else temperature
+        extra = request.get("extra_body")
+        body = dict((self.extra_body if extra is None else extra) or {})
+        if min_tokens and getattr(self, "_send_min", True):
+            body["min_tokens"] = min_tokens
+        if body:
+            kw["extra_body"] = body
+        t0 = time.perf_counter()
+        first, content, thought, usage, chunks = None, [], [], None, 0
+        calls = {}  # streamed tool calls by index, assembled from their deltas
+        for chunk in self.client.chat.completions.create(**kw):
+            usage = getattr(chunk, "usage", None) or usage
+            for choice in getattr(chunk, "choices", None) or []:
+                delta = getattr(choice, "delta", None)
+                if delta is None:
+                    continue
+                piece = getattr(delta, "content", None) or ""
+                reason = getattr(delta, "reasoning_content", None) or ""
+                tool_deltas = getattr(delta, "tool_calls", None) or []
+                if piece or reason or tool_deltas:
+                    if first is None:
+                        first = time.perf_counter()
+                    chunks += 1
+                content.append(piece)
+                thought.append(reason)
+                for tool_delta in tool_deltas:
+                    _add_tool_call_delta(calls, tool_delta)
+        end = time.perf_counter()
+        tool_calls = [calls[i] for i in sorted(calls)]
+        if tools:
+            # the shape `chat` records for a tool-calling turn (see _parse_tools)
+            text = "".join(content)
+            if not tool_calls:
+                tool_calls, text = _parse_inline_tool_calls(text)
+        else:
+            text = "".join(content) or "".join(thought)
+        if not tool_calls:
+            text = _sanitize_model_text(text)
+        return {
+            "text": text or "",
+            "tool_calls": tool_calls,
+            "usage": self._usage_of(usage),
+            "ttft_s": (first - t0) if first is not None else None,
+            "latency_s": end - t0,
+            "chunks": chunks,
+        }
+
+    def _relax_stream(self, e):
+        msg = str(getattr(e, "message", "") or e).lower()
+        if getattr(e, "status_code", None) == 400:
+            if getattr(self, "_stream_usage", True) and "stream_options" in msg:
+                self._stream_usage = False
+                return True
+            if getattr(self, "_send_min", True) and "min_tokens" in msg:
+                self._send_min = False
+                return True
+            # an output cap below the server's minimum (Azure: "Invalid 'max_output_tokens':
+            # ... Expected a value >= 16"): raise later caps to that minimum
+            floor = _re.search(r"tokens.*below minimum.*>=\s*(\d+)", msg)
+            if floor and int(floor.group(1)) > (getattr(self, "_min_cap", None) or 0):
+                self._min_cap = int(floor.group(1))
+                return True
+        return self._relax(e)
 
     def _parse_tools(self, r):
         m = r.choices[0].message
@@ -320,6 +496,8 @@ class _ResponsesApi(_Api):
     kind = "responses"
 
     def _create(self, messages):
+        # Pinned OpenAI SDK responses.create rejects seed with TypeError.
+        _, temperature = _effective_sampling(self.seed, self.temperature)
         kw = {
             "model": self.model,
             "input": self._to_input(messages),
@@ -327,7 +505,9 @@ class _ResponsesApi(_Api):
             "tool_choice": "none",
         }
         if self._send_temp:
-            kw["temperature"] = self.temperature
+            kw["temperature"] = temperature
+        if self.extra_body:
+            kw["extra_body"] = self.extra_body
         return self.client.responses.create(**kw)
 
     def _parse(self, r):
@@ -349,8 +529,11 @@ class _ResponsesApi(_Api):
                 }
                 if previous_response_id:
                     kw["previous_response_id"] = previous_response_id
+                _, temperature = _effective_sampling(self.seed, self.temperature)
                 if self._send_temp:
-                    kw["temperature"] = self.temperature
+                    kw["temperature"] = temperature
+                if self.extra_body:
+                    kw["extra_body"] = self.extra_body
                 r = self.client.responses.create(**kw)
                 return (
                     self._text(r),
@@ -441,6 +624,35 @@ def _content_text(content):
     return str(content or "")
 
 
+def _anthropic_content(content):
+    """Message content with OpenAI ``image_url`` blocks rewritten as Anthropic ``image`` blocks.
+
+    Callers that speak the OpenAI dialect (the GAIA vision/video adapters) send data-URI or
+    http(s) ``image_url`` parts; the Messages API rejects them. Anything else, including
+    blocks that are already Anthropic-shaped, passes through unchanged.
+    """
+    if not isinstance(content, list):
+        return content
+    out = []
+    for block in content:
+        if not (isinstance(block, dict) and block.get("type") == "image_url"):
+            out.append(block)
+            continue
+        ref = block.get("image_url")
+        url = (ref.get("url") if isinstance(ref, dict) else ref) or ""
+        match = _re.match(r"data:([^;,]+)?(;base64)?,(.*)$", url, _re.DOTALL)
+        if match and match.group(2):
+            source = {
+                "type": "base64",
+                "media_type": match.group(1) or "image/png",
+                "data": match.group(3),
+            }
+        else:
+            source = {"type": "url", "url": url}
+        out.append({"type": "image", "source": source})
+    return out
+
+
 class _AnthropicApi(_Api):
     """Anthropic Messages API (POST /v1/messages) via the `anthropic` SDK — the transport
     for Claude models. Differences from the OpenAI surface: `max_tokens` is required (not
@@ -452,7 +664,15 @@ class _AnthropicApi(_Api):
     kind = "anthropic"
 
     def __init__(
-        self, endpoint, model, temperature, seed, max_tokens, api_key, headers
+        self,
+        endpoint,
+        model,
+        temperature,
+        seed,
+        max_tokens,
+        api_key,
+        headers,
+        api_version=None,
     ):
         import anthropic
 
@@ -464,6 +684,7 @@ class _AnthropicApi(_Api):
             api_key=api_key
             or "dummy",  # real auth is a header (e.g. gateway subscription)
             default_headers=headers,
+            default_query={"api-version": api_version} if api_version else None,
             timeout=120,
         )
         self.model = model
@@ -481,16 +702,19 @@ class _AnthropicApi(_Api):
             if role == "system":
                 system.append(_content_text(m.get("content", "")))
             else:
-                convo.append({"role": role, "content": m.get("content", "")})
+                convo.append(
+                    {"role": role, "content": _anthropic_content(m.get("content", ""))}
+                )
         return ("\n\n".join(s for s in system if s) or None), convo
 
     def _create(self, messages):
         system, convo = self._split(messages)
+        _, temperature = _effective_sampling(self.seed, self.temperature)
         kw = {"model": self.model, "max_tokens": self.max_tokens, "messages": convo}
         if system:
             kw["system"] = system
         if self._send_temp:
-            kw["temperature"] = self.temperature
+            kw["temperature"] = temperature
         return self.client.messages.create(**kw)
 
     def _parse(self, r):
@@ -596,16 +820,22 @@ class _AnthropicApi(_Api):
                     )
                 convo.append({"role": "assistant", "content": blocks})
                 continue
-            convo.append({"role": role, "content": message.get("content", "")})
+            convo.append(
+                {
+                    "role": role,
+                    "content": _anthropic_content(message.get("content", "")),
+                }
+            )
         return ("\n\n".join(s for s in system if s) or None), convo
 
     def _create_tools(self, messages, tools, tool_choice):
         system, convo = self._split_tool_messages(messages)
+        _, temperature = _effective_sampling(self.seed, self.temperature)
         kw = {"model": self.model, "max_tokens": self.max_tokens, "messages": convo}
         if system:
             kw["system"] = system
         if self._send_temp:
-            kw["temperature"] = self.temperature
+            kw["temperature"] = temperature
         schemas = self._tool_schemas(tools)
         if schemas:
             kw["tools"] = schemas
@@ -644,6 +874,44 @@ class _AnthropicApi(_Api):
         )
 
 
+def _key_from_env(spec):
+    """Resolve an API key from ``api_key_env``: one name, a list, or a comma-separated list.
+
+    The first non-empty variable wins, so one config can serve a gateway and a local
+    endpoint that spell the key differently. Returns ``(key, var_name)``; the name lets
+    :meth:`LLMClient.from_config` decide whether this endpoint wants a gateway header.
+    """
+    import os
+
+    if not spec:
+        return None, None
+    names = spec if isinstance(spec, (list, tuple)) else str(spec).split(",")
+    for name in names:
+        name = str(name).strip()
+        if not name:
+            continue
+        val = os.environ.get(name)
+        if val:
+            return val, name
+    return None, None
+
+
+def _gateway_header(spec, key, key_var):
+    """The extra auth header to send, or None.
+
+    ``subscription_header`` is either a header name (always sent alongside the key) or a
+    ``{api_key_env_name: header}`` map, which sends the header only when the key came from
+    that variable — so one config can hit a gateway that needs it and a local endpoint
+    that does not.
+    """
+    if not spec or not key:
+        return None
+    if isinstance(spec, dict):
+        header = spec.get(key_var)
+        return {header: key} if header else None
+    return {spec: key}
+
+
 class LLMClient:
     def __init__(
         self,
@@ -654,6 +922,7 @@ class LLMClient:
         max_tokens=1024,
         api_key="none",
         headers=None,
+        api_version=None,
     ):
         self.endpoint = endpoint
         self.model = model
@@ -662,6 +931,9 @@ class LLMClient:
         self.max_tokens = max_tokens
         self.api_key = api_key or "none"  # Bearer token (OpenAI-compatible)
         self.headers = headers or None  # extra headers (e.g. gateway subscription key)
+        self.api_version = (
+            api_version or None
+        )  # Azure-style gateway `api-version` query param
         self.api = None  # pinned surface "chat" | "responses"; None = infer
         self.vision = False  # backend can accept images (set via from_config)
         self.image_format = "openai"  # openai (vLLM) | anthropic (Claude)
@@ -669,11 +941,20 @@ class LLMClient:
         self.no_tools = (
             False  # closed-book: never advertise tools to the model (chat())
         )
+        self.extra_body = None  # extra request-body fields (e.g. chat_template_kwargs)
         self._tape = None  # list of recorded responses (replay) or sink (record)
         self._pos = 0
         self._recording = False
+        # opt-in request log (profile --trace): one entry per recorded response, so a trace
+        # can re-send the exact requests to another platform. Off for `profile`.
+        self._capture_requests = False
+        self._requests = None
+        self._request_logs = []  # [(tape, requests)] — one pair per recorded run
         self._api = None  # backend, selected + built once on first real call
-        self._chat_api = None  # lazy; see _chat_backend()
+        self._chat_apis = (
+            {}
+        )  # (target, model) -> lazily built backend; see _chat_backend()
+        self._targets = {}  # name -> (endpoint, api_key, headers); see add_target()
         self._responses_ok = True  # False once /responses is probed and unsupported
         self.calls = []  # per-call timings
         self.prompt_tokens = []
@@ -689,21 +970,17 @@ class LLMClient:
     @classmethod
     def from_config(cls, llm):
         """Build from a cfg.llm dict. Secrets come from the environment, never the config file:
-        `api_key_env` names the env var holding the key; `subscription_header` (optional) sends
-        that same key as a custom header.
+        `api_key_env` names the env var holding the key (or a list/comma-separated list of
+        candidate names, first non-empty wins); `subscription_header` (optional) sends that
+        same key as a custom header, either always (a header name) or only for a given
+        key variable (a `{api_key_env_name: header}` map).
         """
-        import os
-
         llm = llm or {}
-        key = os.environ.get(llm["api_key_env"]) if llm.get("api_key_env") else None
+        key, key_var = _key_from_env(llm.get("api_key_env"))
         key = key or llm.get(
             "api_key"
         )  # direct value fallback (discouraged; prefer env)
-        headers = (
-            {llm["subscription_header"]: key}
-            if (llm.get("subscription_header") and key)
-            else None
-        )
+        headers = _gateway_header(llm.get("subscription_header"), key, key_var)
         c = cls(
             endpoint=llm.get("endpoint", "http://localhost:8000"),
             model=llm.get("model", ""),
@@ -712,12 +989,14 @@ class LLMClient:
             max_tokens=llm.get("max_tokens", 2048),
             api_key=key or "none",
             headers=headers,
+            api_version=llm.get("api_version"),
         )
         c.api = llm.get("api") or None
         c.vision = bool(llm.get("vision", False))
         c.image_format = llm.get("image_format", "openai")  # "anthropic" for Claude
         c.reasoning = llm.get("reasoning")  # gpt-oss reasoning effort (opt-in)
         c.no_tools = bool(llm.get("no_tools", False))  # closed-book mode (opt-in)
+        c.extra_body = llm.get("extra_body") or None
         return c
 
     def image_content(self, b64, media_type="image/png"):
@@ -736,9 +1015,122 @@ class LLMClient:
 
     def record_into(self, tape):
         self._tape, self._recording, self._pos = tape, True, 0
+        # always drop the previous log: after capture_requests(False) the old _requests
+        # would still be live and _log_request would append this run to the last trace
+        self._requests = None
+        if self._capture_requests:
+            self._requests = []
+            self._request_logs.append((tape, self._requests))
 
     def replay_from(self, tape):
         self._tape, self._recording, self._pos = list(tape), False, 0
+
+    def capture_requests(self, enabled=True):
+        """Also log each live call's request (messages, sampling params, usage, latency)
+        alongside its recorded response, from the next ``record_into`` on. A trace that
+        carries them can re-time the model on another platform (``pace-agent replay --scope llm``).
+        """
+        self._capture_requests = bool(enabled)
+
+    def requests_for(self, tape):
+        """The request log recorded alongside ``tape`` (index-aligned), or None."""
+        for recorded, requests in self._request_logs:
+            if recorded is tape:
+                return requests
+        return None
+
+    def _log_request(
+        self, kind, messages, usage, latency, model=None, target=None, **extra
+    ):
+        if not (self._recording and self._requests is not None):
+            return
+        entry = {"kind": kind, "messages": _copy.deepcopy(messages)}
+        entry.update({k: _copy.deepcopy(v) for k, v in extra.items() if v is not None})
+        if target:
+            # a call routed to another endpoint: retime() must send it there, not to the
+            # primary backend, and the extra_body below is the primary model's, not its
+            entry["target"] = target
+        if model and model != self.model:
+            entry["model_override"] = model
+        seed, temperature = _effective_sampling(self.seed, self.temperature)
+        entry.update(
+            params={
+                "model": model or self.model,
+                "temperature": temperature,
+                "seed": seed,
+                "max_tokens": self.max_tokens,
+                "extra_body": None if target else _copy.deepcopy(self.extra_body),
+            },
+            usage=dict(usage),
+            latency_s=latency,
+        )
+        self._requests.append(entry)
+
+    def retime(self, request, max_tokens=None, min_tokens=None):
+        """Send one recorded request (an entry of the request log) again and time it
+        (``replay --scope llm``). The recorded tools and sampling params are reused; the recorded
+        ``extra_body`` too, unless this client's config sets its own. A request recorded
+        against another model or endpoint (``model_override`` / ``target``) is sent there
+        again; a target this client does not have is an error, never a silent send to the
+        planner. Always on the
+        /chat/completions surface, streamed so time-to-first-token is observable; the
+        Anthropic transport cannot stream here and is timed end to end instead. Transient
+        upstream errors are retried like any live call; only the successful attempt is timed.
+        """
+        params = request.get("params") or {}
+        target = request.get("target")
+        overrides = {
+            "tools": request.get("tools"),
+            "tool_choice": request.get("tool_choice"),
+            "temperature": params.get("temperature"),
+            "seed": params.get("seed"),
+            "extra_body": (
+                self.extra_body
+                if self.extra_body is not None and not target
+                else params.get("extra_body")
+            ),
+        }
+        if target and target not in self._targets:
+            raise ValueError(
+                f"recorded request was routed to LLM target {target!r}, which this client "
+                "does not have; register it with add_target before replaying a "
+                "split-model trace"
+            )
+        api = self._chat_backend(request.get("model_override"), target)
+        last = None
+        for attempt in range(6):
+            try:
+                if hasattr(api, "stream"):
+                    return api.stream(
+                        request["messages"],
+                        max_tokens=max_tokens,
+                        min_tokens=min_tokens,
+                        **overrides,
+                    )
+                t0 = time.perf_counter()
+                if overrides["tools"]:
+                    msg, u = api.call_tools(
+                        request["messages"],
+                        overrides["tools"],
+                        overrides["tool_choice"] or "auto",
+                    )
+                    text, tool_calls = msg.get("content") or "", msg.get("tool_calls")
+                else:
+                    (text, u), tool_calls = api.call(request["messages"]), []
+                return {
+                    "text": text,
+                    "tool_calls": tool_calls or [],
+                    "usage": u,
+                    "ttft_s": None,
+                    "latency_s": time.perf_counter() - t0,
+                    "chunks": None,
+                }
+            except Exception as e:  # noqa: BLE001 - retry any transient error
+                last = e
+                if attempt == 5 or not _is_transient_upstream(e):
+                    break
+                time.sleep(min(2 ** (attempt + 1), 32))
+        raise last
 
     def metrics(self):
         """Token accounting from the API `usage`; each field is None when unavailable
@@ -776,16 +1168,30 @@ class LLMClient:
         t = time.perf_counter()
         with shims.tagged("model"):  # LLM time is model, not tool-io (7.13a)
             text, u = self._send(messages)
-        self.calls.append(time.perf_counter() - t)
+        dt = time.perf_counter() - t
+        self.calls.append(dt)
         self.prompt_tokens.append(u["prompt"])
         self.completion_tokens.append(u["completion"])
         self.cached_tokens.append(u["cached"])
         self.reasoning_tokens.append(u["reasoning"])
         if self._recording:
+            self._log_request("complete", messages, u, dt)
             self._tape.append(text)
         return text
 
-    def chat(self, messages, tools=None, tool_choice="auto"):
+    def add_target(self, name, endpoint, api_key="none", headers=None):
+        """Register another endpoint that :meth:`chat` can send to via ``target=name``.
+
+        Calls to a target are recorded on this client's tape and counted in its stats, so
+        an agent that splits work across servers (e.g. vision on a local vLLM) still
+        replays offline from one trajectory. The target never inherits this client's
+        headers (a gateway subscription key is not sent to it) or ``image_format``: it
+        speaks OpenAI chat completions unless its model is a Claude model.
+        """
+        self._targets[name] = (endpoint, api_key or "none", headers or None)
+        self._chat_apis = {k: v for k, v in self._chat_apis.items() if k[0] != name}
+
+    def chat(self, messages, tools=None, tool_choice="auto", model=None, target=None):
         """One OpenAI-style tool-calling turn.
 
         Returns a normalized assistant message ``{"content": str|None, "tool_calls":
@@ -793,6 +1199,9 @@ class LLMClient:
         to call a tool or answer. Recorded/replayed on the SAME tape as ``complete`` (each
         entry is just the returned message), so a function-calling agent is deterministically
         replayable. Tool calls always use the /chat/completions surface.
+
+        ``model`` overrides the configured model for this call only; ``target`` names an
+        endpoint registered with :meth:`add_target`.
 
         In closed-book mode (``no_tools``) any supplied ``tools`` are dropped so the model is
         never told a tool exists; it must answer from its own reasoning.
@@ -807,17 +1216,28 @@ class LLMClient:
 
         t = time.perf_counter()
         with shims.tagged("model"):
-            msg, u = self._send_tools(messages, tools, tool_choice)
-        self.calls.append(time.perf_counter() - t)
+            msg, u = self._send_tools(messages, tools, tool_choice, model, target)
+        dt = time.perf_counter() - t
+        self.calls.append(dt)
         self.prompt_tokens.append(u["prompt"])
         self.completion_tokens.append(u["completion"])
         self.cached_tokens.append(u["cached"])
         self.reasoning_tokens.append(u["reasoning"])
         if self._recording:
+            self._log_request(
+                "chat",
+                messages,
+                u,
+                dt,
+                model=model,
+                target=target,
+                tools=tools,
+                tool_choice=tool_choice,
+            )
             self._tape.append(msg)
         return msg
 
-    def _chat_backend(self):
+    def _chat_backend(self, model=None, target=None):
         """Return the lazily built backend used for tool calling.
 
         On an OpenAI-style endpoint tool calling is a chat-completions concept, so route
@@ -830,22 +1250,43 @@ class LLMClient:
         Returns:
             An ``_Api`` exposing ``call_tools`` for the endpoint's real wire protocol.
         """
-        if self._chat_api is None:
+        model = model or self.model
+        key = (target, model)
+        if key not in self._chat_apis:
+            if target is None:
+                endpoint, api_key, headers = self.endpoint, self.api_key, self.headers
+            elif target in self._targets:
+                endpoint, api_key, headers = self._targets[target]
+            else:
+                raise ValueError(
+                    f"unknown LLM target {target!r}; call add_target first"
+                )
             args = (
-                self.endpoint,
-                self.model,
+                endpoint,
+                model,
                 self.temperature,
                 self.seed,
                 self.max_tokens,
-                self.api_key,
-                self.headers,
+                api_key,
+                headers,
+                self.api_version if target is None else None,
             )
-            self._chat_api = (
-                _AnthropicApi(*args) if self._is_anthropic() else _ChatApi(*args)
+            # a target's protocol follows its own model, not this client's image_format
+            anthropic = (
+                str(model).lower().startswith("claude")
+                if target is not None
+                else self._is_anthropic(model)
             )
-        return self._chat_api
+            self._chat_apis[key] = (
+                _AnthropicApi(*args) if anthropic else _ChatApi(*args)
+            )
+            # the config's extra_body (e.g. chat_template_kwargs) belongs to the main
+            # endpoint's served model; a named target is a different server
+            if target is None:
+                self._chat_apis[key].extra_body = self.extra_body
+        return self._chat_apis[key]
 
-    def _send_tools(self, messages, tools, tool_choice):
+    def _send_tools(self, messages, tools, tool_choice, model=None, target=None):
         """Call ``/chat/completions`` with tools, retrying transient upstream errors.
 
         Retries up to six times with exponential backoff on timeouts, rate limits, and
@@ -853,7 +1294,7 @@ class LLMClient:
         Returns ``(assistant_message, usage)`` — the same normalized pair as
         :meth:`_ChatApi.call_tools`.
         """
-        api = self._chat_backend()
+        api = self._chat_backend(model, target)
         last = None
         for attempt in range(6):
             try:
@@ -888,10 +1329,12 @@ class LLMClient:
             return resp
         from pace_agent import shims
 
+        conversation = list(self._history)  # the full turn, however it is transported
         t = time.perf_counter()
         with shims.tagged("model"):
             text, u, rid = self._send_session(new_messages)
-        self.calls.append(time.perf_counter() - t)
+        dt = time.perf_counter() - t
+        self.calls.append(dt)
         self.prompt_tokens.append(u["prompt"])
         self.completion_tokens.append(u["completion"])
         self.cached_tokens.append(u["cached"])
@@ -899,6 +1342,7 @@ class LLMClient:
         self._prev_response_id = rid
         self._history.append({"role": "assistant", "content": text})
         if self._recording:
+            self._log_request("send", conversation, u, dt)
             self._tape.append(text)
         return text
 
@@ -913,13 +1357,13 @@ class LLMClient:
         text, u = self._send(self._history)  # portable full-history resend
         return text, u, None
 
-    def _is_anthropic(self):
+    def _is_anthropic(self, model=None):
         # Claude speaks the native Messages API, not OpenAI /chat|/responses. The explicit
         # switch is image_format="anthropic" (config-driven); a "claude*" model id is a
         # convenience fallback so a mis-set image_format still routes correctly.
-        return self.image_format == "anthropic" or str(self.model).lower().startswith(
-            "claude"
-        )
+        return self.image_format == "anthropic" or str(
+            model or self.model
+        ).lower().startswith("claude")
 
     def _backend(self):
         # `api` pins the surface and wins over the Claude guess because it is deliberate; left
@@ -938,6 +1382,7 @@ class LLMClient:
                 self.max_tokens,
                 self.api_key,
                 self.headers,
+                self.api_version,
             )
             if self.api == "chat":
                 self._api = _ChatApi(*args)
@@ -950,6 +1395,7 @@ class LLMClient:
                 resp = _ResponsesApi(*args)
                 self._responses_ok = resp.ping()
                 self._api = resp if self._responses_ok else _ChatApi(*args)
+            self._api.extra_body = self.extra_body
         return self._api
 
     def _send(self, messages):

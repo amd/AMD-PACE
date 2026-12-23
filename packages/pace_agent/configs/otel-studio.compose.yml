@@ -1,0 +1,14 @@
+# Local viewer for PACE Agent traces. The browser UI and OTLP/HTTP share port 3000.
+services:
+  studio:
+    image: agentscope/studio:v1.0.9
+    ports:
+      - "${PACE_AGENT_STUDIO_BIND:-127.0.0.1}:${PACE_AGENT_STUDIO_PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      HOME: /app/data
+    volumes:
+      - studio-data:/app/data
+
+volumes:
+  studio-data:

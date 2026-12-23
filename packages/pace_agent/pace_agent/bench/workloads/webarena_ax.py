@@ -172,11 +172,40 @@ def get_bounding_client_rect(browser, backend_node_id: str) -> dict[str, Any]:
         return {"result": {"subtype": "error"}}
 
 
+def _node_rect(browser, backend_node_id: str):
+    """Per-node viewport box ``[x, y, w, h]`` via getBoundingClientRect, or None if unavailable."""
+    response = get_bounding_client_rect(browser, backend_node_id)
+    if response.get("result", {}).get("subtype", "") == "error":
+        return None
+    value = response["result"]["value"]
+    return [value["x"], value["y"], value["width"], value["height"]]
+
+
+def _text_box_needs_naive(box, config, current_viewport_only: bool) -> bool:
+    """True if a batched text box could be in the viewport, so its naive box must be used.
+
+    The naive box shares the batched box's top-left corner but can be taller or wider (up to ~1.7x
+    in the pages measured), so a box within one box-size of the viewport is treated as possibly
+    visible. With no viewport to test against, or the whole tree wanted, every text box is re-measured.
+    """
+    if config is None or not current_viewport_only:
+        return True
+    x, y, w, h = box
+    return (
+        x - w < config["win_width"]
+        and x + 2 * w > 0
+        and y - h < config["win_height"]
+        and y + 2 * h > 0
+    )
+
+
 def _boxes_batched(browser):
     """All boxes in ONE CDP call (DOMSnapshot.captureSnapshot), keyed by backendNodeId — the pace
-    path. Replaces the naive path's 2 round-trips PER NODE with a single batched call, and matches
-    the naive boxes EXACTLY (incl. text nodes, whose box is the union of their text-line boxes,
-    mirroring naive's Range.getBoundingClientRect). Viewport-relative CSS px (device-scale = 1).
+    path. Replaces the naive path's 2 round-trips PER NODE with a single batched call. Element
+    boxes match naive exactly, and single-line text boxes do too (text boxes are the union of their
+    line boxes, mirroring naive's Range.getBoundingClientRect). Multi-line text is NOT exact: the
+    batched height can be ~20-40 px shorter than naive's, so fetch_page_accessibility_tree re-measures
+    text nodes that could be in the viewport. Viewport-relative CSS px (device-scale = 1).
     """
     snap = browser.execute_cdp_cmd(
         "DOMSnapshot.captureSnapshot", {"computedStyles": []}
@@ -255,18 +284,27 @@ def fetch_page_accessibility_tree(
         if node["role"]["value"] == "RootWebArea":
             # always inside the viewport
             node["union_bound"] = [0.0, 0.0, 10.0, 10.0]
-        elif batched is not None:
-            node["union_bound"] = batched.get(backend_node_id)  # pace: batched lookup
-        else:
-            response = get_bounding_client_rect(browser, backend_node_id)
-            if response.get("result", {}).get("subtype", "") == "error":
-                node["union_bound"] = None
+        elif batched is not None and backend_node_id in batched:
+            box = batched[backend_node_id]
+            role = node["role"]["value"]
+            if role == "ListMarker":
+                # a list bullet is a ::marker pseudo-element: naive's getBoundingClientRect cannot
+                # measure it (it returns an error, so naive drops the node), and the batched box
+                # would keep it. Ask the node exactly as naive does.
+                node["union_bound"] = _node_rect(browser, backend_node_id)
+            elif role == "StaticText" and _text_box_needs_naive(
+                box, info.get("config"), current_viewport_only
+            ):
+                # pace: a text box that might be in view is measured as naive does, since the
+                # batched height of multi-line text can flip its in-viewport ratio
+                node["union_bound"] = _node_rect(browser, backend_node_id)
             else:
-                x = response["result"]["value"]["x"]
-                y = response["result"]["value"]["y"]
-                width = response["result"]["value"]["width"]
-                height = response["result"]["value"]["height"]
-                node["union_bound"] = [x, y, width, height]
+                node["union_bound"] = box  # pace: batched lookup
+        else:
+            # naive path, or pace for a node the batched snapshot has no box for (e.g. disabled
+            # controls inside a <video>): ask the node directly, exactly as naive does, so pace
+            # never drops a node that naive keeps.
+            node["union_bound"] = _node_rect(browser, backend_node_id)
 
     # filter nodes that are not in the current viewport
     if current_viewport_only:

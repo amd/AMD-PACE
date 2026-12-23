@@ -70,6 +70,43 @@ class TestResolve(unittest.TestCase):
     def test_malformed_block_is_rejected(self):
         with self.assertRaises(ConfigError):
             score.resolve("gold")
+        with self.assertRaises(ConfigError):
+            score.resolve({"method": "fuzzy"})
+
+    def test_hash_match_does_not_treat_a_shared_number_as_the_same_database(self):
+        gold = "12" + "ab" * 31
+        other = "99" + "ab" * 30 + "12"
+        self.assertEqual(len(gold), 64)
+        self.assertEqual(len(other), 64)
+        self.assertTrue(score.match_loose(other, gold))
+        self.assertFalse(score.match_strict(other, gold))
+        missed = score.grade(other, gold, {"method": "hash"})
+        self.assertIs(missed["match_strict"], False)
+        self.assertIs(missed["match_loose"], False)
+        state_only = score.grade(gold, gold, {"method": "hash"}, outputs_ok=False)
+        self.assertIs(state_only["match_strict"], False)
+        self.assertIs(state_only["match_loose"], True)
+        full = score.grade(gold, gold, {"method": "hash"}, outputs_ok=True)
+        self.assertIs(full["match_strict"], True)
+
+
+class TestPassHatK(unittest.TestCase):
+    def test_pass_k_is_the_unbiased_estimator(self):
+        rows = [
+            {"task_id": "a", "trial": 0, "match_strict": True},
+            {"task_id": "a", "trial": 1, "match_strict": True},
+            {"task_id": "b", "trial": 0, "match_strict": True},
+            {"task_id": "b", "trial": 1, "match_strict": False},
+        ]
+        hats = score.pass_hat_k(rows)
+        self.assertAlmostEqual(hats["1"], 0.75)
+        self.assertAlmostEqual(hats["2"], 0.5)
+        agg = score.aggregate(rows)
+        self.assertEqual(agg["pass_k"], hats)
+
+    def test_rows_without_a_trial_do_not_grow_a_pass_k(self):
+        agg = score.aggregate([{"match_strict": True, "match_loose": True}])
+        self.assertNotIn("pass_k", agg)
 
 
 if __name__ == "__main__":

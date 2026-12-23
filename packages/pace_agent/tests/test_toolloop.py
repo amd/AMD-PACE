@@ -89,7 +89,7 @@ class TestRunToolLoop(unittest.TestCase):
 
 class TestSandboxAgentIntegration(unittest.TestCase):
     """The sandbox tool agent is the nsjail integration template: execute_code is a
-    side-effecting PACE Agent op (recorded, never re-run on replay)."""
+    PACE Agent sandbox op (recorded, never re-run on replay)."""
 
     def _script(self):
         return [
@@ -107,7 +107,10 @@ class TestSandboxAgentIntegration(unittest.TestCase):
         from pace_agent.examples import sandbox_tool_agent as sta
         from pace_agent.registry import get_tool
 
-        self.assertFalse(get_tool("execute_code").side_effect_free)
+        tool = get_tool("execute_code")
+        self.assertFalse(tool.side_effect_free)
+        self.assertTrue(tool.sandbox)
+        self.assertEqual(tool.bucket, "sandbox")
 
         runs = {"n": 0}
 

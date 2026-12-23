@@ -19,6 +19,7 @@ temp-page helper and all skipping cleanly when no Chrome is available:
                                 over a real browser to complete a task; skipped by default.
 """
 
+import contextlib
 import getpass
 import json
 import os
@@ -29,6 +30,7 @@ import unittest
 import urllib.parse
 import urllib.request
 import warnings
+from unittest import mock
 
 from pace_agent.bench.workloads.browser import (
     BrowserUnavailable,
@@ -44,8 +46,9 @@ WIRED_OPS = {"dedup", "html_parse", "json_serialize", "json_deserialize"}
 _WEBVOYAGER = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "pace_agent",
-    "examples",
-    "webvoyager.py",
+    "benchmarks",
+    "webvoyager",
+    "adapter.py",
 )
 
 _NAV = ["Home", "Products", "Deals", "Cart", "Sign in", "Support", "About"]
@@ -79,6 +82,63 @@ class StubLLM:
         if self._recording and self._tape is not None:
             self._tape.append(r)
         return r
+
+
+class TestWebvoyagerTrace(unittest.TestCase):
+    def test_observe_spans_are_children_of_the_live_attempt(self):
+        try:
+            import duckdb  # noqa: F401
+            from opentelemetry.sdk import trace  # noqa: F401
+        except ImportError:
+            self.skipTest("the otel extra is not installed")
+        from pace_agent.tracing.store import live_run
+        from pace_agent.tracing.session import tracing_run
+        from pace_agent.config import RunConfig
+        from pace_agent.benchmarks.webvoyager import adapter as webvoyager
+        from pace_agent.otel import agent_span
+
+        br = mock.Mock()
+        br.observe_ax.return_value = ("[1] heading Example Domain", {})
+        br.driver.current_url = "https://example.com/"
+        br.driver.page_source = "<h1>Example Domain</h1>"
+        llm = StubLLM(["Action: Scroll [WINDOW]; down", "ANSWER: Example Domain"])
+        cfg = RunConfig(otel={"duckdb": True, "otlp_endpoint": False})
+
+        with tempfile.TemporaryDirectory() as out:
+            with (
+                mock.patch.object(webvoyager, "open_browser", return_value=br),
+                tracing_run(cfg, out),
+                agent_span("webvoyager"),
+                live_run(1, agent="webvoyager"),
+            ):
+                result = webvoyager.WebVoyagerAdapter().run(
+                    llm, {"capture_snapshots": False}
+                )
+            with open(os.path.join(out, "otel_traces.jsonl")) as f:
+                spans = [
+                    span
+                    for line in f
+                    for resource in json.loads(line)["resourceSpans"]
+                    for scope in resource["scopeSpans"]
+                    for span in scope["spans"]
+                ]
+
+        self.assertEqual(result["answer"], "Example Domain")
+        self.assertEqual(br.observe_ax.call_count, 2)
+        attempt = next(
+            s
+            for s in spans
+            if s["name"] == "invoke_agent webvoyager" and s.get("parentSpanId")
+        )
+        observes = [s for s in spans if s["name"] == "observe"]
+        self.assertEqual(len(observes), 2)
+        for span in observes:
+            self.assertEqual(span["traceId"], attempt["traceId"])
+            self.assertEqual(span["parentSpanId"], attempt["spanId"])
+            attrs = {a["key"]: a["value"] for a in span["attributes"]}
+            self.assertEqual(attrs["pace_agent.run"], {"intValue": "1"})
+            self.assertEqual(attrs["pace.node.name"], {"stringValue": "observe"})
+            self.assertNotIn("gen_ai.tool.name", attrs)
 
 
 def _realistic_page(n_elements=120):
@@ -208,6 +268,60 @@ class _BrowserPageTest(unittest.TestCase):
         return f"file://{path}"
 
 
+class TestParseActionBlankType(unittest.TestCase):
+    """A `Type [n];` with no text used to crash the parser (IndexError on an empty line list),
+    failing the whole task at step 0. It is now reported as unparsed, so the step warns.
+    """
+
+    def test_blank_type_text_is_unparsed_not_a_crash(self):
+        from pace_agent.benchmarks.webvoyager.adapter import _parse_action
+
+        for text in ("Action: Type [5]; \n", "Action: Type [5];   ", "Type 5;\n\n  \n"):
+            self.assertEqual(_parse_action(text), ("stop", None), repr(text))
+
+    def test_typed_text_still_parses(self):
+        from pace_agent.benchmarks.webvoyager.adapter import _parse_action
+
+        self.assertEqual(
+            _parse_action("Action: Type [5]; hello"), ("type", ("5", "hello"))
+        )
+        self.assertEqual(_parse_action("Action: Type [5]; [ ]"), ("type", ("5", " ")))
+
+
+class TestParseActionFormats(unittest.TestCase):
+    """The parser accepts every action format the system prompt specifies. A scroll written as
+    the prompt asks, ``Scroll [WINDOW]; [down]``, used to be rejected as unparsed."""
+
+    def test_prompt_formats_parse(self):
+        from pace_agent.benchmarks.webvoyager.adapter import _parse_action
+
+        cases = {
+            "Action: Click [2337]": ("click", "2337"),
+            "Action: Type [5]; [Emily Midkiff]": ("type", ("5", "Emily Midkiff")),
+            "Action: Scroll [WINDOW]; [down]": ("scroll", ("WINDOW", "down")),
+            "Action: Scroll [WINDOW]; [up]": ("scroll", ("WINDOW", "up")),
+            "Action: Scroll [1]; [down]": ("scroll", ("1", "down")),
+            "Action: Scroll [WINDOW]; down": ("scroll", ("WINDOW", "down")),
+            "Action: Scroll [50]; down": ("scroll", ("50", "down")),
+            "Action: Scroll 1 up": ("scroll", ("1", "up")),
+            "Action: Wait": ("wait", None),
+            "Action: GoBack": ("goback", None),
+            "Action: Google": ("google", None),
+            "Action: ANSWER; [fluffy]": ("answer", "[fluffy]"),
+        }
+        for text, expected in cases.items():
+            self.assertEqual(_parse_action(text), expected, text)
+
+    def test_the_thought_before_the_action_does_not_leak_in(self):
+        from pace_agent.benchmarks.webvoyager.adapter import _parse_action
+
+        text = (
+            "Thought: Let me scroll down to see the abstract.\n\n"
+            "Action: Scroll [WINDOW]; [down]"
+        )
+        self.assertEqual(_parse_action(text), ("scroll", ("WINDOW", "down")))
+
+
 class TestWebvoyagerAgent(_BrowserPageTest):
     def test_headless_flag_is_configurable_without_dropping_anti_bot_flags(self):
         visible = _browser_flags(False)
@@ -254,12 +368,12 @@ class TestWebvoyagerAgent(_BrowserPageTest):
 
     def test_webvoyager_live_stub(self):
         _require_browser()
-        from pace_agent.examples import webvoyager
+        from pace_agent.benchmarks.webvoyager import adapter as webvoyager
 
         page = self._page(
             "<html><body><h1>Example Domain</h1></body></html>", "example.html"
         )
-        r = webvoyager.run(
+        r = webvoyager.WebVoyagerAdapter().run(
             StubLLM(["ANSWER: Example Domain"]),
             {"query": "heading?", "start_url": page, "max_iter": 4},
         )
@@ -269,6 +383,48 @@ class TestWebvoyagerAgent(_BrowserPageTest):
         self.assertEqual(r["answer"], "Example Domain")
         self.assertEqual(r["modality"], "text")
         self.assertIn("median", r["per_node"]["observe"])
+
+    def test_browser_actions_are_traced_tool_calls(self):
+        _require_browser()
+        try:
+            import duckdb
+        except ImportError:
+            self.skipTest("duckdb is not installed")
+        from pace_agent.tracing.session import tracing_run
+        from pace_agent.benchmarks.webvoyager import adapter as webvoyager
+
+        page = self._page(
+            "<html><body><h1>Example Domain</h1></body></html>", "example.html"
+        )
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+
+        class Cfg:
+            otel = {"duckdb": True}
+
+        llm = StubLLM(
+            ["Thought: look.\nAction: Scroll [WINDOW]; down", "ANSWER: Example Domain"]
+        )
+        with tracing_run(Cfg(), out):
+            r = webvoyager.WebVoyagerAdapter().run(
+                llm, {"query": "heading?", "start_url": page, "max_iter": 4}
+            )
+        self.assertTrue(r["reached_answer"])
+        con = duckdb.connect(os.path.join(out, "otel_traces.duckdb"), read_only=True)
+        calls = con.execute(
+            "SELECT tool_name, tool_type FROM tool_calls WHERE tool_type = 'function'"
+        ).fetchall()
+        args = json.loads(
+            json.loads(
+                con.execute(
+                    "SELECT payload_json FROM observations WHERE event_name = 'scroll'"
+                ).fetchone()[0]
+            )["arguments"]
+        )
+        con.close()
+        # the model's ANSWER is its last model turn, not a browser action
+        self.assertEqual(calls, [("scroll", "function")])
+        self.assertEqual(args, {"arg": ["WINDOW", "down"], "url": page})
 
     def test_browser_click_and_read(self):
         _require_browser()
@@ -384,6 +540,181 @@ class TestWebvoyagerOpsE2E(_BrowserPageTest):
                         call.args, call.kw, reference="naive", candidate="optimized"
                     )
                 self.assertTrue(ok, f"{call.op}: optimized != naive on real input")
+
+
+class TestWebvoyagerBrowserE2EReplay(_BrowserPageTest):
+    """`optimize --replay` on a recorded browser run replays the whole agent offline over its
+    recorded page snapshots, the naive path with the naive observe and the optimized path with
+    the pace observe, and measures both end-to-end times instead of projecting them."""
+
+    _REPLIES = [
+        "Thought: look further.\nAction: Scroll [WINDOW]; [down]",
+        "Thought: found it.\nAction: ANSWER; Laptop search results",
+    ]
+
+    def setUp(self):
+        _require_browser()
+        from unittest import mock
+
+        patcher = mock.patch("pace_agent.replay.browser_snapshot.SETTLE_S", 0.1)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _recorded_run(self, replies=None):
+        from pace_agent.profile.profiler import import_agent
+        from pace_agent.rundir import RunDir
+
+        traj = Recorder().record(
+            import_agent(_WEBVOYAGER),
+            StubLLM(replies or self._REPLIES),
+            _WEBVOYAGER,
+            task={
+                "query": "What is the page heading?",
+                "start_url": self._page(_realistic_page(60)),
+                "max_iter": 4,
+                "capture_snapshots": True,
+            },
+            ctx=CaptureContext(),
+        )
+        traj.meta["replay_mode"] = "browser-snapshot"
+        traj.meta["snapshots"] = traj.meta["result"]["snapshots"]
+        # pages live on the one snapshots key, not on the step records
+        self.assertFalse(any("html" in s for s in traj.meta["result"]["per_step"]))
+        self.assertEqual(len(traj.meta["snapshots"]), 2)
+        run_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, run_dir)
+        traj.save(run_dir)
+        RunDir(run_dir).write_result({"cmd": "profile"})
+        return run_dir, traj
+
+    def test_both_paths_are_replayed_and_measured_end_to_end(self):
+        from pace_agent.optimize import optimize
+
+        run_dir, _ = self._recorded_run()
+        r = optimize(run_dir, num_runs=1, replay="both")
+        self.assertEqual(r["replay_mode"], "browser-e2e")
+        self.assertTrue(r["valid"], r.get("invalid_reason"))
+        self.assertEqual(
+            r["e2e_source"], {"reference": "measured", "candidate": "measured"}
+        )
+        self.assertEqual(r["replay_contract"]["paths"], ["naive", "optimized"])
+        self.assertEqual(r["n_snapshots"], 2)
+        self.assertEqual([p["step"] for p in r["per_step"]], [1, 2])
+        self.assertGreater(r["e2e"]["reference"]["median"], 0)
+        self.assertGreater(r["e2e"]["candidate"]["median"], 0)
+        self.assertIn("e2e_projected_candidate", r)
+        self.assertIn("not_replayed_s", r["live_equivalent"])
+        with open(os.path.join(run_dir, "report.md")) as f:
+            self.assertIn("end-to-end browser replay", f.read())
+
+    def test_each_path_observes_with_its_own_implementation(self):
+        from unittest import mock
+
+        from pace_agent.optimize import optimize
+
+        run_dir, _ = self._recorded_run()
+        real = SeleniumBrowser.observe_ax
+        seen = []
+
+        def spy(br, impl="naive"):
+            seen.append(impl)
+            return real(br, impl)
+
+        fixed = {"naive_ms": 10.0, "pace_ms": 1.0, "parity": True}
+        with (
+            mock.patch.object(SeleniumBrowser, "observe_ax", spy),
+            mock.patch("pace_agent.replay.browser_replay._isolate", return_value=fixed),
+        ):
+            for path, impl, source in (
+                ("naive", "naive", {"reference": "measured", "candidate": "projected"}),
+                (
+                    "optimized",
+                    "pace",
+                    {"reference": "projected", "candidate": "measured"},
+                ),
+            ):
+                seen.clear()
+                r = optimize(run_dir, num_runs=1, replay=path)
+                self.assertEqual(seen, [impl, impl], path)
+                self.assertEqual(r["e2e_source"], source, path)
+
+    def test_a_missing_page_snapshot_is_a_divergence_not_a_speedup(self):
+        from pace_agent.optimize import optimize
+        from pace_agent.replay import Trajectory
+
+        run_dir, traj = self._recorded_run()
+        traj.meta["snapshots"] = traj.meta["snapshots"][:1]
+        traj.save(run_dir)
+        self.assertEqual(len(Trajectory.load(run_dir).meta["snapshots"]), 1)
+        r = optimize(run_dir, num_runs=1, replay="optimized")
+        self.assertFalse(r["valid"])
+        self.assertIsNone(r["e2e_speedup"])
+        self.assertNotIn("e2e", r)
+        self.assertIn("1 page snapshot", r["replay_contract"]["divergence"])
+
+    def test_covered_ops_are_timed_and_parity_checked(self):
+        from pace_agent.optimize import optimize
+
+        run_dir, _ = self._recorded_run()
+        r = optimize(run_dir, num_runs=1, replay="both")
+        self.assertTrue(r["valid"], r.get("invalid_reason"))
+        self.assertTrue(r["op_parity_all"])
+        self.assertTrue(r["ops"])
+        for name, o in r["ops"].items():
+            self.assertTrue(o["parity"], name)
+            self.assertGreaterEqual(o["calls"], 1, name)
+        # the projection counts the covered ops as well as the observe
+        self.assertAlmostEqual(
+            r["e2e"]["recoverable_s"],
+            r["e2e"]["recoverable_observe_s"] + r["e2e"]["recoverable_ops_s"],
+        )
+
+    def test_a_candidate_op_that_changes_output_invalidates_the_run(self):
+        from unittest import mock
+
+        from pace_agent.optimize import optimize
+
+        run_dir, _ = self._recorded_run()
+        with contextlib.ExitStack() as stack:
+            for name in WIRED_OPS:
+                stack.enter_context(
+                    mock.patch.object(get_tool(name), "parity", return_value=False)
+                )
+            r = optimize(run_dir, num_runs=1, replay="both")
+        self.assertFalse(r["valid"])
+        self.assertFalse(r["op_parity_all"])
+        self.assertIn("op ", r["invalid_reason"])
+        # no speedup is claimed for output that differs
+        self.assertIsNone(r["e2e_speedup"])
+        self.assertIsNone(r["e2e"]["speedup"])
+        self.assertIsNone(r["e2e"]["pct_faster"])
+        self.assertIsNone(r["live_equivalent"]["pct_faster"])
+        with open(os.path.join(run_dir, "report.md")) as f:
+            self.assertIn("INVALID", f.read())
+
+    def test_a_wait_action_is_not_slept_in_the_replay(self):
+        from unittest import mock
+
+        from pace_agent.optimize import optimize
+
+        replies = [
+            "Thought: let it load.\nAction: Wait",
+            "Thought: found it.\nAction: ANSWER; Laptop search results",
+        ]
+        with mock.patch.object(SeleniumBrowser, "wait") as live_wait:
+            run_dir, _ = self._recorded_run(replies)
+            self.assertTrue(live_wait.called)  # the live run waited
+            live_wait.reset_mock()
+            r = optimize(run_dir, num_runs=1, replay="both")
+        self.assertTrue(r["valid"], r.get("invalid_reason"))
+        live_wait.assert_not_called()
+
+    def test_without_replay_only_the_observe_ab_runs(self):
+        from pace_agent.optimize import optimize
+
+        run_dir, _ = self._recorded_run()
+        r = optimize(run_dir, num_runs=1)
+        self.assertEqual(r["replay_mode"], "browser-snapshot")
 
 
 class TestWebvoyagerLiveLLME2E(_BrowserPageTest):

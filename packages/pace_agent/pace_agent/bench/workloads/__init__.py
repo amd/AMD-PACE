@@ -6,6 +6,6 @@
 
 """Browser support for agent examples: the Selenium helper the browser examples drive.
 
-Running a suite of tasks is `profile`'s job (`pace-agent profile <agent> --config <cfg>`), not this
+Running a suite of tasks is `profile`'s job (`pace-agent profile --benchmark <name> --config <cfg>`), not this
 package's.
 """

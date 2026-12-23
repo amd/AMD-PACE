@@ -16,7 +16,7 @@ _EXAMPLES = os.path.join(_PACE_AGENT, "examples")
 
 class TestNoExampleImports(unittest.TestCase):
     """Architectural invariant: examples depend on PACE Agent; PACE Agent core NEVER imports from
-    pace_agent.examples. (A namespace string like "pace_agent.examples.webvoyager" resolved at runtime
+    pace_agent.examples. (A namespace string like "pace_agent.examples.basic_example" resolved at runtime
     is fine — this checks real import statements via the AST, not string literals.)"""
 
     def test_core_never_imports_examples(self):

@@ -34,7 +34,7 @@ the distribution automatically on discovery, or passed explicitly.
 
 ## Honest reporting
 
-`pace-agent bench tools --list` labels each tier by kind, including provider provenance:
+`pace-agent bench --list` labels each tier by kind, including provider provenance:
 
 ```
 vector_search  [cpu-compute] tiers=naive (reference), optimized (candidate), pace (provider: amd-pace 0.3.1)
@@ -46,11 +46,11 @@ vector_search  [cpu-compute] tiers=naive (reference), optimized (candidate), pac
 ## Using a provider
 
 ```bash
-pace-agent bench tools --tiers naive,optimized,pace      # microbench; pace column skips if unavailable
-pace-agent optimize run/ --impl pace
+pace-agent bench --tiers naive,optimized,pace                  # microbench; pace column skips if unavailable
+pace-agent replay run/ --scope tools --provider pace           # the provider as the optimized tools
 ```
 
-`optimize` re-times only the ops the provider covers and projects the honest end-to-end (the
+`replay` re-times only the ops the provider covers and projects the honest end-to-end (the
 un-covered ops keep their naive time); it reports candidate coverage, and **zero candidate
 coverage is reported as invalid** (never a provider speedup). See
 [deterministic-replay.md](deterministic-replay.md) for candidate coverage and the replay

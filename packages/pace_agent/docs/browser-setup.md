@@ -75,5 +75,5 @@ libasound2 libgbm1`). Override the locations with `PACE_AGENT_CHROME_BIN` /
 
 ```bash
 pace-agent check            # expect [ok] selenium and [ok] chrome
-pace-agent profile pace_agent.examples.webvoyager --config packages/pace_agent/configs/pace_agent_wv_vision.json --out run/
+pace-agent profile --benchmark webvoyager --config packages/pace_agent/configs/pace_agent_wv_vision.json --out run/
 ```

@@ -12,11 +12,11 @@ executor (and the ``gaia-planner`` loop it powers). The agent is a plain
 
 Two integration points are shown:
 
-- **execute_code** is registered as a PACE Agent op with ``side_effect_free=False`` because a
+- **execute_code** is registered as a PACE Agent sandbox op (``sandbox=True``) because a
   real sandbox mutates a workspace / spawns a subprocess and is non-deterministic. PACE Agent
-  records its output and **reuses it on replay instead of re-executing it**, so
-  ``pace-agent optimize`` never re-runs the sandbox. Its wall time is attributed (bucket
-  ``tool_io``) but, correctly, never claimed as CPU-optimizable.
+  records its output and **reuses it on replay instead of re-executing it**: only
+  ``pace-agent replay --scope sandbox`` runs the recorded code again. Its wall time is
+  attributed (bucket ``sandbox``) but, correctly, never claimed as CPU-optimizable.
 
 - the executor is **pluggable** via :func:`set_executor`. Out of the box a tiny deterministic
   in-process executor keeps the example runnable/offline; wire the real sandbox with::
@@ -103,15 +103,10 @@ def set_executor(fn):
     _EXECUTOR = fn
 
 
-@_register_op("execute_code", bucket="tool_io", io_pattern=True)
+@_register_op("execute_code", io_pattern=True, sandbox=True)
 def _execute_code(code, language="python", stdin=""):
     """Run ``code`` through the configured executor and return its textual output."""
     return _EXECUTOR(code, language=language, stdin=stdin)
-
-
-# side-effecting + non-deterministic: replay reuses the recorded output, never re-runs it.
-_execute_code.pace_agent_tool.side_effect_free = False
-type(_execute_code.pace_agent_tool).side_effect_free = False
 
 
 _SYS = (

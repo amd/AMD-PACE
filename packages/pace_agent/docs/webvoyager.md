@@ -1,9 +1,9 @@
 # Browser agent runs (WebVoyager, GAIA web)
 
-`pace-agent profile pace_agent.examples.webvoyager --config <cfg>` runs the **WebVoyager** agent over one
+`pace-agent profile --benchmark webvoyager --config <cfg>` runs the **WebVoyager** agent over one
 task or a whole suite and profiles each one.
 
-The agent (`pace_agent.examples.webvoyager`) is a strict [LangGraph](https://github.com/langchain-ai/langgraph)
+The agent (`pace_agent.benchmarks.webvoyager`) is a strict [LangGraph](https://github.com/langchain-ai/langgraph)
 **observe → plan → act** loop that drives a real headless Chrome: it reads the page's
 accessibility tree, asks the LLM for the next action, and executes it (click / type / scroll /
 navigate / answer), repeating until the task is answered or `max_iter` is reached.
@@ -19,18 +19,18 @@ navigate / answer), repeating until the task is answered or `max_iter` is reache
 
 ```bash
 # one task, or a suite — the same command either way
-pace-agent profile pace_agent.examples.webvoyager --config packages/pace_agent/configs/pace_agent_wv_vision.json \
+pace-agent profile --benchmark webvoyager --config packages/pace_agent/configs/pace_agent_wv_vision.json \
   --out pace_agent_results/wv/
 
 # the checked-in GAIA web suite (90 tasks with their reference answers)
-pace-agent profile pace_agent.examples.webvoyager --config packages/pace_agent/configs/gaia_web_90.json --out pace_agent_results/gaia/
+pace-agent profile --benchmark webvoyager --config packages/pace_agent/configs/gaia_web_90.json --out pace_agent_results/gaia/
 
 # check the plumbing on one task first: --query replaces the config's tasks (ungraded, no start_url)
-pace-agent profile pace_agent.examples.webvoyager --config packages/pace_agent/configs/gaia_web_90.json \
+pace-agent profile --benchmark webvoyager --config packages/pace_agent/configs/gaia_web_90.json \
   --query "how many studio albums did Mercedes Sosa publish between 2000 and 2009?" \
   --out pace_agent_results/gaia_smoke/
 
-# the report is a separate step, so a run can be re-rendered after optimize without re-running it
+# the report is a separate step, so a run can be re-rendered after a replay without re-running it
 pace-agent report pace_agent_results/gaia/
 ```
 
@@ -48,14 +48,14 @@ happened to do.
 `characterize_runs` samples the paths first and records a representative one:
 
 ```bash
-pace-agent profile pace_agent.examples.webvoyager \
+pace-agent profile --benchmark webvoyager \
   --config packages/pace_agent/configs/pace_agent_wv_characterize.json \
-  --characterize-runs 10 --out pace_agent_results/wv/
+  --characterize 10 --out pace_agent_results/wv/
 ```
 
 This is the expensive knob on this workload: `characterize_runs x tasks` live browser
-sessions, each hitting a real site. The 90-task GAIA suite at `--characterize-runs 10` is
-900 sessions. Start with a handful of tasks and `--characterize-runs 5` to see how stable they
+sessions, each hitting a real site. The 90-task GAIA suite at `--characterize 10` is
+900 sessions. Start with a handful of tasks and `--characterize 5` to see how stable they
 are before spending a suite's worth. Full details in step 1 of
 [deterministic-replay.md](deterministic-replay.md#step-1-profile-with-characterization).
 
@@ -101,10 +101,11 @@ Each entry in `tasks` is one task (the older `graphs: [{spec, kwargs}]` shape st
   `0` to send the full history). Prefix caching lowers cost on the stable prefix but does
   not raise the context-window limit — clipping prevents long runs from hitting /chat 400.
 - `gold` — the expected answer, used only if the config has a `scoring` block (see below)
-- `capture_snapshots` — store the page snapshots that `pace-agent optimize` replays (default on)
+- `capture_snapshots` — store the page snapshots that `pace-agent replay` replays (default on)
 
 Run several tasks concurrently with `"parallel": N` (a process pool; each worker is pinned to
-`"cores_per_worker"` cores so runs don't contend). `num_runs` is ignored for a browser agent —
+`"cores_per_worker"` cores so runs don't contend). Both default to `1`, so tasks run one at a time
+on one core unless configured. `num_runs` is ignored for a browser agent —
 its work cannot be re-timed from a tape, so every task is one live run and PACE Agent says so rather
 than pretending otherwise.
 
@@ -190,5 +191,52 @@ output tokens, non-model CPU, pooled per-node time, the median in-run observe sp
 auto-match counts. `pace-agent report <run_dir>` renders all of it as `report.md`.
 
 > The live run is always the **naive** baseline — a real, faithful WebVoyager run; there is no
-> impl toggle. The naive-vs-pace A/B is produced afterwards by `pace-agent optimize <run_dir>`, which
-> replays the stored page snapshots under both implementations on identical DOM state.
+> impl toggle. The naive-vs-pace comparison is produced afterwards by
+> `pace-agent replay <run_dir> --scope tools`, which replays the run over the stored page
+> snapshots under both implementations on identical DOM state.
+
+## Re-timing a trace on another platform
+
+`replay --scope tools` replays the page snapshots on the CPU; the model time stays what the live
+run measured. To compare where the model runs (CPU, local GPU, accelerator, remote gateway) on the
+same browser workflow, profile the run with `--trace` — it also keeps every model request — and
+replay it against each platform's endpoint:
+
+```bash
+pace-agent profile --benchmark webvoyager \
+  --config packages/pace_agent/configs/pace_agent_wv_characterize.json \
+  --characterize 10 --characterize-strategy mode --trace --out pace_agent_results/wv_trace/
+pace-agent replay pace_agent_results/wv_trace/ --scope llm,tools --llm platform.json --platform NAME
+```
+
+`replay --scope llm,tools` re-sends the recorded requests to the platform (same model, tokenizer
+and chat template assumed) and replays the page snapshots on its host; the agent's actions come
+from the recording, so every platform runs the same workflow. Details are in step 3 of
+[deterministic-replay.md](deterministic-replay.md#step-3-re-time-on-another-platform).
+
+## Measuring the pace observe end to end
+
+`replay --scope tools` measures the end-to-end effect of the pace observe instead of projecting
+it: it re-runs the whole recorded agent offline, the recorded model responses drive it, and each
+observe runs on the page snapshot recorded at that step. The original path uses the naive
+observe and the optimized path the pace observe:
+
+```bash
+pace-agent replay pace_agent_results/gaia/ --scope tools --optimized-tools on
+```
+
+`--optimized-tools on` measures both paths (so does the default, `auto`, for a browser run); `off` replays the original path only.
+The replayed E2E excludes the live run's page
+loads and action waits, which are not replayed. `live_equivalent` applies the measured
+difference to the recorded live E2E. See [deterministic-replay.md](deterministic-replay.md)
+(`browser-e2e`).
+
+A GAIA run's `execute_code` and `provision` calls return their recorded output in this replay.
+Add `sandbox` to the scope to run them again on this host (with `fetch_url`, which downloads into
+the sandbox workspace):
+
+```bash
+pace-agent replay pace_agent_results/gaia/ --scope tools,sandbox --optimized-tools on
+```
+
+See [pace-agent-commands.md](pace-agent-commands.md#sandbox-calls).

@@ -1,7 +1,8 @@
 # GAIA Multi-Agent Planner
 
 PACE Agent GAIA integration guide (`packages/pace_agent/docs/gaia-planner.md`). This is the
-canonical documentation for running GAIA through `pace_agent.examples.run_gaia` and the
+canonical documentation for running GAIA through `pace-agent profile --benchmark gaia` (and
+`python -m pace_agent.examples.run_gaia`, which delegates to that profile) and the
 vendored `gaia_planner` / `nsjail_agent` packages (formerly `gaia_planner/README.md`).
 
 This package coordinates the existing WebVoyager browser agent and
@@ -48,33 +49,54 @@ untrusted model output.
 
 ## PACE Agent run config
 
-Prefer a JSON run config for workers, engine, HuggingFace selection, LLM endpoint,
-and task selection (same idea as WebVoyager/`pace-agent profile` configs). Worker count is
-**config-only** (`parallel` or `workers`); `--workers` / `-j` on the CLI are rejected.
-Other CLI flags still override the config:
+`pace-agent profile --benchmark gaia` is the profile entry point. Planner turns and in-process
+WebVoyager share that profile's LLM client, and the run directory gets the same
+trajectory and trace files as other profile agents. `python -m pace_agent.examples.run_gaia`
+delegates to the same path.
 
 ```bash
-export OPENAI_BASE_URL=https://api.openai.com/v1   # any OpenAI-compatible /v1 URL
-export OPENAI_MODEL=gpt-4o
-export OPENAI_API_KEY=...
+export LLM_GATEWAY_BASE_URL=https://api.openai.com/v1   # or OPENAI_BASE_URL
+export LLM_GATEWAY_MODEL=gpt-4o                         # or OPENAI_MODEL
+export LLM_GATEWAY_KEY=...                              # or OPENAI_API_KEY
 export HF_TOKEN=hf_...   # the example config selects the HuggingFace dataset
 
-python -m pace_agent.examples.run_gaia --config packages/pace_agent/configs/gaia_run.example.json
+pace-agent profile --benchmark gaia --config packages/pace_agent/configs/gaia_run.example.json
 ```
 
-Any string in the config may reference an environment variable as `${VAR}`, so
-`packages/pace_agent/configs/gaia_run.example.json` names `${OPENAI_BASE_URL}` and
-`${OPENAI_MODEL}` instead of hardcoding them; an unset name aborts the run with
-the variable name rather than a confusing connection error. The API key is never stored
-in the config — `llm.api_key_env` names the variable to read it from.
+Each live model call prints one `[gaia ctx]` line naming the caller (`planner` or the
+tool, e.g. `browse_web`) with its message count, characters sent, and prompt / output /
+cached tokens, plus running totals for the task. Set `GAIA_CONTEXT_LOG=0` to silence it.
+
+Each tool call prints a `[gaia tool]` line when it starts (name and arguments) and when it
+finishes (wall time and status), and each task ends with the order of planner turns and
+tool calls, e.g.
+`[gaia tools] <task> sequence: planner -> browse_web -> planner -> execute_code -> planner -> answer`.
+The planner is called again after every tool result; consecutive planner turns (nudges,
+the forced final answer) collapse to `planner xN`, and tools requested together in one
+turn appear back to back. Set `GAIA_TOOL_LOG=0` to silence these.
+
+The example config accepts either `LLM_GATEWAY_*` or `OPENAI_*`. The gateway
+subscription header is sent only when the key came from `LLM_GATEWAY_KEY`.
+
+`${VAR}` and `${VAR:-fallback}` expand when the config loads. An unset name with no
+fallback aborts the run and names every variable that was tried. The API key is never
+stored in the config — `llm.api_key_env` names the variable (or a list of variables) to
+read it from.
+
+When `--config` is passed, task selection comes from the config's `benchmark` block
+(`benchmark.task_id` / `benchmark.task_ids` / `benchmark.max_tasks`; older configs name the
+block `gaia`, which still loads). Without `--config`, the usual gaia-planner flags
+are translated into a profile run. `--workers` / `-j` are rejected; set `parallel` in
+the config. `PACE_AGENT_GAIA_LEGACY=1` restores the previous runner, where remaining
+CLI flags still override the config and `parallel` fans tasks across a shared queue.
 
 ### Run one (or a few) specific tasks
 
-Set `gaia.task_id` for a single id, or `gaia.task_ids` for an ordered list. When either
-is set, `max_tasks` from the config is ignored (the id list is the selection):
+Set `benchmark.task_id` for a single id, or `benchmark.task_ids` for an ordered list. Those ids
+are the selection; `benchmark.max_tasks`, when set, caps how many of them run:
 
 ```json
-"gaia": {
+"benchmark": {
   "huggingface": true,
   "level": 1,
   "split": "validation",
@@ -83,14 +105,31 @@ is set, `max_tasks` from the config is ignored (the id list is the selection):
 ```
 
 ```json
-"gaia": {
+"benchmark": {
   "task_file": "packages/pace_agent/configs/gaia_sample_tasks.json",
   "task_ids": ["gaia_015", "gaia_016"]
 }
 ```
 
-Set `gaia.skip_preflight` (or `GAIA_SKIP_PREFLIGHT=1`) when the endpoint health
+Set `benchmark.skip_preflight` (or `GAIA_SKIP_PREFLIGHT=1`) when the endpoint health
 check is unnecessary (e.g. offline/local servers).
+
+### Tool settings
+
+These `gaia` keys apply to every task (put per-suite overrides in `task_defaults.gaia`):
+
+| key | meaning |
+|---|---|
+| `video_model` / `image_model` / `audio_model` | model each vision/audio tool asks for; default `GAIA_VISION_MODEL`, then the planner model |
+| `local_base_url` | send the vision/audio tools to this endpoint (default `GAIA_LOCAL_BASE_URL`); with no model set, the one model it serves is used |
+| `local_api_key_env` | variable holding that endpoint's key (default `GAIA_LOCAL_KEY`); the gateway header is never sent to it |
+| `sandbox_memory_mb` / `sandbox_cpu_seconds` / `sandbox_wall_seconds` | per-call `execute_code` limits |
+
+Calls to the local endpoint are recorded with the planner's, so the trajectory still
+replays offline. The profile attributes `execute_code` and `provision` time to the `sandbox`
+bucket; a replay returns their recorded output unless `--scope` includes `sandbox` (see
+[pace-agent-commands.md](pace-agent-commands.md#sandbox-calls)). `GAIA_USE_EXTERNAL_WEBVOYAGER=1` is rejected under profile, because the
+subprocess's model calls cannot be recorded; use `PACE_AGENT_GAIA_LEGACY=1` for it.
 
 ## Model configuration
 
@@ -113,10 +152,10 @@ python -m pace_agent.examples.run_gaia ... \
 The same endpoint is used for the planner and in-process WebVoyager. For a local
 server (vLLM, llama.cpp server, PACE router, etc.), point `--base-url` /
 `llm.endpoint` at that URL and skip the health check with `GAIA_SKIP_PREFLIGHT=1`
-(or `gaia.skip_preflight: true` in a run config) — there is no `--skip-preflight`
+(or `benchmark.skip_preflight: true` in a run config) — there is no `--skip-preflight`
 CLI flag. Many local servers accept any `--api-key` value (including `EMPTY`).
 The planner model must support tool calling unless you use `--no-tools` /
-`gaia.no_tools`.
+`benchmark.no_tools`.
 
 `--local-base-url` sends only the vision/audio tools (`analyze_video`,
 `analyze_image`, `analyze_audio`) to a separate endpoint; omit it when everything

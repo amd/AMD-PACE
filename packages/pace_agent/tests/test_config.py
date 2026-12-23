@@ -57,6 +57,36 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(ConfigError):
             load_config(self._write("bad.json", {"scoring": "gold"}))
 
+    def test_api_version_keeps_a_supplied_v1_suffix(self):
+        cfg = load_config(
+            self._write(
+                "versioned.json",
+                {
+                    "llm_backend": {
+                        "base_url": "https://gateway.example/v1",
+                        "model": "m",
+                        "api_version": "2024-02-01",
+                    }
+                },
+            )
+        )
+        self.assertEqual(cfg.llm["endpoint"], "https://gateway.example/v1")
+        self.assertEqual(cfg.llm["api_version"], "2024-02-01")
+
+    def test_plain_backend_still_strips_a_trailing_v1(self):
+        cfg = load_config(
+            self._write(
+                "plain.json",
+                {
+                    "llm_backend": {
+                        "base_url": "https://gateway.example/v1",
+                        "model": "m",
+                    }
+                },
+            )
+        )
+        self.assertEqual(cfg.llm["endpoint"], "https://gateway.example")
+
     def test_bench_config(self):
         p = os.path.join(self.tmp, "bench.json")
         with open(p, "w") as f:

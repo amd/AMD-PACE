@@ -1,0 +1,20 @@
+{
+  "workload": "tau_bench_retail",
+  "impl": "pace",
+  "parallel": 1,
+  "num_runs": 1,
+  "warmup_runs": 0,
+  "scoring": {"gold_key": "expected", "method": "hash"},
+  "llm": {
+    "endpoint": "${LLM_GATEWAY_BASE_URL:-${OPENAI_BASE_URL}}",
+    "model": "${LLM_GATEWAY_MODEL:-${OPENAI_MODEL}}",
+    "api_key_env": ["LLM_GATEWAY_KEY", "OPENAI_API_KEY"],
+    "subscription_header": {"LLM_GATEWAY_KEY": "Ocp-Apim-Subscription-Key"},
+    "max_tokens": 4096
+  },
+  "benchmark": {
+    "trials": 1,
+    "max_tasks": 20,
+    "max_turns": 30
+  }
+}

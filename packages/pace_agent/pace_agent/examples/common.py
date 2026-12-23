@@ -4,15 +4,11 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
-from pace_agent.registry import get_tool
+from pace_agent.registry import call_op as op  # noqa: F401 - examples call ops by name
 
 
 def query_of(task, default):
     return (task or {}).get("query") or default
-
-
-def op(name, *args, **kw):
-    return get_tool(name).run("naive", *args, **kw)
 
 
 def reason(llm, context, question):

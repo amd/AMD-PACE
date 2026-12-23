@@ -4,14 +4,17 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
+import contextlib
 import inspect
 import statistics
+import threading
 import time
 import warnings
 
 from pace_agent.capture import CaptureContext, recording
 from pace_agent.errors import ReplayDivergence
 from pace_agent.registry import get_tool, set_tool_hook
+from pace_agent.sandbox import replay_summary, rerun_op, rerunning
 from pace_agent.watchdog import beat
 
 
@@ -81,25 +84,36 @@ def _graph_inputs(agent, task):
 
 
 class Player:
-    def replay(self, traj, agent, llm, tier, n, validate=True):
+    def replay(self, traj, agent, llm, tier, n, validate=True, sandbox=False):
         """Replay the recorded run `n` times, timing `tier` (str, or callable(op)->tier).
 
         On the first iteration the replay cursor is validated against the recorded streams:
         each tool call must match the recorded op/bucket/arg-signature in order, with no
         extra/missing calls, and the LLM tape must be fully consumed. The first divergence
         raises a precise ReplayDivergence (never a downstream IndexError).
+
+        A side-effecting op is never re-executed: the agent gets its recorded output after its
+        recorded time. With `sandbox`, the sandbox ops run again, timed in the
+        run (the agent still gets the recorded output); ``sandbox`` in the result summarizes
+        them (see :func:`pace_agent.sandbox.replay_summary`).
         """
         e2e_samples = []
         per_tool = {}
+        reruns = []
         task = traj.meta.get("task")
         n_tools = len(traj.tools)
         for it in range(n):
             check = validate and it == 0
             llm.replay_from(traj.llm_tape)
             state = {"i": 0, "times": []}
+            claim = (
+                threading.Lock()
+            )  # concurrent calls each take their own recorded call
 
             def hook(op, _tier, args, kw):
-                i = state["i"]
+                with claim:
+                    i = state["i"]
+                    state["i"] += 1
                 if check and i >= n_tools:
                     raise ReplayDivergence(
                         f"agent made tool call #{i} {op.name}(...) beyond the "
@@ -117,10 +131,15 @@ class Player:
                             f"replay divergence at call #{i} ({op.name}): argument "
                             "signature changed since recording"
                         )
-                state["i"] += 1
-                # never re-execute a side-effecting op on replay; reuse recorded output+time
+                if sandbox and (op.sandbox or op.workspace):
+                    state["times"].append((rec.op, rerun_op(op, rec)))
+                    return rec.output
+                # never re-execute a side-effecting op on replay: it returns the recorded output
+                # after its recorded time, on the calling thread, so concurrent calls overlap
+                # in the replayed E2E as they did live
                 if not op.side_effect_free:
                     state["times"].append((rec.op, rec.naive_time))
+                    time.sleep(rec.naive_time)
                     return rec.output
                 # `tier` may be a str, or a callable(op_name)->tier for per-op dispatch
                 use = tier(rec.op) if callable(tier) else tier
@@ -134,13 +153,18 @@ class Player:
                 return rec.output
 
             beat(f"replay iteration {it + 1}/{n}")
-            with recording(CaptureContext()):  # hook visible to worker threads
+            with (
+                recording(CaptureContext()),  # hook visible to worker threads
+                rerunning() if sandbox else contextlib.nullcontext() as noted,
+            ):
                 set_tool_hook(hook)
                 t0 = time.perf_counter()
                 try:
                     call_agent(agent, llm, task)
                 finally:
                     set_tool_hook(None)
+            if sandbox:
+                reruns.append(noted)
             if check:
                 if state["i"] != n_tools:
                     raise ReplayDivergence(
@@ -158,6 +182,7 @@ class Player:
         return {
             "e2e": e2e_samples,
             "per_tool": per_tool,
+            "sandbox": replay_summary(traj, reruns if sandbox else None),
             "contract": {
                 "tool_calls_expected": n_tools,
                 "tool_calls_consumed": n_tools,
