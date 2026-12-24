@@ -1,49 +1,50 @@
-# PACE Agent
+# AMD PACE-Agent
 
-**PACE Agent** is a CPU performance benchmark and optimizer for the **non-model layer** of
-agentic AI — the retrieval, serialization, context-assembly, tool-I/O, and orchestration
-work that runs on the CPU around the model.
+**AMD PACE-Agent** profiles the entire end-to-end heterogeneous agentic AI inference across
+different compute units like CPU, GPU and accelerators.
 
-It answers three questions:
+- **Orchestration and tools** run on the host CPU (AMD EPYC™ Server CPUs, AMD Ryzen™ Processors).
+- **LLM inference** may run on that same CPU (AMD PACE inference, ZenDNN, vLLM), on AMD Instinct™
+  GPUs or AMD Radeon™ GPUs (ROCm™ Software + vLLM), or behind a remote OpenAI-compatible gateway.
 
-> **Where did measured time go? → What gain does an available candidate project? → Does candidate parity hold?**
+> ✅ Real inference | ✅ Real tool execution | ✅ Real performance measurements | No synthetic delays | No dummy performance counters
 
-## How it works
+As agentic AI systems move toward production, reproducible, end-to-end performance benchmarking is becoming a critical systems challenge. Unlike traditional LLM inference, agentic workloads involve dynamic execution paths, tool calls, orchestration, and heterogeneous CPU/GPU execution. Conventional LLM benchmarks fail to capture this complexity, making reliable performance comparisons, optimization, and deployment decisions increasingly difficult.
 
-A **tool** is any non-LLM operation an agent performs — embed, vector search, BM25, rerank,
-quantize, tokenize, (de)serialize, parse, chunk, dedup, summarize, and so on. Tools are
-grouped into five CPU **buckets**: retrieval, serialization, context, orchestration, and
-tool-I/O.
+## What it does
 
-The built-ins are synthetic CPU patterns for profiling and implementation comparison, not
-production semantic embedding, tokenization, reranking, or summarization models. Work that
-does not use a registered PACE Agent operation or a supported serialization shim remains
-unattributed.
+An agent is a loop — `plan → act → observe` — whose execution path varies from run to run.
+PACE-Agent profiles a real agent as-is, captures a statistically representative trajectory as a
+portable trace, and deterministically replays selected components on any target platform so
+hardware comparisons are isolated from path variance.
 
-Each tool has a readable `naive` reference implementation. Some tools also provide a distinct
-`optimized` candidate; tools without one are listed as reference-only. `pace-agent bench`
-reports candidate timings and parity, but currently does not suppress a speedup or fail the
-command when parity is `FAIL`. `pace-agent replay` does gate its speedup on parity.
-
-External packages can register accelerated **provider** tiers through a small public API.
-Unavailable provider columns are skipped by `bench`; `replay` treats zero provider
-coverage as invalid rather than silently falling back to Python.
+1. **End-to-end performance characterization** of the `plan → act → observe` loop across
+   heterogeneous CPU + GPU/accelerator deployments.
+2. **Bottleneck attribution** — separates LLM time, host-CPU tool time, and sandbox execution time.
+3. **Representative-path capture (`--characterize`)** — samples N live runs and records the modal
+   (most probable) execution path instead of an arbitrary outlier.
+4. **Capture once, replay anywhere (`--scope`)** — re-times `llm`, `tools`, `sandbox`, or any
+   combination across CPU-only, CPU+GPU, multi-GPU, or remote-gateway setups.
+5. **Parity-gated CPU tool optimization** — compares `naive` reference tools against `optimized`
+   and external `provider` implementations on recorded inputs and gates speedup claims on parity.
+6. **OpenTelemetry trace visualization** — exports GenAI spans (`otel_traces.jsonl`,
+   `otel_traces.duckdb`, or OTLP) for interactive exploration in AgentScope Studio and Jaeger UI.
 
 ## Install
 
-The package is not published on PyPI; install it from this repository. Run every command
-from the repository root:
+The package is not published on PyPI; install it from this repository. Run every command from the
+repository root:
 
 ```bash
 pip install -e ./packages/pace_agent
 ```
 
-This pulls the runtime dependencies (numpy, msgpack, openai, langgraph, selenium, GAIA /
-nsjail helpers, and attachment readers such as openpyxl and pdfminer.six). For host-side PDF
-text extraction (`pdf_text_extract`), also install the optional `pdf` extra:
+This pulls the runtime dependencies (`numpy`, `msgpack`, `openai`, `langgraph`, `selenium`, GAIA /
+nsjail helpers, and attachment readers such as `openpyxl` and `pdfminer.six`). Optional extras:
 
 ```bash
-pip install -e "./packages/pace_agent[pdf]"
+pip install -e "./packages/pace_agent[pdf]"    # host-side PDF text extraction (pdf_text_extract)
+pip install -e "./packages/pace_agent[otel]"   # OpenTelemetry export (JSONL, DuckDB, OTLP)
 ```
 
 Verify:
@@ -52,267 +53,109 @@ Verify:
 pace-agent check   # core imports, tools, and optional capability prerequisites
 ```
 
-For GAIA / nsjail sandbox / browser setup (ffmpeg, `NSJAIL_BIN`, Chrome, HF token, gateway
-env vars), see **[docs/gaia-planner.md](docs/gaia-planner.md)**,
+For GAIA, nsjail sandbox, or browser setup (`ffmpeg`, `NSJAIL_BIN`, Chrome, HF token, gateway env
+vars), see **[docs/gaia-planner.md](docs/gaia-planner.md)**,
 **[docs/nsjail-agent.md](docs/nsjail-agent.md)**, and
 **[docs/browser-setup.md](docs/browser-setup.md)**.
 
 ## Usage
 
-### Benchmark the tool tiers
+Deterministic evaluation is two commands — **profile** once to capture a representative trace,
+then **replay** to re-time chosen components on any platform. `pace-agent report` renders the
+latest results into `report.md`.
+
+### 1. Profile — capture a representative trace
 
 ```bash
-pace-agent check              # check core imports, tools, and optional capability prerequisites
-pace-agent bench --list       # list registered tools and their tiers, grouped by bucket
-pace-agent bench              # benchmark naive vs optimized candidates
+# List bundled benchmarks and example agents
+pace-agent profile --list
+
+# Capture a representative path (--characterize N) with model requests (--trace)
+pace-agent profile --benchmark NAME --config run.json --characterize 10 --trace --out run/
+
+# Render report.md from the recorded run
+pace-agent report run/
 ```
 
-`pace-agent bench` runs a built-in default set of tool sizes; pass `--config <file.json>`
-to benchmark your own sizes. The default methodology is 20 interleaved samples after three
-warmups; `--repeat` changes the sample count.
+- `--characterize N` runs the agent `N` times live, models the path distribution, and records the
+  statistical mode (off by default, `characterize_runs: 1`).
+- `--trace` also records every model request so `--scope llm` can re-time the model on other
+  endpoints.
+- `--otel` writes OpenTelemetry traces (`otel_traces.jsonl` + `otel_traces.duckdb`) instead of
+  `trajectory.msgpack`; view them offline with `pace-agent studio-import run/`.
+- You can also profile any custom agent (import spec, Python file, or compiled LangGraph) via
+  `pace-agent profile <agent> --config run.json --out run/`, or
+  [in one line from Python](#profile-your-own-agent-in-one-line).
 
-### Profile an agent — the loop
+### 2. Replay — re-time by `--scope`
 
-PACE Agent profiles a real agent run and turns it into an actionable report, following the same
-three questions. There are three commands — profile a run, report on it, replay it:
+`replay` re-times only the components named in `--scope` while keeping everything else from the
+recording:
+
+### Profile Model only:
+```bash
+# Model only — re-time recorded LLM requests on a target endpoint (requires --trace)
+pace-agent replay run/ --scope llm --llm platform.json --platform NAME
+```
+
+### Profile Tools only:
+```bash
+# Tools only — re-time host-CPU tools here (model time kept from recording)
+pace-agent replay run/ --scope tools --optimized-tools on     # original vs optimized tools
+pace-agent replay run/ --scope tools --optimized-tools off    # original tools baseline only
+```
+
+### Profile Sandbox only:
+```bash
+# Sandbox only — re-run recorded sandbox calls (execute_code, provision, nsjail) on this host
+pace-agent replay run/ --scope sandbox
+```
+
+### Profile combinations of LLM, Tools, Sanbox:
+```bash
+# Any combination — e.g. split CPU + GPU or full-host replay
+pace-agent replay run/ --scope llm,tools --llm mi300x.json --platform mi300x --optimized-tools on
+pace-agent replay run/ --scope tools,sandbox --optimized-tools on
+pace-agent replay run/ --scope llm,tools,sandbox --llm mi300x.json --platform mi300x --optimized-tools on
+```
+
+
+Use `--provider NAME` to evaluate an installed external provider instead of the built-in
+`optimized` tier. Every command, option, and default is listed in
+[docs/pace-agent-commands.md](docs/pace-agent-commands.md).
+
+### 3. Benchmark CPU tool tiers directly
 
 ```bash
-pace-agent profile --benchmark NAME --config run.json --characterize 10 --out run/  # 1. record + profile a representative run
-pace-agent report run/                                                     # 2. render the latest result
-pace-agent replay run/ --scope tools --optimized-tools on                  # 3. original vs optimized tools, on this host
-pace-agent replay run/ --scope tools,sandbox --optimized-tools on          #    ... and the sandbox calls run again
+pace-agent bench --list   # list registered tools and their tiers, grouped by bucket
+pace-agent bench          # benchmark naive vs optimized candidates
 ```
 
-To re-time the model too, on another platform, add `--trace` when profiling (the recording then
-also keeps every model request) and replay it against each platform's endpoint:
+## Benchmarks & datasets
+
+All bundled benchmarks and reference agents share the same `profile → replay` adapter contract
+(`pace-agent profile --benchmark <name>`):
 
 ```bash
-pace-agent profile --benchmark NAME --config run.json --characterize 10 --trace --out run/      # profile + model requests
-pace-agent replay run/ --scope llm,tools --llm platform.json --platform NAME           # model re-timed there, tools here
-pace-agent replay run/ --scope llm --llm platform.json --platform NAME                 # the model alone
+pace-agent profile --list
 ```
 
-`--optimized-tools off` replays the original tools only, as a baseline. Code the agent ran in a
-sandbox keeps its recorded output and time in a replay; add `sandbox` to the scope
-(`--scope tools,sandbox`, or `--scope sandbox` alone) to run it again on this host. Every command,
-option and default is listed in [docs/pace-agent-commands.md](docs/pace-agent-commands.md).
-
-Ready-to-edit configs for a whole run — capture on an EPYC (Turin) host with AMD PACE, then replay
-there and on MI300X with vLLM — are `pace_agent_trace_capture_turin_pace.json`,
-`pace_agent_trace_replay_turin_pace.json` and `pace_agent_trace_replay_mi300x_vllm.json` in
-`packages/pace_agent/configs/`; step 3 of
-[docs/deterministic-replay.md](docs/deterministic-replay.md#step-3-re-time-on-another-platform)
-walks through it.
-
-`<agent>` is an import spec or Python file path. It may expose `run(llm, task)`, a compiled
-[LangGraph](https://github.com/langchain-ai/langgraph) graph, or a `build(llm)`/`graph(llm)`
-factory. The package includes `pace_agent.examples.basic_example`.
-
-`profile` records registered PACE Agent operation calls and responses made through the supplied
-PACE Agent LLM client in `trajectory.msgpack`, along with `result.json`, `trace.json`, `env.json`,
-and the input `config.json`. With `--otel`, the recording goes to the trace dump
-`otel_traces.duckdb` instead, and no `trajectory.msgpack` or `trace.json` is written (see
-[OpenTelemetry traces](#opentelemetry-tracing)). Command-line `--query` overrides are not written back to that
-copy; a run that used them writes `tasks.json` alongside it, holding the tasks that actually ran.
-
-`replay --scope tools` replays the recording offline and keeps the model time the recording
-measured. With `--optimized-tools on` (the default) it replays the run end to end on the original
-(naive) tools and on the optimized path (the candidate on every covered operation), validates
-both against the recording, independently re-times candidate-covered operations on their
-recorded inputs, parity-checks every covered call, and reports both measured E2Es with the
-Amdahl-style projection alongside. `--optimized-tools off` replays the original tools only: a
-baseline E2E with no candidate, parity or speedup. On a browser (WebVoyager) run it re-runs the
-whole recorded agent offline over its recorded page snapshots, with the naive observe on the
-original path and the pace observe on the optimized path, and measures the E2E of each. The
-command writes `optimize_<timestamp>.json` and refreshes `report.md`. `profile` itself writes no report — run
-`pace-agent report <run_dir>` for it, which also lets a run be re-rendered later without re-running it.
-A run with no candidate coverage, replay-contract divergence, or failed parity is invalid and
-receives no speedup claim.
-
-### Step 1: profile with characterization — record a representative run, not the first one
-
-An agent asked the same question twice does not do the same thing twice, so recording the
-first live run makes one arbitrary sample reproducible without making it typical. With
-`--characterize N`, `profile` runs the agent N times live, records a representative run
-instead, and reports how representative it is. It is off by default (`characterize_runs: 1`).
-
-```bash
-pace-agent profile --benchmark webvoyager --config run.json \
-  --characterize 10 --characterize-strategy mode --out run/
-```
-
-Strategies, verdicts, config keys and cost are in step 1 of
-[docs/deterministic-replay.md](docs/deterministic-replay.md#step-1-profile-with-characterization).
-
-### Example agents
-
-PACE Agent ships several runnable [LangGraph](https://github.com/langchain-ai/langgraph) agents you
-can profile with `pace-agent profile --benchmark <name> --config <config.json>`
-(`pace-agent profile --list` prints the names):
-
-| benchmark | what it exercises |
+| Benchmark / Agent | What it exercises |
 |---|---|
-| `basic_example` | a minimal reference agent — the smallest end-to-end loop |
-| `customer_support` | a multi-step support agent (retrieval + orchestration) |
-| `tool_agent` | a tool-calling agent that looks up structured records |
-| `large_corpus_rag` | retrieval-augmented generation over a large corpus (vector-search heavy) |
-| `testgen` | a cyclic unit-test author that executes generated Python; use trusted inputs in an isolated environment |
-| `gaia` | GAIA planner as a profile agent (`pace-agent profile --benchmark gaia`); see [docs/gaia-planner.md](docs/gaia-planner.md) |
+| `webvoyager` | Live-web `observe → plan → act`; headless Chrome page observation and browser tool I/O |
+| `gaia` | Multi-step GAIA planner + web browse + sandboxed `execute_code` / `provision` |
+| `tau_bench_airline` | Multi-turn tool-calling and policy compliance in the airline reservation domain |
+| `tau_bench_retail` | Multi-turn tool-calling and policy compliance in the retail support domain |
+| `basic_example` | Minimal reference agent — smallest end-to-end retrieval + reasoning loop |
+| `large_corpus_rag` | Retrieval-augmented generation over a large corpus (vector search, rerank, dedup heavy) |
+| `testgen` | Cyclic unit-test author that generates and executes Python tests in a sandbox |
+| `customer_support` | Multi-step support workflow combining retrieval and orchestration |
+| `tool_agent` | Tool-calling agent that looks up and processes structured records |
+| `sandbox_tool_agent` | Code-execution agent running model-generated code in a sandbox |
 
-These modules are not bundled benchmarks, so `--benchmark` rejects them; profile them with the
-positional agent form, `pace-agent profile pace_agent.examples.<name> --config <config.json>`
-(or run the script directly):
-
-| agent | what it exercises |
-|---|---|
-| `run_gaia` | same GAIA run via `python -m pace_agent.examples.run_gaia` (delegates to `profile --benchmark gaia`) |
-| `gaia_agent_example` | nsjail `execute_code` on the local GAIA sample fixtures |
-| `nsjail_langgraph_example` | LangGraph ReAct agent using nsjail `execute_code` (needs langchain-openai) |
-
-Ready-to-edit configs for several of these live in `packages/pace_agent/configs/`
-(`basic_example.json`, `pace_agent_rag_gptoss.json`, `pace_agent_testgen.json`) — copy one, point its
-`llm.endpoint` at your endpoint, and pass it with `--config`. `pace_agent_characterize.json` is the
-same idea with characterization enabled; it names no workload, so it works for any of these agents.
-
-## Configuration
-
-`profile` requires a JSON config:
-
-```json
-{
-  "workload": "basic_example",
-  "impl": "naive",
-  "llm": {
-    "endpoint": "http://localhost:8000",
-    "model": "your-model-id",
-    "temperature": 0.0,
-    "seed": 0,
-    "max_tokens": 2048
-  },
-  "num_runs": 10,
-  "warmup": 1,
-  "telemetry": "off"
-}
-```
-
-Recording always dispatches the `naive` tier. Use `pace-agent replay <run_dir> --scope tools` for
-parity-gated candidate evaluation; `--provider NAME` evaluates a provider's implementations
-instead of the built-in optimized tier. A provider name is valid only when an installed provider
-has registered implementations for the operations in the run.
-
-`workload` labels the output directory; the positional `<agent>` selects executable code.
-`tasks` is a list of objects such as `{"query": "..."}` — a whole suite lives in the one config,
-with `task_defaults` supplying per-task settings the tasks leave out.
-`parallel` and `cores_per_worker` configure independent multi-query profiling.
-Multi-query runs store each task under `query_N/`, with the aggregate results at the root.
-`pace-agent replay <run-dir>` takes that root and replays every task into one workload summary; a
-single `query_N/` directory can also be replayed on its own.
-
-A task is stopped when it *stops making progress*, not when it takes long: PACE Agent watches the gap
-between observable steps — a node entered or finished, a tool call returned, the model answered —
-and aborts only once that gap exceeds 600s (set with `PACE_AGENT_MAX_TIMEOUT`, seconds, `0`
-disables it). A task that legitimately needs an hour of stepping runs to completion; one wedged on
-a hung page load is reported as a failure, with its last observed step named, and the rest of the
-suite continues. The agent's own cleanup still runs, so browsers are closed and artifacts kept.
-
-Add a `scoring` block (`{"gold_key": "gold"}`) to grade answers against an expected answer carried
-by each task. PACE Agent withholds that field from the agent and records **both** a strict and a loose
-verdict per task, counting each in the aggregate: strict is a floor (a right answer inside a sentence
-fails it) and loose is a ceiling (containment over-credits), so neither is quoted alone. Tasks with
-no expected answer are reported as unscored rather than wrong. Both are normalized string/number
-heuristics, not any benchmark's official scorer.
-
-### LLM endpoint and authentication
-
-`llm` points at an **OpenAI-compatible** endpoint. PACE Agent sends an unrecorded capability probe
-to detect `/responses` support (richer token accounting), then falls back to
-`/chat/completions` when that route is unavailable.
-
-| field | meaning |
-|---|---|
-| `endpoint` | OpenAI-compatible endpoint, with or without a trailing `/v1` |
-| `model` | model id exactly as the endpoint expects it |
-| `api_key_env` | preferred: name of the environment variable holding the API key, or a list of names (first non-empty wins) |
-| `subscription_header` | optional: also send the key as this header, for API-gateway auth (e.g. `Ocp-Apim-Subscription-Key`). A `{api_key_env_name: header}` map sends it only when the key came from that variable |
-| `vision` | declares that the backend accepts images; agent code must include image blocks |
-| `image_format` | `openai` (default, `image_url` data-URI) or `anthropic` (`image`/`source`) |
-| `temperature`, `max_tokens` | standard sampling controls |
-| `seed` | sent to `/chat/completions`; currently not sent to `/responses` |
-
-Prefer `api_key_env`; the key is resolved from the environment at call time:
-
-```bash
-export MY_LLM_KEY="..."       # config sets  "api_key_env": "MY_LLM_KEY"
-```
-
-A legacy inline `api_key` is accepted but unsafe because PACE Agent copies the source config into
-the run directory. For multimodal input, agent code can build image blocks with
-`llm.image_content(...)`.
-
-## Task suites
-
-`profile` runs a whole task suite through the same command as a single task — list several `tasks`
-in the config and it profiles each one, then summarizes them:
-
-```bash
-pace-agent profile --benchmark webvoyager --config packages/pace_agent/configs/gaia_web_90.json --out run/
-```
-
-**WebVoyager** drives a real headless Chrome through live web tasks (observe the page's
-accessibility tree → plan → act) and profiles each run. It needs a Chrome/Chromium browser,
-and for vision mode a vision-capable endpoint. Details are in their own docs:
-
-- **[docs/webvoyager.md](docs/webvoyager.md)** — browser runs: configuration, task suites, answer
-  grading, the stall limit, vision mode, and the report they produce.
-- **[docs/browser-setup.md](docs/browser-setup.md)** — installing Chrome and chromedriver for
-  browser agents.
-
-## OpenTelemetry tracing
-
-With tracing on, `profile` (with or without `--trace`) records every LLM call,
-tool call and recorded op as an OpenTelemetry span following the GenAI semantic conventions
-(`chat` / `text_completion` / `execute_tool` / `invoke_agent`, with `gen_ai.*` attributes,
-prompts and replies in `gen_ai.input.messages` / `gen_ai.output.messages`). A model call's
-`gen_ai.input.messages` holds only the messages added since that client's previous call, with
-`pace_agent.input.messages_offset` counting the earlier ones it leaves out, so the trace grows
-linearly with the conversation rather than with its square. The spans go to:
-
-- `otel_traces.jsonl`: OTLP JSON, the OpenTelemetry Collector file exporter's format (one
-  `ExportTraceServiceRequest` per line), which a collector's `otlpjsonfile` receiver, Jaeger or
-  Phoenix can ingest;
-- `otel_traces.duckdb`: a DuckDB database whose `traces`, `tool_calls`,
-  `tool_results` and `observations` rows are derived from those spans (one row per span;
-  `tool_type` is `function` for a tool the model called, `extension` for a recorded op such as
-  a browser action). Spans of frameworks that emit GenAI spans themselves (AgentScope's
-  `TracingMiddleware`) land in both the same way;
-- optionally an OTLP endpoint (a Collector, Jaeger, Tempo, Phoenix, or AgentScope Studio),
-  without message content or raw exception details unless `"otlp_content": true` (or
-  `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true`).
-
-Each span carries `pace_agent.run`, the characterization run it belongs to, which is the
-`pace_run` column of the derived rows. It needs the optional extra:
-
-```bash
-pip install -e "./packages/pace_agent[otel]"
-pace-agent profile <agent> --config <cfg> --out run/ --otel   # run/otel_traces.jsonl + run/otel_traces.duckdb, no trajectory.msgpack
-pace-agent replay run/                                               # replay the tools from the dump
-```
-
-Or turn it on in the config, which keeps `trajectory.msgpack` and `trace.json` beside the
-trace files — `"otel": {"duckdb": true}` (or a path), and
-`"otlp_endpoint": "http://127.0.0.1:4318"` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) for OTLP export;
-`"enabled": false` turns all of them off. Local trace files are published
-after capture; a failed recapture leaves the previous dump intact. Multi-task runs write one
-dump per `query_<i>/`, even when a shared path is configured. `configs/otel-jaeger.compose.yml`
-starts a local Jaeger collector. For AgentScope Studio, see
-[visualize saved or live traces](docs/pace-agent-commands.md#visualize-traces-in-agentscope-studio).
-
-Replay needs more than the trace: the exact model turns, op outputs, page snapshots and run
-state. The dump keeps that recording beside the derived tables (`pace_llm`, `pace_ops`,
-`page_snapshots`, `run_meta`), so `profile --otel` stores a run in `otel_traces.jsonl` and
-`otel_traces.duckdb` alone, with no `trajectory.msgpack` or `trace.json`; every `replay`
-scope reads it. Tracing turned on from the config's `"otel"` block alone keeps the
-trajectory files as well.
+Ready-to-edit configs live in `packages/pace_agent/configs/` (including `gaia_run.example.json`,
+`tau_bench_retail.example.json`, `tau_bench_airline.example.json`, `gaia_web_90.json`, and
+cross-platform trace capture/replay configs for EPYC + AMD PACE and MI300X + vLLM).
 
 ## Profile your own agent in one line
 
@@ -328,24 +171,76 @@ run["node_timings"]   # per-node CPU time; unattributed work stays visible
 See **[docs/agent-integration.md](docs/agent-integration.md)** for `instrument()`, `@pace_agent.op`,
 and running `pace-agent profile` on any graph.
 
+## Configuration
+
+`profile` takes a JSON run config:
+
+```json
+{
+  "workload": "tau_bench_retail",
+  "benchmark": {
+    "max_tasks": 20,
+    "max_turns": 30,
+    "trials": 1
+  },
+  "llm": {
+    "endpoint": "http://localhost:8000/v1",
+    "model": "your-model-id",
+    "api_key_env": "MY_LLM_KEY",
+    "temperature": 0.0,
+    "seed": 0,
+    "max_tokens": 2048
+  },
+  "num_runs": 1,
+  "warmup": 0,
+  "parallel": 1,
+  "telemetry": "off"
+}
+```
+
+- **`benchmark`**: adapter-specific settings (validated against each adapter's schema).
+- **`tasks` / `task_defaults`**: run a multi-task suite from one config; tasks are stored under
+  `query_N/` with an aggregate summary at the root, and `pace-agent replay <run_dir>` replays the
+  whole suite or a single `query_N/`.
+- **`parallel` / `cores_per_worker`**: run independent tasks across pinned-core worker processes.
+- **`scoring`**: optional `{"gold_key": "expected"}` block to grade answers (strict + loose).
+- **Stall timeout**: tasks abort only when no observable step occurs for `600s` (override with
+  `PACE_AGENT_MAX_TIMEOUT`, `0` disables).
+- **`otel`**: enable OpenTelemetry export in config (`{"duckdb": true, "otlp_endpoint": "..."}`).
+- **`telemetry`**: opt-in hardware counters — `"perf"` (cycles, IPC, cache) or `"uprof"`
+  ([AMD uProf](https://www.amd.com/en/developer/uprof.html)).
+
+### LLM endpoint and authentication
+
+`llm` points at any OpenAI-compatible endpoint (auto-probes `/responses`, falls back to
+`/chat/completions`, and supports Anthropic-compatible endpoints):
+
+| Field | Meaning |
+|---|---|
+| `endpoint` | OpenAI-compatible endpoint, with or without trailing `/v1` |
+| `model` | Model ID exactly as the endpoint expects it |
+| `api_key_env` | Preferred: env var name (or list of names) holding the API key |
+| `subscription_header` | Optional gateway header (e.g. `Ocp-Apim-Subscription-Key`) |
+| `vision` / `image_format` | Enable multimodal input (`openai` data-URI or `anthropic` image block) |
+| `temperature`, `max_tokens`, `seed` | Standard sampling controls (`seed` is sent to `/chat/completions`) |
+
+## What does this enable?
+
+- **Enterprise leaders**: Make confident deployment — hardware, infrastructure, and scaling decisions backed by reproducible performance insights.
+- **Performance engineering teams**: Identify end-to-end system-level and ops-level bottlenecks and quantify the impact of kernel and runtime optimizations.
+- **Researchers and students**: Develop, evaluate, and reproducibly demonstrate the performance gains of new agentic AI acceleration techniques.
+- **Cross-platform benchmarking**: Consistently compare end-to-end agent performance across different hardware and deployment configurations.
+
+Whether you're running inference on GPUs, CPUs, accelerators, or remote cloud endpoints, AMD PACE-Agent enables end-to-end profiling of agentic AI workloads across LLM inference, tool execution, and sandbox operations.
+
 ## Documentation
 
-- **[docs/pace-agent-commands.md](docs/pace-agent-commands.md)** — the commands: `profile`, `report` and `replay`, plus the `check` and `bench` utilities, with every option.
-- **[docs/agent-integration.md](docs/agent-integration.md)** — profile any LangGraph agent in one line (`profile_invoke`, `instrument`, `@pace_agent.op`).
-- **[docs/deterministic-replay.md](docs/deterministic-replay.md)** — the two benchmark steps: profile with characterization (step 1) and replay (step 2), including replay modes, the strict replay contract, and candidate coverage.
-- **[docs/providers.md](docs/providers.md)** — the naive / optimized / provider tier model and registering a provider.
+- **[docs/pace-agent-commands.md](docs/pace-agent-commands.md)** — `profile`, `report`, `replay`, `studio-import`, `check`, and `bench` with every option.
+- **[docs/agent-integration.md](docs/agent-integration.md)** — profile any LangGraph agent in one line (`profile_invoke`, `instrument`, `@pace_agent.op`) and add new benchmark adapters.
+- **[docs/deterministic-replay.md](docs/deterministic-replay.md)** — characterization (step 1), replay (step 2), and cross-platform re-timing (step 3).
+- **[docs/providers.md](docs/providers.md)** — `naive` / `optimized` / `provider` tier model and registering external providers.
 - **[docs/benchmark-methodology.md](docs/benchmark-methodology.md)** — measurement profiles, interleaving, bootstrap CIs, and tail-percentile gating.
-- **[docs/trajectory-format.md](docs/trajectory-format.md)** — the safe msgpack trajectory format and codec registry.
-- **[docs/webvoyager.md](docs/webvoyager.md)** / **[docs/browser-setup.md](docs/browser-setup.md)** — the browser workload and Chrome setup.
-- **[docs/gaia-planner.md](docs/gaia-planner.md)** / **[docs/gaia-test-runbook.md](docs/gaia-test-runbook.md)** / **[docs/nsjail-agent.md](docs/nsjail-agent.md)** — GAIA planner runs and the nsjail code sandbox.
-- **[tests/testing.md](tests/testing.md)** — how to run the optimized-tier test suites (parity, coverage, E2E).
-
-## Telemetry
-
-Telemetry is opt-in through the run config: set `telemetry` to `perf` for cycles, IPC, and
-cache metrics, or `uprof` for AMD uProf process metrics. `pace-agent check` reports availability;
-an unavailable optional collector is recorded without failing the profile. Install AMD uProf
-from the [official guide](https://www.amd.com/en/developer/uprof.html).
-
-Counters cover a separate whole-process naive replay and are not attributed to individual
-tools. `pace-agent check` verifies collector prerequisites, not support for every requested event.
+- **[docs/trajectory-format.md](docs/trajectory-format.md)** — msgpack trajectory format and codec registry.
+- **[docs/webvoyager.md](docs/webvoyager.md)** / **[docs/browser-setup.md](docs/browser-setup.md)** — browser runs and Chrome setup.
+- **[docs/gaia-planner.md](docs/gaia-planner.md)** / **[docs/gaia-test-runbook.md](docs/gaia-test-runbook.md)** / **[docs/nsjail-agent.md](docs/nsjail-agent.md)** — GAIA planner and nsjail code sandbox.
+- **[tests/testing.md](tests/testing.md)** — running the test suites (parity, coverage, E2E).
