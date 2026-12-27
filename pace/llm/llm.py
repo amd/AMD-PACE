@@ -20,6 +20,7 @@ from pace.llm.attention.eviction import EvictionConfig
 from pace.llm.generation import GenerationBackendConfig, NativeGenerationBackendConfig
 from pace.llm.outputs import GeneratorOutput
 from pace.llm.configs import SamplingConfig, OperatorConfig, SpecDecodeConfig
+from pace.ops.enum import DataType
 
 
 class LLMModel(object):
@@ -38,9 +39,10 @@ class LLMModel(object):
         tokenizer_name_or_path (:obj:`str` or :obj:`os.PathLike`, `optional`):
             The tokenizer identifier or the path to the directory where the pre-trained
             tokenizer is stored. If not provided, the model will use the default tokenizer in the model.
-        dtype (:obj:`torch.dtype`, `optional`, defaults to :obj:`torch.bfloat16`):
+        dtype (:obj:`torch.dtype` or :obj:`DataType.DFLOAT11`, `optional`, defaults to :obj:`torch.bfloat16`):
             The data type to use for the model. The model will be loaded in this dtype.
-            If not provided, the model will be loaded in torch.bfloat16.
+            If not provided, the model will be loaded in torch.bfloat16. DataType.DFLOAT11 is
+            BF16 with the MLP weights stored losslessly in DF11, about a third smaller.
         eviction_config (:obj:`EvictionConfig`, `optional`):
             Enables StreamingLLM / EQUIP KV eviction on contiguous caches
             (``KVCacheType.DYNAMIC`` / ``BMC``). Decode keeps at most
@@ -61,7 +63,7 @@ class LLMModel(object):
         self,
         model_name_or_path: Union[str, os.PathLike],
         tokenizer_name_or_path: Optional[Union[str, os.PathLike]] = None,
-        dtype: Optional[torch.dtype] = torch.bfloat16,
+        dtype: Optional[Union[torch.dtype, DataType]] = torch.bfloat16,
         kv_cache_type: Optional[KVCacheType] = None,
         spec_config: Optional[SpecDecodeConfig] = None,
         opconfig: Optional[OperatorConfig] = None,

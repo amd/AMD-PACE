@@ -41,6 +41,7 @@ from pace.llm.models.hf_utils import resolve_model_path
 from pace.llm.models.model_utils import get_tokenizer, init_model
 from pace.llm.sampler import Sampler
 from pace.llm.speculative import create_speculative_decoder
+from pace.utils.dtype import as_torch_dtype
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_ERROR
 
 
@@ -109,6 +110,8 @@ class NativeGenerationBackend(GenerationBackend):
         cache_kwargs: Optional[Dict[str, Any]] = None,
         eviction_config: Optional[EvictionConfig] = None,
     ):
+        # DF11 is only how the model stores its weights: caches and a draft model use BF16.
+        weights_dtype, dtype = dtype, as_torch_dtype(dtype)
         kv_cache_type = kv_cache_type or (
             KVCacheType.PAGED if dtype == torch.float32 else KVCacheType.SLAB_POOL
         )
@@ -127,7 +130,7 @@ class NativeGenerationBackend(GenerationBackend):
         )
         model = init_model(
             model_path,
-            dtype=dtype,
+            dtype=weights_dtype,
             opconfig=finalized_opconfig,
             disable_tqdm=disable_tqdm,
         )

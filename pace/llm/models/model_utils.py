@@ -25,7 +25,9 @@ from transformers.utils import (
 from pace.llm.configs import OperatorConfig
 from pace.llm.models.model_list import get_encoder_model_class, get_model_class
 from pace.llm.models.base_model import BaseModel
-from pace.utils.logging import PACE_LLM_INFO
+from pace.ops import DataType, MergedMLP, MoEExperts
+from pace.ops.base import model_dtype
+from pace.utils.logging import PACE_LLM_INFO, PACE_LLM_WARNING
 
 
 # The set_default_torch_dtype and no_init_weights (slightly modified)
@@ -178,9 +180,21 @@ def load_weights(
     return model
 
 
+# DF11 only covers MLPs that run on TPP's fused kernel. Warns once if any stay in BF16.
+def warn_about_bf16_mlps(model: BaseModel) -> None:
+    mlps = [m for m in model.modules() if isinstance(m, (MergedMLP, MoEExperts))]
+    n_bf16 = sum(m.dtype != DataType.DFLOAT11 for m in mlps)
+    if n_bf16 > 0:
+        PACE_LLM_WARNING(
+            f"DF11: {n_bf16} of {len(mlps)} MLPs stay in BF16. DF11 needs the TPP MLP "
+            "backend with its fused kernel, and hidden and MLP sizes that are multiples "
+            "of 64 and of LIBXSMM_BLOCK_SIZE (at most 512). It doesn't cover MoE experts."
+        )
+
+
 def init_model(
     model_path: Union[str, os.PathLike],
-    dtype: Optional[torch.dtype] = torch.bfloat16,
+    dtype: Optional[Union[torch.dtype, DataType]] = torch.bfloat16,
     opconfig: Optional[OperatorConfig] = None,
     disable_tqdm: Optional[bool] = False,
     encoder: bool = False,
@@ -191,7 +205,8 @@ def init_model(
 
     Args:
         model_path: Path to the model checkpoint.
-        dtype: Data type to initialize the model with.
+        dtype: Data type to initialize the model with. DataType.DFLOAT11 stores the
+            MLP weights in DF11 and is BF16 everywhere else.
         encoder: If True, resolve ``architectures[0]`` against the encoder
             table (``EmbeddingModel``). If False, against the decoder table
             (``LLMModel`` / generation backend).
@@ -206,10 +221,13 @@ def init_model(
     resolver = get_encoder_model_class if encoder else get_model_class
     model_class = resolver(model_arch)
 
-    with set_default_torch_dtype(dtype):
+    dtype = dtype if isinstance(dtype, DataType) else DataType.from_torch(dtype)
+    with set_default_torch_dtype(dtype.to_torch_dtype()), model_dtype(dtype):
         with no_init_weights():
             model = model_class(model_config, opconfig)
         model = load_weights(model, model_path=model_path, disable_tqdm=disable_tqdm)
+    if dtype == DataType.DFLOAT11:
+        warn_about_bf16_mlps(model)
 
     return model.eval()
 
