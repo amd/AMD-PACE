@@ -18,6 +18,7 @@ from pace.llm.generation import (
     GenerationStatus,
     NativeGenerationBackendConfig,
 )
+from pace.ops import DataType
 from pace.server.engine.server import ModelExecutor
 from pace.server.engine.utils import ModelConfig
 
@@ -167,3 +168,17 @@ class TestModelExecutorSpecConfig(TestCase):
             initialize.call_args.kwargs["kv_cache_type"],
             KVCacheType.PAGED,
         )
+
+    def test_df11_server_keeps_bf16_caches(self):
+        executor = ModelExecutor()
+        with patch.object(
+            NativeGenerationBackendConfig,
+            "initialize_backend",
+            return_value=Mock(),
+        ) as initialize:
+            executor.load_model(ModelConfig(modelId="target", dataType="dfloat11"))
+
+        kwargs = initialize.call_args.kwargs
+        self.assertEqual(kwargs["dtype"], DataType.DFLOAT11)
+        self.assertEqual(kwargs["cache_kwargs"]["dtype"], torch.bfloat16)
+        self.assertEqual(kwargs["kv_cache_type"], KVCacheType.SLAB_POOL)

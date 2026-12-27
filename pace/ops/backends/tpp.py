@@ -14,6 +14,7 @@ import pace  # noqa: F401
 from pace.ops.base import BackendBase
 from pace.ops.registry import backend_registry
 from pace.ops.enum import OperatorType, FusedOperatorType, BackendType, DataType
+from pace.utils.df11 import MAX_CHUNK_SIZE, DF11Weight
 from pace.utils.logging import PACE_LLM_ASSERT
 
 _TPP_BLOCK_SIZE = int(os.getenv("LIBXSMM_BLOCK_SIZE", 32))
@@ -267,6 +268,79 @@ class TPPFusedMLP(BackendBase):
 
         out = torch.ops.pace.libxsmmlinear_plain(inter, wt_down, down_proj_bias)
         return out.reshape(*batch_shape, -1)
+
+
+@backend_registry.register(
+    FusedOperatorType.FUSEDMLPLINEAR, BackendType.TPP, [DataType.DFLOAT11]
+)
+class TPPDF11FusedMLP(TPPFusedMLP):
+    """
+    TPP fused MLP whose weights are stored losslessly in DF11 (pace/utils/df11.py).
+
+    preprocess packs each BF16 weight into TPP tiles, encodes it, one DF11 chunk per
+    tile, and frees the BF16. An MLP the fused kernel can't run stays in BF16.
+    """
+
+    def preprocess(self, layer):
+        if not self._supports(layer):
+            layer.dtype = DataType.BFLOAT16
+            super().preprocess(layer)
+            return
+        linears = {"up_proj": layer.up_proj.linear, "down_proj": layer.down_proj}
+        if layer.gate_proj is not None:
+            linears["gate_proj"] = layer.gate_proj.linear
+            layer.gate_proj_bias_chunks = layer.gate_proj.linear.bias
+        layer.up_proj_bias_chunks = layer.up_proj.linear.bias
+        for name, linear in linears.items():
+            record = DF11Weight.from_bf16(
+                _pack_weight_for_block_size(linear.weight.data, _TPP_BLOCK_SIZE),
+                chunk_size=_TPP_BLOCK_SIZE * 64,
+            )
+            setattr(layer, f"{name}_weight_chunks", record)
+            linear.weight.data = linear.weight.data.new_empty(0)
+
+    # Whether TPPFusedMLP would pack this MLP's weights and use the fused kernel, and a
+    # tile fits in one DF11 chunk.
+    @staticmethod
+    def _supports(layer) -> bool:
+        activation = _GELU_ALIASES.get(layer.activation, layer.activation)
+        return (
+            _FUSED_MLP_ENABLED
+            and activation in _FUSED_MLP_ACTIVATIONS
+            and _TPP_BLOCK_SIZE * 64 <= MAX_CHUNK_SIZE
+            and all(
+                size % 64 == 0 and size % _TPP_BLOCK_SIZE == 0
+                for size in (layer.in_features, layer.out_features)
+            )
+        )
+
+    # Stand-in until the DF11 kernel exists: decodes with the slow reference decoder and
+    # runs the BF16 kernel. Only for checking results.
+    def execute(
+        self,
+        input: torch.Tensor,
+        up_proj_weights,
+        up_proj_bias,
+        down_proj_weights,
+        down_proj_bias: Optional[torch.Tensor],
+        activation: Optional[str],
+        gate_proj_weights=None,
+        gate_proj_bias=None,
+    ) -> torch.Tensor:
+        up_proj_weights, down_proj_weights, gate_proj_weights = (
+            w.to_bf16() if isinstance(w, DF11Weight) else w
+            for w in (up_proj_weights, down_proj_weights, gate_proj_weights)
+        )
+        return super().execute(
+            input,
+            up_proj_weights,
+            up_proj_bias,
+            down_proj_weights,
+            down_proj_bias,
+            activation,
+            gate_proj_weights,
+            gate_proj_bias,
+        )
 
 
 @backend_registry.register(

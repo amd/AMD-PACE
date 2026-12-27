@@ -275,3 +275,17 @@ def _fake_moe_engine(
 ):
     # Void in-place op (schema `-> ()`): writes into `output`, returns nothing.
     return None
+
+
+@register_fake("pace::df11_encode")
+def _fake_df11_encode(weight: torch.Tensor, chunk_size: int, max_code_length: int):
+    n = weight.numel()
+    n_chunks = (n + chunk_size - 1) // chunk_size
+    # The exponent stream's length depends on the values (on their Huffman code).
+    stream_bytes = torch.library.get_ctx().new_dynamic_size()
+    return (
+        weight.new_empty(n, dtype=torch.uint8),
+        weight.new_empty(stream_bytes, dtype=torch.uint8),
+        weight.new_empty(n_chunks + 1, dtype=torch.int64),
+        weight.new_empty(256, dtype=torch.uint8),
+    )

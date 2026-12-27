@@ -61,6 +61,8 @@ class BackendType(StrEnum):
 class DataType(StrEnum):
     FLOAT32 = auto()
     BFLOAT16 = auto()
+    # BF16 values stored losslessly in DF11 form (pace/utils/df11.py).
+    DFLOAT11 = auto()
 
     @classmethod
     def from_torch(self, dtype):
@@ -74,7 +76,7 @@ class DataType(StrEnum):
     def to_torch_dtype(self):
         if self == DataType.FLOAT32:
             return torch.float32
-        elif self == DataType.BFLOAT16:
+        elif self in (DataType.BFLOAT16, DataType.DFLOAT11):
             return torch.bfloat16
         else:
             raise ValueError(f"Unsupported dtype: {self}")

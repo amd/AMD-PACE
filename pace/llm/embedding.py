@@ -34,6 +34,8 @@ from pace.llm.outputs import (
     TokenClassifierOutput,
 )
 from pace.llm.pooling import PoolingType, pool
+from pace.ops.enum import DataType
+from pace.utils.dtype import as_torch_dtype
 from pace.utils.logging import PACE_LLM_WARNING
 
 TextInput = Union[str, List[str], BatchEncoding, dict]
@@ -90,7 +92,8 @@ class EmbeddingModel(object):
         model_name_or_path: Path or identifier of the encoder checkpoint
             (e.g. a BERT/bge or ModernBERT/mmBERT model).
         tokenizer_name_or_path: Optional tokenizer override.
-        dtype: Model dtype (default bf16).
+        dtype: Model dtype (default bf16). DataType.DFLOAT11 is bf16 with the MLP
+            weights stored losslessly in DF11.
         opconfig: Operator-backend mapping. Finalized WITHOUT a cache type
             (encoders have no KV cache, so cache-type validation is bypassed).
             Defaults to :func:`default_encoder_opconfig` (TPP linear + JIT
@@ -108,7 +111,7 @@ class EmbeddingModel(object):
         self,
         model_name_or_path: Union[str, os.PathLike],
         tokenizer_name_or_path: Optional[Union[str, os.PathLike]] = None,
-        dtype: Optional[torch.dtype] = torch.bfloat16,
+        dtype: Optional[Union[torch.dtype, DataType]] = torch.bfloat16,
         opconfig: Optional[OperatorConfig] = None,
         pooling: Union[str, PoolingType] = PoolingType.CLS,
         normalize: bool = True,
@@ -117,7 +120,7 @@ class EmbeddingModel(object):
     ):
         opconfig = finalize_encoder_opconfig(opconfig)
 
-        if dtype != torch.bfloat16:
+        if as_torch_dtype(dtype) != torch.bfloat16:
             PACE_LLM_WARNING(
                 f"EmbeddingModel loaded in {dtype}; TPP GEMM and JIT LayerNorm "
                 "are bfloat16-only and fall back to NATIVE. JIT Linear and JIT "

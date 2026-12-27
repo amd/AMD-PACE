@@ -20,6 +20,7 @@ from pace.llm.generation import (
     TerminationReason,
 )
 from pace.llm.speculative import SpeculationOutput, VerificationOutput
+from pace.ops import DataType
 
 
 class FakeTokenizer:
@@ -604,6 +605,21 @@ class TestNativeGenerationBackend(TestCase):
         self.assertIsNone(spec_config.draft_kv_cache_memory_gb)
         self.assertIsNot(captured["config"], spec_config)
         self.assertIsNotNone(captured["config"].draft_kv_cache_memory_gb)
+
+    def test_only_the_model_sees_df11(self):
+        native = "pace.llm.generation.native"
+        with (
+            patch(f"{native}.resolve_model_path", side_effect=lambda path: path),
+            patch(f"{native}.validate_model_inputs") as validate,
+            patch(f"{native}.init_model", return_value=Mock()) as init_model,
+            patch(f"{native}.get_tokenizer", return_value=FakeTokenizer()),
+            patch(f"{native}.create_cache", return_value=Mock()) as create_cache,
+        ):
+            NativeGenerationBackend._from_pretrained("model", dtype=DataType.DFLOAT11)
+
+        self.assertEqual(init_model.call_args.kwargs["dtype"], DataType.DFLOAT11)
+        validate.assert_called_once_with("model", None, torch.bfloat16)
+        self.assertEqual(create_cache.call_args.kwargs["dtype"], torch.bfloat16)
 
     def test_speculative_decoder_controls_mixed_batch_support(self):
         cache_backend = FakePackedCacheBackend()

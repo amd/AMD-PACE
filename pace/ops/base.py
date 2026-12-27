@@ -6,12 +6,29 @@
 
 from typing import Type, Optional
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 
 from torch import nn
 from torch import get_default_dtype
 
 from pace.ops.registry import backend_registry
 from pace.ops.enum import OperatorType, BackendType, DataType
+
+_model_dtype: Optional[DataType] = None
+
+
+@contextmanager
+def model_dtype(dtype: DataType):
+    """
+    Operators built inside this context without a dtype get this one. torch's default
+    dtype can't hold DataType.DFLOAT11.
+    """
+    global _model_dtype
+    previous, _model_dtype = _model_dtype, dtype
+    try:
+        yield
+    finally:
+        _model_dtype = previous
 
 
 class OperatorBase(nn.Module, ABC):
@@ -29,10 +46,16 @@ class OperatorBase(nn.Module, ABC):
     ):
 
         super().__init__()
-        dtype = dtype if dtype is not None else get_default_dtype()  # Get default dtype
+        if dtype is None:  # Get default dtype
+            dtype = _model_dtype or get_default_dtype()
         dtype = (
             dtype if isinstance(dtype, DataType) else DataType.from_torch(dtype)
         )  # Convert to DataType
+        # Only some operators have a DF11 backend; the others run in BF16.
+        if dtype == DataType.DFLOAT11 and (backend_impl, dtype) not in (
+            backend_registry.get_available_backends(self.operator_type)
+        ):
+            dtype = DataType.BFLOAT16
 
         self.dtype = dtype
         self.backend_impl = backend_impl

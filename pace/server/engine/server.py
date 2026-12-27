@@ -21,7 +21,7 @@ from pace.llm.generation import (
 )
 from pace.llm.ops import LLMBackendType
 from pace.server.engine.utils import ModelConfig, PrefillRequest
-from pace.utils.dtype import TorchDtypeResolver
+from pace.utils.dtype import TorchDtypeResolver, as_torch_dtype
 from pace.utils.logging import PACE_DEBUG, PACE_INFO
 
 
@@ -117,7 +117,7 @@ class ModelExecutor:
             cache_kwargs = {}
             if mConfig.kv_cache_memory_gb is not None:
                 cache_kwargs["kv_cache_memory_gb"] = mConfig.kv_cache_memory_gb
-            cache_kwargs["dtype"] = dtype
+            cache_kwargs["dtype"] = as_torch_dtype(dtype)
 
             spec_cfg = None
             if mConfig.spec_config is not None:
