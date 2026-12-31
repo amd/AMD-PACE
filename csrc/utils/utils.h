@@ -1,6 +1,7 @@
 /******************************************************************************
- * Copyright (c) 2024 Advanced Micro Devices, Inc.
+ * Copyright (c) 2026 Advanced Micro Devices, Inc.
  * All rights reserved.
+ * Portions of this file consist of AI-generated content
  ******************************************************************************/
 
 #ifndef UTILS_H
@@ -57,6 +58,34 @@ inline bool dtype_supported(
       supported_types.cend());
 }
 
+// Cached; fp16 SIMD paths must gate on this to avoid SIGILL.
+inline bool cpu_has_avx512fp16() {
+  static const bool supported = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512fp16") != 0;
+  }();
+  return supported;
+}
+
+inline bool cpu_has_avx512bf16() {
+  static const bool supported = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512bf16") != 0;
+  }();
+  return supported;
+}
+
+/** TORCH_CHECK that AVX512_FP16 is available (fp16 SIMD entry points). */
+inline void check_fp16_simd_supported(const char* op_name) {
+  TORCH_CHECK(
+      cpu_has_avx512fp16(),
+      "pace::",
+      op_name,
+      ": fp16 path requires AVX512_FP16 CPU support. ",
+      "Run on hardware with AVX512_FP16 (e.g. Intel Granite Rapids+, AMD ",
+      "Zen6+) or use bf16 / fp32. Detected CPU lacks avx512fp16 flag.");
+}
+
 /**
  * @brief Chceks if the tensor has one of the QSchemes
  *
@@ -103,6 +132,15 @@ inline at::Tensor flatten_to_2D(at::Tensor input) {
         {flattened_dim, input_sizes.at(input_sizes.size() - 1)});
   }
   return input_reshaped;
+}
+
+inline at::Tensor restore_from_2D(
+    const at::Tensor& output_2d,
+    const at::SymIntArrayRef& input_sizes) {
+  at::SymIntArrayRef new_size = input_sizes.slice(0, input_sizes.size() - 1);
+  c10::SymDimVector sizes_vec(new_size.begin(), new_size.end());
+  sizes_vec.push_back(output_2d.sym_size(1));
+  return output_2d.view_symint(sizes_vec);
 }
 
 /**

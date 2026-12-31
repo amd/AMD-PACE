@@ -272,8 +272,18 @@ void cpu_attention_with_kv_cache(
   input.block_table = block_table.data_ptr<int32_t>();
   input.alibi_slopes =
       alibi_slopes.has_value() ? alibi_slopes->data_ptr<float>() : nullptr;
-  // For now sink must be bf16
-  input.s_aux = s_aux.has_value() ? s_aux->data_ptr<c10::BFloat16>() : nullptr;
+  if (s_aux.has_value()) {
+    TORCH_CHECK(
+        s_aux->scalar_type() == query.scalar_type(),
+        "paged_attention_with_kv_cache: s_aux dtype (",
+        s_aux->scalar_type(),
+        ") must match query dtype (",
+        query.scalar_type(),
+        ").");
+    input.s_aux = s_aux->data_ptr();
+  } else {
+    input.s_aux = nullptr;
+  }
   input.scale = scale;
   input.causal = causal;
   input.sliding_window_left = sliding_window_left;

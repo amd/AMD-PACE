@@ -9,10 +9,8 @@
 - `PaceAttentionBackend.get_kv_cache_shape` returns `(0,)`; the real
   K/V lives in `SlabPool` instances owned by `PaceKVCache`.
 - `PaceAttentionImpl` calls `SlabPool.cache_update` + `SlabPool.attention`
-  on each forward. vLLM 0.20+ passes a pre-allocated `output` buffer
-  (see `unified_attention_with_output`) and discards the return value,
-  so the impl writes in-place when `output` is non-None and falls back
-  to returning a fresh tensor for vLLM 0.19's `output=None` path.
+  on each forward, writing into a caller-provided output buffer when present
+  and otherwise returning an allocated result.
 - `PaceAttentionMetadataBuilder` pre-computes `query_lens` and the
   `req_id -> slab seq_id` map once per step so the impl does not
   repeat that Python work per layer.
@@ -55,15 +53,15 @@ class PaceAttentionBackend(AttentionBackend):
     `SlabPool` instances owned by `PaceKVCache`.
     """
 
-    # `accept_output_buffer` is meaningless on vLLM 0.20+ (the field was
-    # removed from `AttentionBackend` and `unified_attention_with_output`
-    # always passes a pre-allocated `output`). On vLLM 0.19 the default
-    # is `False`, which is what we need to keep the legacy "return value
-    # is the answer" path. Either way, `forward()` writes into `output`
-    # when it is non-None.
-    accept_output_buffer: bool = False
-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
-    supported_kv_cache_dtypes: ClassVar[list[str]] = ["auto", "bfloat16"]
+    supported_dtypes: ClassVar[list[torch.dtype]] = [
+        torch.bfloat16,
+        torch.float16,
+    ]
+    supported_kv_cache_dtypes: ClassVar[list[str]] = [
+        "auto",
+        "bfloat16",
+        "float16",
+    ]
 
     @staticmethod
     def get_name() -> str:
@@ -94,29 +92,6 @@ class PaceAttentionBackend(AttentionBackend):
     @staticmethod
     def get_builder_cls() -> type["PaceAttentionMetadataBuilder"]:
         return PaceAttentionMetadataBuilder
-
-    @staticmethod
-    def get_kv_cache_shape(
-        num_blocks: int,
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> tuple[int, ...]:
-        return (0,)
-
-    @staticmethod
-    def get_kv_cache_block_dim(
-        block_size: int,
-        num_kv_heads: int,
-        head_size: int,
-        cache_dtype_str: str = "auto",
-    ) -> int:
-        return 0
-
-    @staticmethod
-    def use_cascade_attention(*args, **kwargs) -> bool:
-        return False
 
 
 @dataclass
@@ -167,38 +142,57 @@ class PaceAttentionMetadataBuilder(AttentionMetadataBuilder[PaceAttentionMetadat
         if kv_cache is not None and num_reqs > 0:
             owner = kv_cache.get_owner()
             if owner is not None:
-                # `input_batch is None` is the legitimate warmup window before
-                # PaceModelRunner wires its InputBatch onto the worker. Once
-                # input_batch exists, req_ids must match num_reqs (vLLM 0.20's
-                # InputBatch.req_ids is a non-Optional list[str] kept in sync
-                # by _update_states each step).
-                input_batch = getattr(owner, "input_batch", None)
-                if input_batch is not None:
-                    req_ids = getattr(input_batch, "req_ids", None)
-                    if req_ids is None or len(req_ids) < num_reqs:
-                        raise RuntimeError(
-                            "PaceAttentionMetadataBuilder.build: "
-                            "input_batch.req_ids is missing or shorter than "
-                            f"num_reqs={num_reqs} (got "
-                            f"{None if req_ids is None else len(req_ids)}). "
-                            "State divergence between vLLM scheduler and "
-                            "PaceModelRunner."
-                        )
-                    resolved: list[int] = []
-                    for rid in req_ids[:num_reqs]:
-                        sid = kv_cache.get_sequence_id(rid)
-                        if sid is None:
+                req_idx = getattr(common_attn_metadata, "req_idx", None)
+                if req_idx is None:
+                    active_req_ids = getattr(owner, "_pace_active_req_ids", None)
+                    if active_req_ids is None:
+                        if getattr(owner, "_pace_real_batch_active", False):
                             raise RuntimeError(
-                                "PaceAttentionMetadataBuilder.build: req_id "
-                                f"{rid!r} has no slab sequence_id. "
-                                "PaceModelRunner._update_states must call "
-                                "create_sequence on every scheduled new "
-                                "request before the metadata builder runs. "
-                                f"Resolved {len(resolved)} of {num_reqs} "
-                                "req_ids before the gap."
+                                "PaceAttentionMetadataBuilder.build: real batch "
+                                "metadata has no req_idx and no active request IDs."
                             )
-                        resolved.append(sid)
-                    seq_ids = resolved
+                        req_ids = []
+                    else:
+                        req_ids = list(active_req_ids[:num_reqs])
+                        if len(req_ids) != num_reqs:
+                            raise RuntimeError(
+                                "PaceAttentionMetadataBuilder.build: active request "
+                                f"count {len(req_ids)} does not match metadata "
+                                f"num_reqs {num_reqs}."
+                            )
+                else:
+                    req_ids = [
+                        owner.req_states.index_to_req_id.get(int(idx))
+                        for idx in req_idx[:num_reqs]
+                    ]
+                    if len(req_ids) != num_reqs:
+                        raise RuntimeError(
+                            "PaceAttentionMetadataBuilder.build: req_idx has fewer "
+                            f"than num_reqs={num_reqs} entries."
+                        )
+
+                if req_ids:
+                    missing = [i for i, req_id in enumerate(req_ids) if req_id is None]
+                    if missing:
+                        is_dummy_batch = len(missing) == num_reqs and not getattr(
+                            owner, "_pace_real_batch_active", False
+                        )
+                        if not is_dummy_batch:
+                            raise RuntimeError(
+                                "PaceAttentionMetadataBuilder.build: request "
+                                f"indices {missing} are missing from req_states."
+                            )
+                    else:
+                        resolved: list[int] = []
+                        for req_id in req_ids:
+                            sid = kv_cache.get_sequence_id(req_id)
+                            if sid is None:
+                                raise RuntimeError(
+                                    "PaceAttentionMetadataBuilder.build: req_id "
+                                    f"{req_id!r} has no slab sequence_id."
+                                )
+                            resolved.append(sid)
+                        seq_ids = resolved
 
         return PaceAttentionMetadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
@@ -221,10 +215,8 @@ class PaceAttentionImpl(AttentionImpl[PaceAttentionMetadata]):
 
     Warmup / dummy_run (missing attn_metadata, empty batch, or
     `input_batch is None`) returns the caller-provided `output` buffer
-    on vLLM 0.20+ (which pre-allocates and discards return values), or
-    a fresh empty tensor shaped like `query` on vLLM 0.19 where
-    `output=None` -- matching `CPUAttentionBackendImpl`'s contract on
-    each version.
+    when present, or a fresh empty tensor shaped like `query` for direct
+    callers that omit it.
     """
 
     # Singleton reused when the layer has no sinks -- avoids per-call alloc.
@@ -293,12 +285,7 @@ class PaceAttentionImpl(AttentionImpl[PaceAttentionMetadata]):
                 "PaceAttentionImpl."
             )
 
-        # vLLM 0.20+ pre-allocates `output` and discards our return value
-        # (see `unified_attention_with_output` in
-        # vllm/model_executor/layers/attention/attention.py:771); we MUST
-        # write into the buffer in-place. vLLM 0.19 still passed
-        # `output=None` and consumed our return; supporting both means
-        # writing into `output` when present and returning either way.
+        # vLLM discards this return value, so output must be updated in place.
         if (
             attn_metadata is None
             or attn_metadata.num_reqs == 0
@@ -343,19 +330,45 @@ class PaceAttentionImpl(AttentionImpl[PaceAttentionMetadata]):
             raise RuntimeError("PaceAttentionImpl requires key and value together.")
 
         sinks_tensor = self.sinks if self.sinks is not None else self._SINKS_EMPTY
-        attn_out = pool.attention(
-            seq_ids,
-            q,
-            query_lens,
-            [],
-            self.scale,
-            int(self.sliding_window),
-            sinks_tensor,
+        use_inplace_output = (
+            output is not None
+            and output.device.type == "cpu"
+            and output.dtype == q.dtype
+            and output.dtype in (torch.bfloat16, torch.float16)
+            and output.is_contiguous()
+            and output.numel() == q.numel()
         )
+        if use_inplace_output:
+            use_inplace_output = (
+                output.untyped_storage().data_ptr() != q.untyped_storage().data_ptr()
+            )
+
+        if not use_inplace_output:
+            attn_out = pool.attention(
+                seq_ids,
+                q,
+                query_lens,
+                [],
+                self.scale,
+                int(self.sliding_window),
+                sinks_tensor,
+                0,
+            )
+        else:
+            attn_out = pool.attention(
+                seq_ids,
+                q,
+                query_lens,
+                [],
+                self.scale,
+                int(self.sliding_window),
+                sinks_tensor,
+                0,
+                output.view(-1, self.num_heads, self.head_size),
+            )
 
         if output is not None:
-            # SlabPool returns (T, H, D); query/output are (T, H*D). View
-            # to match before the in-place copy.
-            output.copy_(attn_out.view_as(query))
+            if not use_inplace_output:
+                output.copy_(attn_out.view_as(query))
             return output
         return attn_out.view_as(query)

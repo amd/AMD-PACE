@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -76,12 +76,12 @@ class LLMWorker(Worker):
         """
         opconfig = OperatorConfig(
             **{
-                LLMOperatorType.Norm: LLMBackendType.NATIVE,
+                LLMOperatorType.Norm: LLMBackendType.AVX512,
                 LLMOperatorType.QKVProjection: LLMBackendType.TPP,
-                LLMOperatorType.Attention: AttentionBackendType.JIT,
+                LLMOperatorType.Attention: AttentionBackendType.SLAB,
                 LLMOperatorType.OutProjection: LLMBackendType.TPP,
                 LLMOperatorType.MLP: LLMBackendType.TPP,
-                LLMOperatorType.LMHead: LLMBackendType.NATIVE,
+                LLMOperatorType.LMHead: LLMBackendType.TPP,
             }
         )
 
@@ -93,7 +93,7 @@ class LLMWorker(Worker):
         elif "qwen" in model_name or "Qwen" in model_name:
             model_type = "qwen"
 
-        kv_cache_type = KVCacheType.BMC
+        kv_cache_type = KVCacheType.SLAB_POOL
 
         self.model = LLMModel(
             model_name,

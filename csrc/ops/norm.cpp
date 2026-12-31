@@ -1,5 +1,5 @@
 /******************************************************************************
- * Copyright (c) 2025 Advanced Micro Devices, Inc.
+ * Copyright (c) 2026 Advanced Micro Devices, Inc.
  * All rights reserved.
  * Portions of this file consist of AI-generated content
  ******************************************************************************/
@@ -9,18 +9,24 @@
 #include <ops/kernels/fused_norm_kernel.h>
 #include <ops/norm.h>
 #include <torch/library.h>
+#include <utils/utils.h>
 
 namespace pace {
 namespace {
+
+inline bool is_supported_norm_dtype(at::ScalarType t) {
+  return t == at::kBFloat16 || t == at::kHalf;
+}
 
 inline void check_norm_inputs(
     const at::Tensor& x,
     const at::Tensor& weight,
     const char* op) {
   TORCH_CHECK(
-      x.scalar_type() == at::kBFloat16 && weight.scalar_type() == at::kBFloat16,
+      is_supported_norm_dtype(x.scalar_type()) &&
+          x.scalar_type() == weight.scalar_type(),
       op,
-      ": x and weight must be BFloat16");
+      ": x and weight must both be BFloat16 or both Float16");
   TORCH_CHECK(weight.dim() == 1, op, ": weight must be 1D");
   TORCH_CHECK(weight.is_contiguous(), op, ": weight must be contiguous");
   TORCH_CHECK(
@@ -34,9 +40,9 @@ inline void check_residual(
     const at::Tensor& residual,
     const char* op) {
   TORCH_CHECK(
-      residual.scalar_type() == at::kBFloat16,
+      residual.scalar_type() == x.scalar_type(),
       op,
-      ": residual must be BFloat16");
+      ": residual dtype must match x");
   TORCH_CHECK(
       x.sizes() == residual.sizes(),
       op,
@@ -48,7 +54,7 @@ inline void check_bias(
     const at::Tensor& bias,
     const char* op) {
   TORCH_CHECK(
-      bias.scalar_type() == at::kBFloat16, op, ": bias must be BFloat16");
+      bias.scalar_type() == x.scalar_type(), op, ": bias dtype must match x");
   TORCH_CHECK(bias.dim() == 1, op, ": bias must be 1D");
   TORCH_CHECK(bias.is_contiguous(), op, ": bias must be contiguous");
   TORCH_CHECK(
@@ -60,7 +66,9 @@ inline void check_gate(
     const at::Tensor& gate,
     const char* op) {
   TORCH_CHECK(
-      gate.scalar_type() == at::kBFloat16, op, ": gate must be BFloat16");
+      gate.scalar_type() == x.scalar_type(),
+      op,
+      ": gate dtype must match x (BFloat16 or Float16)");
   TORCH_CHECK(
       x.sizes() == gate.sizes(), op, ": x and gate must have the same shape");
 }

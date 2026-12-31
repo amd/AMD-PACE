@@ -11,13 +11,26 @@ The Inference Server Engine is a FastAPI-based service that provides text genera
 
 ### Core Classes
 
-#### ModelExecutor (`server.py`)
-- **Purpose**: Manages model loading, prefill operations, and decode steps
+Each engine process serves exactly one model, bound to one concrete executor at
+`/config_server` time. `server.py` holds the process executor and the
+`create_executor` / `configure_executor` factory; `ModelFamilyConflictError` is
+raised if a loaded engine is asked for a different model or family.
+
+#### Executor (`executor.py`)
+- **Purpose**: Thin shared base carrying model identity (`name`/`key`),
+  tokenizer accessor and `describe`; owns no decode or encode APIs.
+
+#### DecodeExecutor (`decode_executor.py`)
+- **Purpose**: Serves one decoder model — prefill operations and decode steps
 - **Key Features**:
   - Model and tokenizer loading
   - Sequence queue management (prefill and decode queues)
   - KV cache management
   - Sampling configuration handling
+
+#### EncoderExecutor (`encoder_executor.py`)
+- **Purpose**: Serves one encoder model — embedding, sequence- and
+  token-classification, one padded forward per packed request
 
 #### Sequence (`server.py`)
 - **Purpose**: Represents individual text generation requests
@@ -33,7 +46,7 @@ Note: install JSON command line processor(jq) for cleaner prints.
 ### 1. Model Management
 
 #### `GET /get_models`
-**Purpose**: List all supported models and their data types
+**Purpose**: Report the model this engine loaded and its data type. The engine serves any architecture `init_model` supports; there is no fixed model list. `data` is empty until `/config_server` has loaded a model.
 ```bash
 curl -X GET "http://localhost:8000/get_models" | jq
 ```
@@ -47,9 +60,10 @@ curl -X GET "http://localhost:8000/get_models" | jq
       "object": "model",
       "created": 1640995200,
       "owned_by": "local",
-      "dtypes": ["bfloat16", "float32"]
+      "dtypes": ["bfloat16"]
     }
-  ]
+  ],
+  "object": "list"
 }
 ```
 
@@ -65,7 +79,7 @@ curl -X POST "http://localhost:8000/config_server" \
       "kvCacheType": "BMC",
       "norm_backend": "NATIVE",
       "qkv_projection_backend": "TPP",
-      "attention_backend": "JIT",
+      "attention_backend": "ONEDNN",
       "out_projection_backend": "TPP",
       "mlp_backend": "TPP",
       "lm_head_backend": "NATIVE"
@@ -221,7 +235,7 @@ curl -X POST "http://localhost:8000/config_server" \
       "kvCacheType": "BMC",
       "norm_backend": "NATIVE",
       "qkv_projection_backend": "TPP",
-      "attention_backend": "JIT",
+      "attention_backend": "ONEDNN",
       "out_projection_backend": "TPP",
       "mlp_backend": "TPP",
       "lm_head_backend": "NATIVE"
@@ -342,10 +356,10 @@ curl -X POST "http://localhost:8000/step" \
 - **modelId**: HuggingFace model identifier
 - **dataType**: Model precision (`bf16`/`bfloat16` or `fp32`/`float32`)
 - **kvCacheType**: `DYNAMIC`, `BMC`, `SLAB_POOL`, or `PAGED`
-- **norm_backend**: `NATIVE` or `JIT`
+- **norm_backend**: `NATIVE` or `AVX512`
 - **qkv_projection_backend**: Linear backend for fused QKV projection
-- **attention_backend**: `JIT`, `NATIVE`, `SLAB`, or `PAGED`; finalized to match `kvCacheType`
-- **gated_deltanet_backend**: `NATIVE` or `JIT`; Gated DeltaNet linear-attention layers (e.g. Qwen3.5)
+- **attention_backend**: `ONEDNN`, `NATIVE`, `SLAB`, or `PAGED`; finalized to match `kvCacheType`
+- **gated_deltanet_backend**: `NATIVE` or `AVX512`; Gated DeltaNet linear-attention layers (e.g. Qwen3.5)
 - **out_projection_backend**: Linear backend for attention output projection
 - **mlp_backend**: MLP or FusedMoE backend
 - **lm_head_backend**: Linear backend for the language-model head

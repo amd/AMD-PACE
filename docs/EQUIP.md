@@ -22,7 +22,7 @@ Papers: [EQUIP](https://aclanthology.org/2026.acl-long.1210.pdf) ·
 
 EQUIP needs a **contiguous** cache: `KVCacheType.DYNAMIC` or `KVCacheType.BMC`.
 The usual offline default `SLAB_POOL` does **not** support eviction. Attention
-must be **JIT** or **NATIVE** (see cache–attention compatibility in
+must be **ONEDNN** or **NATIVE** (see cache–attention compatibility in
 [LLM.md](LLM.md#kv-cache-backends)).
 
 For the most reliable numbers, follow the Performance Guide before

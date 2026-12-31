@@ -11,8 +11,40 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib> // for getenv
+#include <type_traits>
 namespace pace {
 using namespace logging;
+
+template <typename AtenScalar, typename DlpScalar>
+void _aocl_dlp_call_gemm(
+    at::Tensor& output,
+    const at::Tensor& input_2d,
+    const at::Tensor& weight,
+    const void* pBias,
+    const void* pMul,
+    unsigned int M,
+    unsigned int K,
+    unsigned int N,
+    PostOpType post_op,
+    MatmulConfig& matmul_config) {
+  const DlpScalar* A =
+      reinterpret_cast<const DlpScalar*>(input_2d.data_ptr<AtenScalar>());
+  const DlpScalar* B =
+      reinterpret_cast<const DlpScalar*>(weight.data_ptr<AtenScalar>());
+  DlpScalar* C = reinterpret_cast<DlpScalar*>(output.data_ptr<AtenScalar>());
+  const DlpScalar* bias = static_cast<const DlpScalar*>(pBias);
+  const DlpScalar* mul = static_cast<const DlpScalar*>(pMul);
+
+  static_assert(
+      std::is_same_v<AtenScalar, at::BFloat16> ||
+          std::is_same_v<AtenScalar, at::Half>,
+      "_aocl_dlp_call_gemm supports only BFloat16 and Half");
+  if constexpr (std::is_same_v<AtenScalar, at::Half>) {
+    // AOCL fp16 GEMM reads C even with beta=0 (0*NaN=NaN on garbage).
+    output.zero_();
+  }
+  aocl_dlp_matmul(A, B, C, M, K, N, bias, post_op, mul, &matmul_config);
+}
 // Helper function to validate input and weight tensors
 void _validate_dlp_inputs(
     const at::Tensor& input,
@@ -31,10 +63,10 @@ void _validate_dlp_inputs(
       weight.scalar_type(),
       ".");
   TORCH_CHECK(
-      dtype_supported(input.scalar_type(), {at::kBFloat16}),
+      dtype_supported(input.scalar_type(), {at::kBFloat16, at::kHalf}),
       "pace::",
       op_name,
-      " only supports bfloat16 types.");
+      " only supports bfloat16 and float16 types.");
   TORCH_CHECK(
       input.dim() == expected_input_dim,
       "pace::",
@@ -209,28 +241,6 @@ at::Tensor _aocl_dlp_linear(
   // Allocate output tensor: [M, N]
   at::Tensor output = at::empty({M, N}, input.options());
 
-  // Get data pointers (p-prefix per coding standards)
-  const bfloat16* pInput =
-      reinterpret_cast<const bfloat16*>(input_2d.data_ptr<at::BFloat16>());
-  const bfloat16* pWeight = reinterpret_cast<const bfloat16*>(
-      weight_transposed.data_ptr<at::BFloat16>());
-  bfloat16* pOutput =
-      reinterpret_cast<bfloat16*>(output.data_ptr<at::BFloat16>());
-
-  // Get bias pointer if provided
-  const bfloat16* pBias = nullptr;
-  if (bias.numel() > 0 && bias.dim() != 0) {
-    pBias = reinterpret_cast<const bfloat16*>(bias.data_ptr<at::BFloat16>());
-  }
-
-  // Get multiplier pointer if provided (for MUL post-op)
-  const bfloat16* pMul = nullptr;
-  at::Tensor mul_2d; // Keep tensor alive throughout the function
-  if (multiplier_tensor.numel() > 0 && multiplier_tensor.dim() != 0) {
-    mul_2d = multiplier_tensor.reshape({M, N}).contiguous();
-    pMul = reinterpret_cast<const bfloat16*>(mul_2d.data_ptr<at::BFloat16>());
-  }
-
   MatmulConfig matmul_config;
   // Note: we pre-transpose the weight tensor into weight_transposed, so
   // matmul_config.transb remains at its default.
@@ -241,19 +251,48 @@ at::Tensor _aocl_dlp_linear(
     matmul_config.mem_format_b = 'R';
   }
 
-  // Call AOCL-DLP kernel
-  aocl_dlp_matmul_bf16(
-      pInput,
-      pWeight,
-      pOutput,
-      static_cast<unsigned int>(M),
-      static_cast<unsigned int>(K),
-      static_cast<unsigned int>(N),
-      pBias,
-      post_op,
-      pMul,
-      &matmul_config // Use default config
-  );
+  // Dtype-agnostic prep shared by bf16/fp16 paths.
+  at::Tensor bias_contig;
+  const void* pBias = nullptr;
+  if (bias.numel() > 0 && bias.dim() != 0) {
+    bias_contig = bias.contiguous();
+    pBias = bias_contig.data_ptr();
+  }
+  at::Tensor mul_2d;
+  const void* pMul = nullptr;
+  if (multiplier_tensor.numel() > 0 && multiplier_tensor.dim() != 0) {
+    mul_2d = multiplier_tensor.reshape({M, N}).contiguous();
+    pMul = mul_2d.data_ptr();
+  }
+
+  const unsigned int Mu = static_cast<unsigned int>(M);
+  const unsigned int Ku = static_cast<unsigned int>(K);
+  const unsigned int Nu = static_cast<unsigned int>(N);
+  if (input.scalar_type() == at::kBFloat16) {
+    _aocl_dlp_call_gemm<at::BFloat16, bfloat16>(
+        output,
+        input_2d,
+        weight_transposed,
+        pBias,
+        pMul,
+        Mu,
+        Ku,
+        Nu,
+        post_op,
+        matmul_config);
+  } else {
+    _aocl_dlp_call_gemm<at::Half, float16>(
+        output,
+        input_2d,
+        weight_transposed,
+        pBias,
+        pMul,
+        Mu,
+        Ku,
+        Nu,
+        post_op,
+        matmul_config);
+  }
 
   // Reshape output back to [batch, seq_len, N]
   output = output.reshape({batch_size, seq_len, N});
@@ -326,61 +365,56 @@ at::Tensor aocl_dlp_reshape_weights(const at::Tensor& weight) {
       "D.");
 
   TORCH_CHECK(
-      dtype_supported(weight.scalar_type(), {at::kBFloat16}),
-      "pace::aocl_dlp_reshape_weights only supports bfloat16 types, got ",
+      dtype_supported(weight.scalar_type(), {at::kBFloat16, at::kHalf}),
+      "pace::aocl_dlp_reshape_weights only supports bfloat16 and float16, got ",
       weight.scalar_type());
 
-  // Make weight contiguous if it's not already
   at::Tensor weight_contig = weight.contiguous();
-
-  // Get dimensions: weight layout is [K, N] (size(0)=K, size(1)=N)
   const int64_t K = weight_contig.size(0);
   const int64_t N = weight_contig.size(1);
+  const bool is_bf16 = weight_contig.scalar_type() == at::kBFloat16;
+  const size_t elem_size = is_bf16 ? sizeof(at::BFloat16) : sizeof(at::Half);
 
-  // Get input pointer (p-prefix per coding standards)
-  bfloat16* pInput =
-      reinterpret_cast<bfloat16*>(weight_contig.data_ptr<at::BFloat16>());
-
-  // Get required output buffer size from AOCL-DLP (may differ from K*N for
-  // reordered layout). Allocate one buffer and pass it to the reshape method.
-  const size_t buf_size = aocl_dlp_reshape_bf16_buf_size(
-      'R',
-      'N',
-      'B',
-      static_cast<unsigned int>(K),
-      static_cast<unsigned int>(N));
+  const unsigned int Ku = static_cast<unsigned int>(K);
+  const unsigned int Nu = static_cast<unsigned int>(N);
+  const size_t buf_size = is_bf16
+      ? aocl_dlp_reshape_buf_size<bfloat16>('R', 'N', 'B', Ku, Nu)
+      : aocl_dlp_reshape_buf_size<float16>('R', 'N', 'B', Ku, Nu);
   TORCH_CHECK(
-      buf_size % sizeof(at::BFloat16) == 0,
+      buf_size % elem_size == 0,
       "pace::aocl_dlp_reshape_weights: reorder buffer size ",
       buf_size,
-      " is not a multiple of sizeof(BFloat16); would produce incorrect view");
-  const int64_t buf_elems =
-      static_cast<int64_t>(buf_size / sizeof(at::BFloat16));
+      " is not a multiple of element size; would produce incorrect view");
+  const int64_t buf_elems = static_cast<int64_t>(buf_size / elem_size);
   TORCH_CHECK(
       buf_elems > 0, "pace::aocl_dlp_reshape_weights invalid buffer size");
 
   at::Tensor output = at::empty(
-      {buf_elems}, at::TensorOptions().dtype(at::kBFloat16).device(at::kCPU));
-  bfloat16* pOutput =
-      reinterpret_cast<bfloat16*>(output.data_ptr<at::BFloat16>());
+      {buf_elems},
+      at::TensorOptions().dtype(weight_contig.scalar_type()).device(at::kCPU));
 
-  // Call AOCL-DLP reshape kernel to reorder the weight matrix (input is [K, N])
-  // trans='N' for no transpose
-  // matrix_type='B' for weight matrix (second operand in A*B)
-  // order='R' for row-major layout
-  aocl_dlp_reshape_bf16(
-      pOutput,
-      pInput,
-      'N', // no transpose
-      static_cast<unsigned int>(K), // M dimension
-      static_cast<unsigned int>(N), // N dimension
-      static_cast<int>(N), // leading dimension (number of columns in row-major)
-      'R', // row-major order
-      'B' // matrix type B (weight matrix)
-  );
+  if (is_bf16) {
+    aocl_dlp_reshape(
+        reinterpret_cast<bfloat16*>(output.data_ptr<at::BFloat16>()),
+        reinterpret_cast<bfloat16*>(weight_contig.data_ptr<at::BFloat16>()),
+        'N',
+        Ku,
+        Nu,
+        static_cast<int>(N),
+        'R',
+        'B');
+  } else {
+    aocl_dlp_reshape(
+        reinterpret_cast<float16*>(output.data_ptr<at::Half>()),
+        reinterpret_cast<float16*>(weight_contig.data_ptr<at::Half>()),
+        'N',
+        Ku,
+        Nu,
+        static_cast<int>(N),
+        'R',
+        'B');
+  }
 
-  // Output size from AOCL-DLP may not be exactly {K, N}; interpret buffer for
-  // downstream matmul: logical shape is [K, N], with possible row padding.
   if (buf_elems == K * N) {
     return output.view({K, N});
   }

@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -19,6 +19,9 @@ from pace.ops.enum import (
     FALLBACK_BACKEND,
 )
 
+# FLOAT16 lookups assert without AVX512_FP16; unit tests mock the ISA gate on.
+_FP16_OK = patch("pace.ops.registry._fp16_simd_supported", return_value=True)
+
 
 # Dummy classes for testing implementations
 class DummyOpImpl:
@@ -29,7 +32,7 @@ class NativeLinear(DummyOpImpl):
     pass
 
 
-class JITLinear(DummyOpImpl):
+class OneDNNLinear(DummyOpImpl):
     pass
 
 
@@ -44,10 +47,12 @@ class TestBackendRegistry(TestCase):
         self.registry = BackendRegistry()
         # Store original FALLBACK_BACKEND and restore in tearDown if tests modify it
         self.original_fallback_backend = list(FALLBACK_BACKEND)
+        self._fp16_ok = _FP16_OK.start()
 
     def tearDown(self):
         # Restore original FALLBACK_BACKEND after each test
         FALLBACK_BACKEND[:] = self.original_fallback_backend
+        _FP16_OK.stop()
         super().tearDown()
 
     @given(
@@ -88,19 +93,23 @@ class TestBackendRegistry(TestCase):
         op = OperatorType.LINEAR
         dtype = DataType.BFLOAT16
 
-        # Register JIT implementation
-        self.registry.register(op, BackendType.JIT, [dtype])(NativeLinear)
+        # Register oneDNN implementation
+        self.registry.register(op, BackendType.ONEDNN, [dtype])(OneDNNLinear)
 
         # Modify FALLBACK_BACKEND for predictable test
-        # Original FALLBACK_BACKEND is [BackendType.IMBPS, BackendType.TPP]
-        FALLBACK_BACKEND[:] = [BackendType.JIT, BackendType.TPP]
+        FALLBACK_BACKEND[:] = [
+            BackendType.AVX512,
+            BackendType.TPP,
+            BackendType.ONEDNN,
+            BackendType.AOCLDLP,
+            BackendType.NATIVE,
+        ]
 
-        # Case 1: Request IMBPS, IMBPS not registered, JIT is. Fallback to JIT.
+        # Case 1: Request IMBPS, IMBPS not registered, ONEDNN is. Fallback to ONEDNN.
         # get(op, IMBPS, dtype) checks (IMBPS, dtype) -> not found.
-        # Fallback checks FALLBACK_BACKEND[0] = IMBPS -> (IMBPS, dtype) -> not found in op_backends.
-        # Fallback checks FALLBACK_BACKEND[1] = JIT -> (JIT, dtype) -> found.
+        # Fallback skips AVX512 and TPP (not registered), then finds ONEDNN.
         retrieved_impl = self.registry.get(op, BackendType.IMBPS, dtype)
-        self.assertIs(retrieved_impl, NativeLinear)
+        self.assertIs(retrieved_impl, OneDNNLinear)
 
         # Case 2: Register TPP impl. Request TPP. Should get TPP impl (direct match).
         self.registry.register(op, BackendType.TPP, [dtype])(TPPLinear)
@@ -112,21 +121,29 @@ class TestBackendRegistry(TestCase):
         dtype = DataType.BFLOAT16
 
         self.registry.register(op, BackendType.NATIVE, [dtype])(NativeLinear)
-        self.registry.register(op, BackendType.JIT, [dtype])(JITLinear)
+        self.registry.register(op, BackendType.ONEDNN, [dtype])(OneDNNLinear)
 
-        # Scenario 1: TPP preferred fallback, then CPU
-        FALLBACK_BACKEND[:] = [BackendType.JIT, BackendType.NATIVE]
-        # Request a non-existent backend (e.g. TPP, assuming it's not registered for this op)
-        # It should pick JIT from fallback list first.
+        # Scenario 1: production fallback order; request unregistered TPP
+        FALLBACK_BACKEND[:] = [
+            BackendType.AVX512,
+            BackendType.TPP,
+            BackendType.ONEDNN,
+            BackendType.AOCLDLP,
+            BackendType.NATIVE,
+        ]
         retrieved = self.registry.get(op, BackendType.TPP, dtype)
-        self.assertIs(retrieved, JITLinear)
+        self.assertIs(retrieved, OneDNNLinear)
 
-        # Scenario 2: JIT preferred fallback, then NATIVE
-        # Need a fresh registry state for op_backends if we don't re-register
+        # Scenario 2: NATIVE listed before ONEDNN in fallback
         self.registry = BackendRegistry()
-        self.registry.register(op, BackendType.JIT, [dtype])(JITLinear)
+        self.registry.register(op, BackendType.ONEDNN, [dtype])(OneDNNLinear)
         self.registry.register(op, BackendType.NATIVE, [dtype])(NativeLinear)
-        FALLBACK_BACKEND[:] = [BackendType.NATIVE, BackendType.JIT]
+        FALLBACK_BACKEND[:] = [
+            BackendType.AVX512,
+            BackendType.TPP,
+            BackendType.NATIVE,
+            BackendType.ONEDNN,
+        ]
 
         retrieved = self.registry.get(op, BackendType.TPP, dtype)
         self.assertIs(retrieved, NativeLinear)
@@ -156,7 +173,7 @@ class TestBackendRegistry(TestCase):
         self.assertIs(retrieved, FusedImpl)
 
         # 2. Different backend: Fused ops should return None if no exact match, no fallback.
-        other_backend = BackendType.JIT
+        other_backend = BackendType.ONEDNN
         retrieved_other_backend = self.registry.get(fused_op, other_backend, dtype)
         self.assertIsNone(retrieved_other_backend)
 
@@ -168,11 +185,13 @@ class TestBackendRegistry(TestCase):
     @patch("pace.ops.registry.PACE_ASSERT")
     def test_get_no_backend_found_assertion_triggered(self, mock_pace_assert):
         op = OperatorType.LINEAR
-        requested_backend = BackendType.JIT
+        requested_backend = BackendType.ONEDNN
         requested_dtype = DataType.FLOAT32
 
         # Register something else for the op, to ensure op is in registry
-        self.registry.register(op, BackendType.JIT, [DataType.BFLOAT16])(JITLinear)
+        self.registry.register(op, BackendType.ONEDNN, [DataType.BFLOAT16])(
+            OneDNNLinear
+        )
 
         # Set fallbacks to something that won't match
         FALLBACK_BACKEND[:] = [BackendType.TPP]
@@ -196,10 +215,21 @@ class TestBackendRegistry(TestCase):
         self.assertIn("DataType.BFLOAT16", representation)
         self.assertIn(NativeLinear.__name__, representation)
 
+    def test_float16_requires_avx512fp16(self):
+        op = OperatorType.LINEAR
+        self.registry.register(op, BackendType.NATIVE, [DataType.FLOAT16])(NativeLinear)
+        with patch("pace.ops.registry._fp16_simd_supported", return_value=False):
+            with self.assertRaisesRegex(AssertionError, "FLOAT16 requires AVX512_FP16"):
+                self.registry.get(op, BackendType.NATIVE, DataType.FLOAT16)
+            self.assertNotIn(
+                (BackendType.NATIVE, DataType.FLOAT16),
+                self.registry.get_available_backends(op),
+            )
+
     @patch("pace.ops.registry.PACE_DEBUG")
     def test_get_operator_not_in_registry_debug_message(self, mock_pace_debug):
         op = OperatorType.SOFTMAX
-        backend = BackendType.JIT
+        backend = BackendType.ONEDNN
         dtype = DataType.BFLOAT16
 
         retrieved = self.registry.get(op, backend, dtype)
@@ -213,7 +243,7 @@ class TestBackendRegistry(TestCase):
         fused_op = FusedOperatorType.FUSEDLINEARSILU
         registered_backend = BackendType.TPP
         registered_dtype = DataType.BFLOAT16
-        requested_backend = BackendType.JIT
+        requested_backend = BackendType.ONEDNN
 
         class MyFusedImpl(DummyOpImpl):
             pass

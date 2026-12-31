@@ -74,48 +74,50 @@ class TestNormOps(TestCase):
         self.assertEqual(y, y_ref, atol=2e-2, rtol=2e-2)
 
 
-class TestJITNormBackends(TestCase):
-    """JIT norm backends vs NATIVE reference."""
+class TestAVX512NormBackends(TestCase):
+    """AVX512 norm backends vs NATIVE reference."""
 
     def setUp(self):
-        jit_rmsnorm = backend_registry.get(
-            OperatorType.RMSNORM, BackendType.JIT, DataType.BFLOAT16
+        # Use get_available_backends() (exact registration) rather than get()
+        # which falls back through FALLBACK_BACKEND and would mask a missing
+        # AVX512 registration (silently resolving to NATIVE).
+        key = (BackendType.AVX512, DataType.BFLOAT16)
+        rmsnorm_backends = backend_registry.get_available_backends(OperatorType.RMSNORM)
+        layernorm_backends = backend_registry.get_available_backends(
+            OperatorType.LAYERNORM
         )
-        jit_layernorm = backend_registry.get(
-            OperatorType.LAYERNORM, BackendType.JIT, DataType.BFLOAT16
-        )
-        if jit_rmsnorm is None or jit_layernorm is None:
-            self.skipTest("JIT norm backends not registered")
+        if key not in rmsnorm_backends or key not in layernorm_backends:
+            self.skipTest("AVX512 norm backends not registered")
 
-    def test_jit_rmsnorm(self):
+    def test_avx512_rmsnorm(self):
         for rows, dim in [(1, 64), (8, 128), (32, 256)]:
             with self.subTest(rows=rows, dim=dim):
                 native = RMSNorm(
                     dim, backend_impl=BackendType.NATIVE, dtype=DataType.BFLOAT16
                 )
-                jit = RMSNorm(
-                    dim, backend_impl=BackendType.JIT, dtype=DataType.BFLOAT16
+                avx512 = RMSNorm(
+                    dim, backend_impl=BackendType.AVX512, dtype=DataType.BFLOAT16
                 )
-                jit.weight.copy_(native.weight)
+                avx512.weight.copy_(native.weight)
 
                 x = torch.randn(rows, dim, dtype=torch.bfloat16)
                 y_native = native(x)
-                y_jit = jit(x)
-                self.assertEqual(y_jit, y_native, atol=2e-2, rtol=2e-2)
+                y_avx512 = avx512(x)
+                self.assertEqual(y_avx512, y_native, atol=2e-2, rtol=2e-2)
 
-    def test_jit_layernorm(self):
+    def test_avx512_layernorm(self):
         for rows, dim in [(1, 64), (8, 128), (32, 256)]:
             with self.subTest(rows=rows, dim=dim):
                 native = LayerNorm(
                     dim, backend_impl=BackendType.NATIVE, dtype=DataType.BFLOAT16
                 )
-                jit = LayerNorm(
-                    dim, backend_impl=BackendType.JIT, dtype=DataType.BFLOAT16
+                avx512 = LayerNorm(
+                    dim, backend_impl=BackendType.AVX512, dtype=DataType.BFLOAT16
                 )
-                jit.weight.copy_(native.weight)
-                jit.bias.copy_(native.bias)
+                avx512.weight.copy_(native.weight)
+                avx512.bias.copy_(native.bias)
 
                 x = torch.randn(rows, dim, dtype=torch.bfloat16)
                 y_native = native(x)
-                y_jit = jit(x)
-                self.assertEqual(y_jit, y_native, atol=2e-2, rtol=2e-2)
+                y_avx512 = avx512(x)
+                self.assertEqual(y_avx512, y_native, atol=2e-2, rtol=2e-2)

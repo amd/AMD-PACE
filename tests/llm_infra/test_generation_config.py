@@ -18,7 +18,7 @@ from pace.llm.generation.config import (
     register_generation_backend_config,
 )
 from pace.llm.llm import LLMModel
-from pace.server.engine.server import ModelExecutor
+from pace.server.engine.server import DecodeExecutor
 from pace.server.engine.utils import ModelConfig
 
 
@@ -134,7 +134,7 @@ class TestGenerationBackendConfig(TestCase):
         backend.tokenizer.padding_side = "right"
         backend.tokenizer.pad_token = None
         backend.tokenizer.eos_token = "<eos>"
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         config = NativeGenerationBackendConfig()
         model_config = ModelConfig(
             modelId="model",

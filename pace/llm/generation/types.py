@@ -6,13 +6,16 @@
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
 
 import torch
 
 from pace.llm.configs import SamplingConfig
 from pace.llm.sampler import Sampler
 from pace.llm.stopping_criteria import StoppingCriteria
+
+if TYPE_CHECKING:
+    from pace.llm.speculative import VerificationOutput
 
 
 class GenerationStatus(Enum):
@@ -51,6 +54,7 @@ class GenerationProposal:
     probs: Optional[torch.Tensor] = None
     logprobs: Optional[torch.Tensor] = None
     prompt_logprobs: Optional[Any] = None
+    speculative_verification: Optional["VerificationOutput"] = None
 
 
 @dataclass

@@ -4,12 +4,12 @@
 # Portions of this file consist of AI-Generated code.
 # ******************************************************************************
 
-"""Internal data structures, metrics histograms, and HTTP configuration.
+"""Internal scheduler request, metrics histograms, and HTTP configuration.
 
-Protocol-level models (OpenAI request/response shapes) live in ``protocol.py``.
-This module owns ``Request`` (the internal envelope that wraps a protocol
-request for scheduling), ``RequestStats``, ``RequestStatus``, and the
-Prometheus histogram definitions.
+OpenAI wire models live under ``completion/``, ``chat_completion/``, and
+``responses/``. This module owns the flattened engine ``Request``,
+``sampling_to_engine_config``, ``RequestStats``, ``RequestStatus``, and
+Prometheus definitions, plus engine URL/session helpers.
 """
 
 import os
@@ -18,11 +18,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, List, Optional, TypedDict, Union
 
 from prometheus_client import Counter, Gauge, Histogram
 
-from pace.server.router.protocol import CompletionRequest  # noqa: F401 - re-export
+from pace.server.utils import UDS_ENGINE_PREFIX
+
+from pace.utils.logging import PACE_WARNING
 
 
 class TokenStepResult(TypedDict, total=False):
@@ -179,6 +181,72 @@ def update_cache_gauges(cache_stats: Dict[str, Any]) -> None:
         kv_cache_usage_gauge.set(pool.get("utilization_pct", 0.0) / 100.0)
 
 
+def sampling_to_engine_config(
+    *,
+    max_tokens: Optional[int] = None,
+    min_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    top_k: Optional[int] = None,
+    min_p: Optional[float] = None,
+    seed: Optional[int] = None,
+    frequency_penalty: Optional[float] = None,
+    presence_penalty: Optional[float] = None,
+    repetition_penalty: Optional[float] = None,
+    ignore_eos: Optional[bool] = None,
+    do_sample: Optional[bool] = None,
+    logprobs: Optional[int] = None,
+    echo: bool = False,
+    logit_bias: Optional[Dict[str, float]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Map OpenAI sampling fields to engine ``SamplingConfig`` kwargs."""
+    cfg: Dict[str, Any] = {}
+
+    if max_tokens is not None:
+        cfg["max_new_tokens"] = max(max_tokens, 1)
+    if min_tokens is not None:
+        min_new_tokens = min_tokens
+        if "max_new_tokens" in cfg:
+            min_new_tokens = min(min_new_tokens, cfg["max_new_tokens"])
+        cfg["min_new_tokens"] = min_new_tokens
+    if temperature is not None:
+        cfg["temperature"] = temperature
+    if top_p is not None:
+        cfg["top_p"] = top_p
+    if top_k is not None:
+        cfg["top_k"] = top_k
+    if min_p is not None:
+        cfg["min_p"] = min_p
+    if seed is not None:
+        cfg["seed"] = seed
+    if frequency_penalty is not None and frequency_penalty != 0.0:
+        cfg["frequency_penalty"] = frequency_penalty
+    if repetition_penalty is not None:
+        cfg["repetition_penalty"] = repetition_penalty
+    if ignore_eos is not None:
+        cfg["ignore_eos"] = ignore_eos
+
+    if do_sample is not None:
+        cfg["do_sample"] = do_sample
+    else:
+        cfg["do_sample"] = bool(temperature is not None and temperature > 0)
+
+    if logprobs is not None:
+        cfg["return_logprobs"] = True
+        cfg["logprobs_n"] = logprobs
+        if echo:
+            cfg["return_input_logprobs"] = True
+
+    if presence_penalty is not None and presence_penalty != 0.0:
+        PACE_WARNING(
+            "presence_penalty is accepted but has no effect on the PACE engine."
+        )
+    if logit_bias is not None:
+        PACE_WARNING("logit_bias is accepted but has no effect on the PACE engine.")
+
+    return cfg if cfg else None
+
+
 class RequestStatus(str, Enum):
     """Enum for request status values."""
 
@@ -211,22 +279,23 @@ class RequestStats:
 
 
 class Request:
-    """Internal request envelope used by scheduler and engine_client.
-
-    Wraps the OpenAI ``CompletionRequest`` from ``protocol.py`` and holds
-    scheduling state, token queue, pre-translated engine config, and
-    per-request statistics.
-    """
+    """Scheduler/engine job: prompt tokens, sampling config, and runtime state."""
 
     def __init__(
         self,
-        req: CompletionRequest,
+        *,
+        prompt: List[int],
         token_queue: asyncio.Queue,
         engine_gen_config: Optional[Dict[str, Any]] = None,
+        max_tokens: Optional[int] = None,
+        stop: Optional[Union[str, List[str]]] = None,
+        mlperf_mode: bool = False,
+        echo: bool = False,
+        suffix: Optional[str] = None,
         prompt_index: int = 0,
         group_id: Optional[str] = None,
     ):
-        self.req: CompletionRequest = req
+        self.prompt: List[int] = list(prompt)
         self.request_id: str = str(uuid.uuid4())
         self.token_queue: asyncio.Queue = token_queue
         self.status: RequestStatus = RequestStatus.QUEUED
@@ -239,24 +308,19 @@ class Request:
 
         self.prompt_index: int = prompt_index
         self.group_id: Optional[str] = group_id
-
-        if engine_gen_config is not None:
-            self.engine_gen_config = engine_gen_config
-        else:
-            self.engine_gen_config = req.to_engine_config()
-
-        self.mlperf_mode: bool = getattr(req, "mlperf_mode", False)
-        self.echo: bool = getattr(req, "echo", False) or False
-        self.suffix: Optional[str] = getattr(req, "suffix", None)
+        self.engine_gen_config = engine_gen_config
+        self.max_tokens = max_tokens
+        self.mlperf_mode = mlperf_mode
+        self.echo = echo
+        self.suffix = suffix
         self.finish_reason: str = "stop"
 
-        stop = getattr(req, "stop", None)
         if isinstance(stop, str):
             self.stop_strings: List[str] = [stop]
         elif isinstance(stop, list):
-            self.stop_strings: List[str] = list(stop)
+            self.stop_strings = list(stop)
         else:
-            self.stop_strings: List[str] = []
+            self.stop_strings = []
 
 
 class HTTPConfig:
@@ -278,3 +342,35 @@ class HTTPConfig:
 
 
 http_config = HTTPConfig()
+
+
+def engine_uds(engine_url: str) -> Optional[str]:
+    """Socket path of a ``unix:<path>`` engine address, or None for HTTP."""
+    if engine_url.startswith(UDS_ENGINE_PREFIX):
+        return engine_url[len(UDS_ENGINE_PREFIX) :]
+    return None
+
+
+def engine_request_url(engine_url: str, path: str) -> str:
+    """URL for one call into an engine addressed as ``http://...`` or ``unix:<path>``.
+
+    aiohttp wants a valid URL even over a Unix socket; the connector picks the
+    socket, so a placeholder host stands in.
+    """
+    if engine_uds(engine_url) is not None:
+        return f"http://localhost{path}"
+    return f"{engine_url.rstrip('/')}{path}"
+
+
+def engine_session(engine_url: str, **kwargs):
+    """aiohttp session that reaches ``engine_url`` over TCP or its Unix socket.
+
+    Must be called from a running event loop. A session only ever talks to the
+    one engine it was built for.
+    """
+    import aiohttp
+
+    uds = engine_uds(engine_url)
+    if uds is not None:
+        kwargs["connector"] = aiohttp.UnixConnector(path=uds)
+    return aiohttp.ClientSession(**kwargs)

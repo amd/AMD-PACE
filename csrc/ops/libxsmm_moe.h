@@ -71,6 +71,35 @@ void libxsmm_moe_engine(
     const std::string& activation,
     int64_t num_experts);
 
+/**
+ * @brief libxsmm_moe_engine over MXFP4 expert weights.
+ *
+ * Same contract as libxsmm_moe_engine, with each weight stack given as uint8
+ * MXFP4 codes: nibbles [E, Nk, Nc, 32, Hk] (two per byte, repacked with
+ * mxfp4_repack_codes_) and scales [E, Nk, Nc, 2, Hk].
+ *
+ * @param nib_gate, exp_gate  Optional gate codes
+ * @param nib_up, exp_up      Up-projection codes
+ * @param nib_down, exp_down  Down-projection codes [E, Nk_d, Nc_d, ...]
+ * Void in-place op (schema `-> ()`): writes the result into `output`.
+ */
+void libxsmm_moe_engine_mxfp4(
+    at::Tensor& output,
+    const at::Tensor& hidden_states,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& nib_gate,
+    const c10::optional<at::Tensor>& exp_gate,
+    const at::Tensor& nib_up,
+    const at::Tensor& exp_up,
+    const at::Tensor& nib_down,
+    const at::Tensor& exp_down,
+    const c10::optional<at::Tensor>& gate_bias,
+    const c10::optional<at::Tensor>& up_bias,
+    const c10::optional<at::Tensor>& down_bias,
+    const std::string& activation,
+    int64_t num_experts);
+
 } // namespace pace
 
 #endif // LIBXSMM_MOE_H

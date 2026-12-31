@@ -138,7 +138,7 @@ class TestFusedMLPKernel(TestCase):
         src = torch.randn(1, 8, K, dtype=torch.float32)
         wu = _pack(torch.randn(N, K, dtype=torch.bfloat16))
         wd = _pack(torch.randn(K, N, dtype=torch.bfloat16))
-        with self.assertRaisesRegex(RuntimeError, "only supports bfloat16"):
+        with self.assertRaisesRegex(RuntimeError, "only supports bfloat16 and float16"):
             torch.ops.pace.libxsmm_fused_mlp(
                 src, None, wu, wd, None, None, None, "silu"
             )
@@ -179,7 +179,9 @@ class TestFusedMLPKernel(TestCase):
         wu = _pack(torch.randn(N, K, dtype=torch.bfloat16))
         wd = _pack(torch.randn(K, N, dtype=torch.bfloat16))
         bad_bias = torch.randn(N, dtype=torch.float32)
-        with self.assertRaisesRegex(RuntimeError, "expected up_bias to be bfloat16"):
+        with self.assertRaisesRegex(
+            RuntimeError, "expected up_bias dtype to match input"
+        ):
             torch.ops.pace.libxsmm_fused_mlp(
                 src, None, wu, wd, None, bad_bias, None, "silu"
             )
@@ -210,9 +212,11 @@ class TestFusedMLPKernel(TestCase):
 class TestTPPFusedMLPBackend(TestCase):
     """Tests through the MergedMLP + TPPFusedMLP backend pipeline."""
 
-    def _make_mlp(self, K, N, activation, gate, bias, preprocess=True):
+    def _make_mlp(
+        self, K, N, activation, gate, bias, preprocess=True, dtype=torch.bfloat16
+    ):
         prev_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(torch.bfloat16)
+        torch.set_default_dtype(dtype)
         try:
             from pace.ops.mlp import MergedMLP
             from pace.ops.enum import BackendType
@@ -231,6 +235,22 @@ class TestTPPFusedMLPBackend(TestCase):
             return mlp
         finally:
             torch.set_default_dtype(prev_dtype)
+
+    def test_fp16_gated_kernel(self):
+        if not torch.ops.pace.cpu_has_avx512fp16():
+            self.skipTest("AVX512_FP16 required for TPP float16")
+        torch.manual_seed(42)
+        K, N, M = 2048, 8192, 16
+        dtype = torch.float16
+        src = torch.randn(1, M, K, dtype=dtype) * SCALE
+        wg = torch.randn(N, K, dtype=dtype) * SCALE
+        wu = torch.randn(N, K, dtype=dtype) * SCALE
+        wd = torch.randn(K, N, dtype=dtype) * SCALE
+        ref = _ref_gated_mlp(src, wg, wu, wd, None, None, None, F.silu)
+        out = torch.ops.pace.libxsmm_fused_mlp(
+            src, _pack(wg), _pack(wu), _pack(wd), None, None, None, "silu"
+        )
+        self.assertEqual(out, ref, atol=BF16_ATOL, rtol=BF16_RTOL)
 
     @settings(deadline=None, max_examples=10)
     @given(

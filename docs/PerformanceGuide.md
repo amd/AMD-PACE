@@ -5,11 +5,12 @@ There are multiple factors that can affect the performance of models AMD PACE. T
 ## Contents
 1. [Standard Practices](#standard-practices)
 2. [AMD PACE Operators](#amd-pace-operators)
-3. [KV Cache Selection](#kv-cache-selection)
-4. [Multi-Instance Serving](#multi-instance-serving)
-5. [Profiling](#profiling)
-6. [Benchmarking](#benchmarking)
-7. [Environment Variables Reference](#environment-variables-reference)
+3. [Model dtype and MXFP4 Weights](#model-dtype-and-mxfp4-weights)
+4. [KV Cache Selection](#kv-cache-selection)
+5. [Multi-Instance Serving](#multi-instance-serving)
+6. [Profiling](#profiling)
+7. [Benchmarking](#benchmarking)
+8. [Environment Variables Reference](#environment-variables-reference)
 
 ## Standard Practices
 
@@ -76,13 +77,13 @@ For more information on THP, refer to the [Documentation](https://docs.redhat.co
 
 AMD PACE provides a set of optimized operators that can significantly improve performance for specific tasks. These operators are designed to take advantage of AMD hardware capabilities, such as AVX512 instructions and efficient memory access patterns.
 
-PACE employs a modular operator framework that separates an operator's interface (Frontend) from its computational logic (Backend). This design allows for multiple, interchangeable backend implementations for a single operator. For example, a `Linear` operation can be executed by a `NATIVE` backend (using standard PyTorch), a `JIT` backend (using a just-in-time compiled kernel from oneDNN), or a `TPP` backend (using Tensor Processing Primitives). For a detailed explanation of the operator framework, see the [Python Operators documentation](./PythonOps.md).
+PACE employs a modular operator framework that separates an operator's interface (Frontend) from its computational logic (Backend). This design allows for multiple, interchangeable backend implementations for a single operator. For example, a `Linear` operation can be executed by a `NATIVE` backend (using standard PyTorch), an `ONEDNN` backend (oneDNN matmul), or a `TPP` backend (libXSMM Tensor Processing Primitives). For a detailed explanation of the operator framework, see the [Python Operators documentation](./PythonOps.md).
 
 ### How to Use AMD PACE Operators
 PACE operators can be selected through `OperatorConfig` when constructing
-`LLMModel`. Offline defaults are QKV/output/MLP/LM-head → `TPP`, norm → `JIT`,
-RoPE and Gated DeltaNet → `NATIVE`, and attention → the backend required by the
-selected KV cache. The server has separate defaults documented in
+`LLMModel`. Defaults are QKV/output/MLP/LM-head → `TPP`, norm and RoPE
+→ `AVX512`, Gated DeltaNet → `NATIVE`, and attention → the backend required by
+the selected KV cache. The server uses the same defaults; see
 [InferenceServer.md](InferenceServer.md#operator-backend-configuration).
 
 The Python API exposes eight LLM operator types:
@@ -103,9 +104,9 @@ from pace.llm.attention import AttentionBackendType
 
 opconfig = OperatorConfig(
     **{
-        LLMOperatorType.Norm: LLMBackendType.JIT,
+        LLMOperatorType.Norm: LLMBackendType.AVX512,
         LLMOperatorType.QKVProjection: LLMBackendType.TPP,
-        LLMOperatorType.Attention: AttentionBackendType.JIT,
+        LLMOperatorType.Attention: AttentionBackendType.SLAB,
         LLMOperatorType.OutProjection: LLMBackendType.TPP,
         LLMOperatorType.MLP: LLMBackendType.TPP,
         LLMOperatorType.LMHead: LLMBackendType.TPP,
@@ -124,16 +125,16 @@ When using the inference server, the same configuration can be passed as a JSON 
 pace-server \
     --server_model your_model_name \
     --op_config '{
-        "norm_backend": "JIT",
+        "norm_backend": "AVX512",
         "qkv_projection_backend": "TPP",
-        "attention_backend": "JIT",
+        "attention_backend": "SLAB",
         "out_projection_backend": "TPP",
         "mlp_backend": "TPP",
         "lm_head_backend": "TPP"
     }'
 ```
 
-> Note: The `Attention` operator uses `AttentionBackendType` (JIT, NATIVE, SLAB, PAGED) instead of `LLMBackendType`. This is because attention has its own backend routing with features like sliding window and sinks that are attention-specific.
+> Note: The `Attention` operator uses `AttentionBackendType` (ONEDNN, NATIVE, SLAB, PAGED) instead of `LLMBackendType`. This is because attention has its own backend routing with features like sliding window and sinks that are attention-specific.
 
 For a more detailed example, please see the [PACE LLM Basic Example](../examples/pace_llm_basic.py).
 
@@ -141,13 +142,34 @@ For a more detailed example, please see the [PACE LLM Basic Example](../examples
 
 | Backend | Description |
 |---------|-------------|
-| **NATIVE** | Standard PyTorch implementation. |
-| **JIT** | Uses oneDNN-backed implementations where registered. |
+| **NATIVE** | Standard PyTorch reference implementation and guaranteed fallback. |
+| **ONEDNN** | oneDNN matmul for linear ops. |
+| **AVX512** | Hand-vectorized AVX512 kernels for norms, RoPE, and Gated DeltaNet. |
 | **TPP** | Uses libXSMM Tensor Processing Primitives. Blocks weight matrices at model load time. Default block size is 32 (`LIBXSMM_BLOCK_SIZE`). |
 | **IMBPS** | Iterative MLP backend with a split count controlled by `IMBPS_BLOCK_SIZE`. |
 | **AOCLDLP** | AOCL Deep Learning Primitives backend. |
 
 Backend choice is workload-, dtype-, model-, and machine-dependent. Use the benchmarking guidance below to compare configurations on the target system.
+
+
+## Model dtype and MXFP4 Weights
+
+The model `dtype` decides both the compute dtype and whether quantized checkpoint weights stay quantized:
+
+| `dtype` | Activations | Weights |
+|---------|-------------|---------|
+| `bfloat16` (default), `float16`, `float32` | That dtype | All weights in that dtype. Quantized checkpoints (such as gpt-oss MXFP4) are dequantized at load. |
+| `auto` | `bfloat16` | BF16, except weights the model can run in their checkpoint format. Today that is the MoE experts of gpt-oss MXFP4 checkpoints, which stay MXFP4 and run in the fused MoE engine. Every other model runs fully in BF16. |
+
+MXFP4 experts read about a quarter of the bytes of BF16 experts during decode and take about a quarter of the memory. They need the TPP MLP backend, which is the default; with any other MLP backend, `auto` dequantizes the experts to BF16 and logs a warning. The log reports which format `auto` chose.
+
+```python
+model = LLMModel("openai/gpt-oss-20b", dtype="auto")
+```
+
+```bash
+pace-server --server_model openai/gpt-oss-20b --dtype auto
+```
 
 
 ## KV Cache Selection
@@ -292,3 +314,5 @@ The config JSON controls the framework, model, dtype, operator backends, KV cach
 | `PACE_MLP_BSB` | `0` (auto) | Batch-size block override for fused MLP GEMM. `0` = auto-select based on batch size. |
 | `PACE_GEMM_LOOP_SCHEME` | `aCB` | libXSMM GEMM loop iteration order. |
 | `IMBPS_BLOCK_SIZE` | `1` | Parameter split count for IMBPS MLP backend. |
+| `PACE_MOE_FLAT_THRESHOLD` | `16` (BF16 experts), `5` (MXFP4 experts) | Fused MoE engine: uses the inter-expert FLAT schedule while tiles per thread per expert are below this value, and the expert-sequential schedule otherwise. Setting it overrides the default for both formats. |
+| `PACE_MXFP4_PREFETCH` | `8192` | Software prefetch distance in bytes for the fused MXFP4 GEMV kernel (small token counts). `0` disables. |

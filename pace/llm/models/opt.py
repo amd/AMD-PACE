@@ -218,7 +218,9 @@ class OPTDecoder(nn.Module):
                 config.word_embed_proj_dim,
                 bias=False,
                 backend_impl=(
-                    opconfig["project_out"] if "project_out" in opconfig else None
+                    opconfig["project_out"]
+                    if "project_out" in opconfig
+                    else opconfig.out_projection
                 ),
             )
         else:
@@ -230,7 +232,9 @@ class OPTDecoder(nn.Module):
                 config.hidden_size,
                 bias=False,
                 backend_impl=(
-                    opconfig["project_in"] if "project_in" in opconfig else None
+                    opconfig["project_in"]
+                    if "project_in" in opconfig
+                    else opconfig.qkv_projection
                 ),
             )
         else:
@@ -243,6 +247,7 @@ class OPTDecoder(nn.Module):
             self.final_layer_norm = LayerNorm(
                 config.hidden_size,
                 elementwise_affine=config.layer_norm_elementwise_affine,
+                backend_impl=opconfig.norm,
             )
         else:
             self.final_layer_norm = None

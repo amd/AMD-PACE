@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -7,7 +7,7 @@
 import copy
 import json
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Union
 
 import torch
 from utils import PACE_LLM_ASSERT
@@ -36,7 +36,7 @@ class BaseData:
 @dataclass
 class ModelArgs(BaseData):
     model_name: str
-    dtype: torch.dtype
+    dtype: Union[torch.dtype, str]
     llm_operators: Optional[dict] = None
     spec_config: Optional[dict] = None
 
@@ -69,6 +69,14 @@ class TokenArgs(BaseData):
     time_per_tokens: bool = False
 
 
+@dataclass(frozen=True)
+class MultiInstanceArgs(BaseData):
+    total_cores: int
+    num_instances: int
+    numa_corebind: Optional[str] = None
+    numa_membind: Optional[str] = None
+
+
 @dataclass
 class BenchmarkArgs(BaseData):
     frameworks: List[str]
@@ -81,6 +89,7 @@ class BenchmarkArgs(BaseData):
     output_dir: str
     token_args: TokenArgs
     system_metrics: bool
+    multi_instance: Optional[MultiInstanceArgs] = None
 
 
 @dataclass
@@ -91,6 +100,15 @@ class GeneratorOutput:
     ttft: Optional[float]
     time_per_tokens: Optional[List[float]] = None
     mean_accepted_tokens: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class CompletedBatch:
+    instance_id: int
+    batch_id: int
+    output: GeneratorOutput
+    start_ns: int
+    end_ns: int
 
 
 class GeneratorOutputAggregator:
@@ -138,6 +156,7 @@ class Metrics(BaseData):
     average_ttft: Optional[float] = None
     time_per_tokens: Optional[List[float]] = None
     mean_accepted_tokens: Optional[float] = None
+    wall_time: Optional[float] = None
 
 
 @dataclass
@@ -149,6 +168,20 @@ class SystemMetrics(BaseData):
 
 
 @dataclass
+class InstanceBenchmarkMetrics(BaseData):
+    instance_id: int
+    num_batches: int
+    metrics: Optional[Metrics]
+
+    def to_dict(self):
+        return {
+            "instance_id": self.instance_id,
+            "num_batches": self.num_batches,
+            "metrics": self.metrics.to_dict() if self.metrics else None,
+        }
+
+
+@dataclass
 class BenchmarkResults(BaseData):
     framework: str
     model_args: ModelArgs
@@ -157,6 +190,8 @@ class BenchmarkResults(BaseData):
     warmup_runs: int
     metrics: Metrics
     system_metrics: Optional[SystemMetrics] = None
+    num_instances: int = 1
+    instance_metrics: Optional[List[InstanceBenchmarkMetrics]] = None
 
     def to_dict(self):
         return {
@@ -168,6 +203,12 @@ class BenchmarkResults(BaseData):
             "metrics": self.metrics.to_dict(),
             "system_metrics": (
                 self.system_metrics.to_dict() if self.system_metrics else None
+            ),
+            "num_instances": self.num_instances,
+            "instance_metrics": (
+                [item.to_dict() for item in self.instance_metrics]
+                if self.instance_metrics is not None
+                else None
             ),
         }
 
@@ -197,6 +238,10 @@ class BenchmarkResultsList(BaseData):
                 first_result.warmup_runs == benchmark_results.warmup_runs,
                 "Cannot append BenchmarkResults with different warmup_runs",
             )
+            PACE_LLM_ASSERT(
+                first_result.num_instances == benchmark_results.num_instances,
+                "Cannot append BenchmarkResults with different num_instances",
+            )
         self.results.append(benchmark_results)
 
     def to_dict(self):
@@ -209,12 +254,18 @@ class BenchmarkResultsList(BaseData):
             "generation_args": self.results[0].generation_args.to_dict(),
             "num_runs": self.results[0].num_runs,
             "warmup_runs": self.results[0].warmup_runs,
+            "num_instances": self.results[0].num_instances,
             "benchmark_results": [
                 {
                     "framework": res.framework,
                     "metrics": res.metrics.to_dict(),
                     "system_metrics": (
                         res.system_metrics.to_dict() if res.system_metrics else None
+                    ),
+                    "instance_metrics": (
+                        [item.to_dict() for item in res.instance_metrics]
+                        if res.instance_metrics is not None
+                        else None
                     ),
                 }
                 for res in self.results

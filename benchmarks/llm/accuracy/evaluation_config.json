@@ -4,9 +4,9 @@
         "tokenizer_name": "Qwen/Qwen2.5-7B-Instruct",
         "dtype": "bf16",
         "llm_operators": {
-            "Norm": "JIT",
+            "Norm": "AVX512",
             "QKVProjection": "TPP",
-            "Attention" : "JIT",
+            "Attention": "SLAB",
             "OutProjection": "TPP",
             "MLP": "TPP",
             "LMHead": "TPP"
@@ -15,7 +15,7 @@
     },
     "generation_args": {
         "batch_size": 1,
-        "kv_cache_type": "BMC"
+        "kv_cache_type": "SLAB_POOL"
     },
     "tasks": [
         {

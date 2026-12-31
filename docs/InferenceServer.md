@@ -1,5 +1,7 @@
 # AMD PACE Inference Server
 
+The server requires [`numactl`](Installation.md#run-the-inference-server) for CPU and memory binding. Then follow the [README Quickstart](../README.md#quickstart) to serve `Qwen/Qwen3-8B` and send a chat request.
+
 ## Architecture Overview
 
 The AMD PACE Inference Server uses a **router + engine** architecture:
@@ -11,95 +13,78 @@ Client Requests
 ┌─────────────┐      ┌──────────────┐
 │   Router     │─────►│  Engine 0    │  (NUMA-bound, port 8000)
 │  (port 8080) │─────►│  Engine 1    │  (NUMA-bound, port 8001)
-│              │─────►│  Engine N    │  (NUMA-bound, port 800N)
+│              │─────►│  Engine N    │  (NUMA-bound, port 8000 + N)
 └─────────────┘      └──────────────┘
       │
       ▼
  /metrics (Prometheus)
 ```
 
-- **Router**: API surface for completions. Accepts `/v1/completions` requests, schedules them across engine instances, and streams responses back.
-- **Engine(s)**: Each engine instance loads the model, manages KV cache, and executes prefill/decode steps. Engines are pinned to specific NUMA nodes/cores for optimal performance.
-- **Launcher**: Orchestrates startup of all engine instances and the router via a single `pace-server` command.
-- **Continuous batching**: The `continuous_batch` scheduler combines active decodes with queued and chunked prefills in shared engine steps, subject to the configured token budget.
+`pace-server` starts the router and engine processes. The router accepts requests and schedules them on engines. Each engine loads the same `--server_model` checkpoint. Decoder engines hold the KV cache and generate tokens; encoder engines produce embeddings or classification outputs.
 
----
+## Configuration Options
 
-## Using the AMD PACE Inference Server
-
-All components (server and router) are started easily via a single launcher script.
-
-### 1. **Installation & Setup**
-
-Make sure your Python environment is correctly set up, dependencies are installed, and you are in the appropriate directory. **`numactl` must be installed** on the machine (`sudo apt install numactl` or `sudo dnf install numactl`) — the launcher uses it for CPU and memory binding.
-
-### 2. **Launching the Inference Server**
-
-Run:
-
-```bash
-pace-server --help
-```
-
-You will see the available options (detailed in the table below).
-
-**Usage:**
-```bash
-pace-server [-h] [--server_host SERVER_HOST] [--server_port SERVER_PORT]
-            [--server_model SERVER_MODEL] [--dtype DTYPE]
-            [--kv_cache_type KV_CACHE_TYPE] [--serve_type SERVE_TYPE]
-            [--op_config OP_CONFIG] [--router_host ROUTER_HOST]
-            [--router_port ROUTER_PORT]
-            [--scheduler_metrics_enabled SCHEDULER_METRICS_ENABLED]
-            [--fastapi_log_level FASTAPI_LOG_LEVEL]
-            [--spec_config SPEC_CONFIG]
-            [--kv_cache_memory_gb KV_CACHE_MEMORY_GB]
-            [--token_budget TOKEN_BUDGET]
-            [--max_num_running_reqs MAX_NUM_RUNNING_REQS]
-            [--max_prefill_chunk MAX_PREFILL_CHUNK]
-            [--enable_prometheus]
-            [--numa_physcpubind NUMA_PHYSCPUBIND]
-            [--numa_membind NUMA_MEMBIND]
-            [--num_engine_instances NUM_ENGINE_INSTANCES]
-```
-
-To start with defaults:
-
-```bash
-pace-server
-```
-
-#### Configuration Options
+Run `pace-server --help` for the CLI options in your installed version.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `-h, --help` | - | - | Show help message and exit |
 | **Server Configuration** | | | |
 | `--server_host` | `str` | `"0.0.0.0"` | Host address to bind the engine server(s)<br>• `0.0.0.0` - Listen on all interfaces<br>• `127.0.0.1` - Local-only access |
 | `--server_port` | `int` | `8000` | Base TCP port for engine instances. Instance *i* listens on `server_port + i` |
+| `--server_uds` | `str` | `None` | Base path for per-engine Unix domain sockets (XOR: when set, engines listen on UDS only, no TCP). Instance *i* listens on `<path>.i` |
 | `--fastapi_log_level` | `str` | `"Default"` | Controls uvicorn access logging. Set to `"None"` to disable uvicorn access logs; any other value (including the default) keeps standard logging. Does not currently map to specific log levels |
 | **Router Configuration** | | | |
 | `--router_host` | `str` | `"0.0.0.0"` | Host address for the request router component |
 | `--router_port` | `int` | `8080` | Port for the router |
+| `--router_uds` | `str` | `None` | Path to a Unix domain socket for the router (XOR: when set, the router listens on UDS only, no TCP) |
 | `--serve_type` | `str` | `"iterative"` | Scheduling strategy<br>Options: `iterative`, `continuous_prefill_first`, `continuous_batch` |
 | `--scheduler_metrics_enabled` | `str` | `"False"` | Enable scheduler-level session metrics<br>Values: `"True"`, `"False"` |
 | `--token_budget` | `int` | `2048` | Maximum total prefill and decode tokens in one `continuous_batch` engine step |
 | `--max_num_running_reqs` | `int` | `128` | Maximum active sequences per engine for `continuous_batch`; clamped to fit the token budget |
 | `--max_prefill_chunk` | `int` | `0` | Maximum prefill chunk size for `continuous_batch`; `0` means no additional cap beyond the remaining token budget |
 | **NUMA / Multi-Instance** | | | |
-| `--numa_physcpubind` | `str` | `None` | Per-instance physical CPU binding. Semicolon-separated for multi-instance<br>Example (2 instances): `"0-127;128-255"` |
+| `--numa_physcpubind` | `str` | `None` | Per-instance physical CPU binding. Semicolon-separated for multi-instance. One value broadcasts to all. Example (2 instances): `"0-127;128-255"` |
 | `--numa_membind` | `str` | `None` | Per-instance NUMA memory binding. Semicolon-separated<br>Example: `"0;1"` |
-| `--num_engine_instances` | `int` | `1` | Number of parallel engine instances. Cores from socket 0 are automatically split evenly if `numa_physcpubind` is not specified |
+| `--num_engine_instances` | `int` | `1` | Number of engine instances of `--server_model` (same model on each, encoder or decoder). Cores on socket 0 split evenly across instances if `numa_physcpubind` is omitted |
+| `--encoder_pack` | flag | off | Encoder only: coalesce concurrent encode requests on each replica while a forward is in flight (idle requests still send immediately). Complementary to multi-instance |
+| `--encoder_max_num_seqs` | `int` | `64` | Max sequences (rows) per packed encode forward when `--encoder_pack` is set |
+| `--encoder_max_num_tokens` | `int` | `0` | Max total tokens (sum of sequence lengths) per packed encode forward when `--encoder_pack` is set; `0` means no token-sum cap |
+| `--omp_wait_policy` | `str` | `"active"` | OpenMP wait policy passed to engine processes (`active` or `passive`) |
 | **Model Configuration** | | | |
-| `--server_model` | `str` | `"facebook/opt-6.7b"` | HuggingFace model name or local path<br>Example: `meta-llama/Llama-3.1-8B-Instruct` |
-| `--dtype` | `str` | `"bfloat16"` | Data type for model weights/compute<br>Options: `float32`, `bfloat16` |
+| `--server_model` | `str` | `"facebook/opt-6.7b"` | Hugging Face model ID or local checkpoint path. The model architecture determines which APIs are available |
+| `--dtype` | `str` | `"bfloat16"` | Data type for model weights/compute<br>Options: `float32`, `bfloat16`, `auto` (bfloat16, keeping gpt-oss MXFP4 experts in MXFP4; see [Model dtype and MXFP4 Weights](PerformanceGuide.md#model-dtype-and-mxfp4-weights)) |
 | `--kv_cache_type` | `str` | `SLAB_POOL` for BF16, `PAGED` for FP32 | KV cache implementation<br>Options: `BMC` (Balancing Memory & Compute), `dynamic`, `SLAB_POOL`, `PAGED` |
 | `--kv_cache_memory_gb` | `float` | `None` | Optional per-engine `SLAB_POOL` or `PAGED` memory budget in GB. Providing it eagerly reserves the serving pool. Without it, SLAB defaults to `min(model max positions, 8192)` tokens and PAGED defaults to `PACE_MAX_CACHE_TOKENS` (`262144`) |
 | `--op_config` | `str` | `"{}"` | Operator backend configuration (JSON string, see [Operator Backends](#operator-backend-configuration)) |
-| `--spec_config` | `str` | `"{}"` | Speculative decoding configuration (JSON string)<br>Example: `'{"model_name": "amd/PARD-Qwen2.5-0.5B", "num_speculative_tokens": 12}'`<br>See [Online Speculative Decoding](#online-speculative-decoding-pard) for details |
+| `--spec_config` | `str` | `"{}"` | Speculative decoding configuration as JSON. See [Online Speculative Decoding](#online-speculative-decoding-pard) |
 | `--generation_backend_config` | `str` | `"{}"` | Generation backend configuration (JSON string). Omit for the native backend<br>Example: `'{"type": "step", "vram_budget_gb": 80}'` selects [STeP](STeP.md) |
 | **Monitoring** | | | |
 | `--enable_prometheus` | flag | off | Start bundled Prometheus sidecar for metrics scraping. See [Monitoring](InferenceServerMonitoring.md) |
+
+### Connection Options
+
+Each component (the router, and every engine instance) listens on exactly one
+transport:
+
+- **TCP** (default): `host`/`port` (`--router_host`/`--router_port`,
+  `--server_host`/`--server_port`). Remote clients, health checks and
+  monitoring use this.
+- **Unix domain sockets** (optional, same-host only): `--router_uds` /
+  `--server_uds`. When set for a component, that component does not open a TCP
+  listener.
+
+`--enable_prometheus` requires a TCP router and cannot be used with `--router_uds`.
+
+#### Multi-instance with custom ports
+
+```bash
+pace-server --server_model Qwen/Qwen3-8B \
+  --num_engine_instances 2 \
+  --server_port 9000 \
+  --router_port 9080
+```
+
+Clients connect to the router at `http://localhost:9080`. The two engines listen on `9000` and `9001`.
 
 ### Scheduling Strategies
 
@@ -109,30 +94,33 @@ pace-server
 | `continuous_prefill_first` | Drains queued prefills before resuming a shared decode loop. Prefill and decode run in separate engine calls; prompts are not chunked. |
 | `continuous_batch` | Combines active decodes with queued or in-progress chunked prefills in one mixed engine step. Supported with `SLAB_POOL` and `PAGED`; other cache types are overridden to `SLAB_POOL`. |
 
+These `--serve_type` strategies apply when `--server_model` is a decoder.
+When it is an encoder, the router exposes `/v1/embeddings` (and classify
+endpoints when applicable): tokenize on the router, POST token ids to an
+encode engine instance, return the result. With `--num_engine_instances` > 1,
+encode requests round-robin across those instances. Optional `--encoder_pack`
+coalesces concurrent requests **per replica** while a forward is in flight
+(idle requests still send immediately), bounded by `--encoder_max_num_seqs`
+and `--encoder_max_num_tokens`. A classifier encoder additionally serves
+vLLM-SR's `http_classify` contract on `/classify` (see
+[docs/vLLM-SR.md](vLLM-SR.md)).
+
 ### Operator Backend Configuration
 
-The `--op_config` flag accepts a JSON string to configure operator backends. Seven operator types can be configured:
+Use `--op_config` to override operator backends as JSON. Omitted keys keep their defaults.
 
 | Operator | Key | Backends | Default |
 |----------|-----|----------|---------|
-| Normalization | `norm_backend` | `NATIVE`, `JIT` | `NATIVE` |
-| QKV Projection | `qkv_projection_backend` | `NATIVE`, `JIT`, `TPP`, `AOCLDLP` | `TPP` |
-| Attention | `attention_backend` | `JIT`, `NATIVE`, `PAGED`, `SLAB` | Cache-dependent |
-| Gated DeltaNet (linear attention, e.g. Qwen3.5) | `gated_deltanet_backend` | `NATIVE`, `JIT` | `NATIVE` |
-| Output Projection | `out_projection_backend` | `NATIVE`, `JIT`, `TPP`, `AOCLDLP` | `TPP` |
-| MLP | `mlp_backend` | `NATIVE`, `JIT`, `TPP`, `IMBPS`, `AOCLDLP` | `TPP` |
-| LM Head | `lm_head_backend` | `NATIVE`, `JIT`, `TPP`, `AOCLDLP` | `NATIVE` |
+| Normalization | `norm_backend` | `NATIVE`, `AVX512` | `AVX512` |
+| QKV Projection | `qkv_projection_backend` | `NATIVE`, `ONEDNN`, `TPP`, `AOCLDLP` | `TPP` |
+| Attention | `attention_backend` | `ONEDNN`, `NATIVE`, `PAGED`, `SLAB` | Cache-dependent |
+| Gated DeltaNet (linear attention, e.g. Qwen3.5) | `gated_deltanet_backend` | `NATIVE`, `AVX512` | `NATIVE` |
+| Output Projection | `out_projection_backend` | `NATIVE`, `ONEDNN`, `TPP`, `AOCLDLP` | `TPP` |
+| MLP | `mlp_backend` | `NATIVE`, `ONEDNN`, `TPP`, `IMBPS`, `AOCLDLP` | `TPP` |
+| LM Head | `lm_head_backend` | `NATIVE`, `ONEDNN`, `TPP`, `AOCLDLP` | `TPP` |
+| RoPE | `rope_backend` | `NATIVE`, `AVX512` | `AVX512` |
 
-**Example:**
-```bash
-pace-server \
-  --server_model meta-llama/Llama-3.1-8B-Instruct \
-  --op_config '{"norm_backend": "JIT", "qkv_projection_backend": "TPP", "attention_backend": "SLAB", "out_projection_backend": "TPP", "mlp_backend": "TPP", "lm_head_backend": "TPP"}' \
-  --kv_cache_type SLAB_POOL
-```
-
-The attention backend is finalized from the KV cache: `DYNAMIC`/`BMC` use
-`JIT` or `NATIVE`, `SLAB_POOL` uses `SLAB`, and `PAGED` uses `PAGED`.
+For example, `--op_config '{"norm_backend": "NATIVE"}'` changes only normalization. See [KV Cache Backends](LLM.md#kv-cache-backends) for compatible cache and attention settings.
 
 ### Automatic Prefix Caching
 
@@ -146,11 +134,15 @@ memory budget. Cache hit and pool utilization statistics are exposed through
 [Performance Guide](PerformanceGuide.md#environment-variables-reference) for
 the remaining cache and backend environment variables.
 
+The STeP backend keeps its own caches and reuses the previous request's when the
+next prompt starts with the same tokens. `PACE_PREFIX_CACHE` and the statistics
+apply to it as well; see [STeP](STeP.md#prefix-caching).
+
 > For backend selection and benchmarking guidance, refer to the [Performance Guide](PerformanceGuide.md).
 
 ---
 
-### 3. Service API Endpoints (Router)
+## Router API
 
 ### Completions
 
@@ -200,16 +192,16 @@ plus PACE-specific fields. Both streaming and non-streaming modes are supported.
 **Non-streaming example:**
 
 ```bash
-curl -sS -X POST "http://localhost:8080/v1/completions" \
-  -H "Content-Type: application/json" \
-  --data-binary '{
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
+curl -sS http://localhost:8080/v1/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen/Qwen3-8B",
     "prompt": "Explain quantum computing in simple terms.",
-    "stream": false,
-    "max_tokens": 100,
-    "temperature": 0.7
-  }' | jq
+    "max_tokens": 64
+  }'
 ```
+
+Read the generated text in `choices[0].text`.
 
 **Non-streaming response format** (OpenAI-compatible `text_completion`):
 
@@ -218,7 +210,7 @@ curl -sS -X POST "http://localhost:8080/v1/completions" \
   "id": "cmpl-a1b2c3d4-...",
   "object": "text_completion",
   "created": 1714400000,
-  "model": "meta-llama/Llama-3.1-8B-Instruct",
+  "model": "Qwen/Qwen3-8B",
   "choices": [
     {
       "index": 0,
@@ -242,7 +234,7 @@ curl -sS -X POST "http://localhost:8080/v1/completions" \
   -H "Content-Type: application/json" \
   -H "Accept: text/event-stream" \
   --data-binary '{
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
+    "model": "Qwen/Qwen3-8B",
     "prompt": "Write a haiku about CPU inference.",
     "stream": true,
     "max_tokens": 50,
@@ -274,19 +266,68 @@ Only text content is accepted.
 
 **POST** `/v1/chat/completions`
 
+Use the [README chat request](../README.md#send-a-request) with a tokenizer that provides a chat template. Use `max_completion_tokens` to cap the reply or `stream: true` to stream it. Chat requests generate one completion and do not return token logprobs.
+
+### Embeddings
+
+**POST** `/v1/embeddings`
+
+OpenAI-compatible sentence embeddings. Requires `--server_model` to be an
+encoder architecture. The router tokenizes and forwards token ids to an
+encode engine instance.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `model` | `str` | required | Must match the loaded encoder (full name or unambiguous short name) |
+| `input` | `str`, `list[str]`, `list[int]`, or `list[list[int]]` | required | Text(s) or token-id sequence(s); must not be empty |
+| `pooling` | `"cls"`, `"mean"`, `"last"` | model default | PACE extension: how token states are pooled |
+| `normalize` | `bool` | model default | PACE extension: L2-normalise the vectors |
+| `dimensions` | `int` | — | Not supported; rejected with HTTP 400 |
+| `encoding_format` | `"float"` | `"float"` | `"base64"` is rejected with HTTP 400 |
+
 ```bash
-curl -sS -X POST "http://localhost:8080/v1/chat/completions" \
+curl -sS -X POST "http://localhost:8080/v1/embeddings" \
   -H "Content-Type: application/json" \
-  --data-binary '{
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
-    "messages": [{"role": "user", "content": "Explain CPU inference briefly."}],
-    "max_completion_tokens": 64,
-    "temperature": 0
-  }' | jq
+  -d '{"model": "org/embedding_bert", "input": ["hello world", "how are you"]}' | jq
 ```
 
-The tokenizer must provide a chat template. Chat requests currently generate
-one completion and do not return token logprobs.
+```json
+{
+  "object": "list",
+  "data": [
+    {"object": "embedding", "index": 0, "embedding": [0.012, -0.034, ...]},
+    {"object": "embedding", "index": 1, "embedding": [0.051, 0.007, ...]}
+  ],
+  "model": "org/embedding_bert",
+  "usage": {"prompt_tokens": 9, "completion_tokens": 0, "total_tokens": 9}
+}
+```
+
+### Classification (vLLM-SR)
+
+**POST** `/classify`
+
+A classifier encoder serves [vLLM Semantic Router](vLLM-SR.md)'s `http_classify`
+contract on `/classify`. This endpoint is used exclusively by vLLM-SR and is not a
+general classification API. The request body is `{"inputs": "<text>"}` and the
+reply shape is chosen from the loaded model:
+
+* a sequence classifier (intent, jailbreak) answers `label_distribution.v1` —
+  `[{"label": str, "score": float}, ...]`, one entry per class;
+* a token classifier (PII) answers `token_spans.v1` —
+  `{"spans": [{"label", "score", "start", "end", "text"}, ...]}`.
+
+Labels come from the model's `id2label`.
+
+```bash
+curl -sS -X POST "http://localhost:8080/classify" \
+  -H "Content-Type: application/json" \
+  -d '{"inputs": "what is 2 + 2?"}' | jq
+```
+
+```json
+[{"label": "math", "score": 0.97}, {"label": "other", "score": 0.03}]
+```
 
 ### Health Check
 
@@ -373,7 +414,7 @@ curl -s http://localhost:8080/v1/server_metrics | jq
 
 ### List Available Models
 
-Proxies through to the backend engine to return available models.
+Proxies through to the backend engine and returns the model that engine loaded (the `--server_model` value), in OpenAI list shape. The list is empty until the model is loaded.
 
 **GET** `/v1/models`
 
@@ -393,6 +434,32 @@ response reports `"N/A"` rather than the cache-derived effective backend.
 curl -s http://localhost:8080/v1/config | jq
 ```
 
+
+### Responses
+
+**POST** `/v1/responses` is the OpenAI Responses surface: string or message-list
+`input`, optional `instructions`, sampling fields, function tools, optional
+in-memory `store` (default false) / `previous_response_id`, plus **GET**
+retrieve and **POST** cancel.
+Background mode and multimodal input are not supported.
+
+```bash
+curl -sS -X POST "http://localhost:8080/v1/responses" \
+  -H "Content-Type: application/json" \
+  --data-binary '{
+    "model": "Qwen/Qwen3-8B",
+    "input": "Explain quantum computing in simple terms.",
+    "max_output_tokens": 100
+  }' | jq
+```
+
+Enable tools with `--enable_auto_tool_choice` (optional `--tool_call_parser`).
+Parsers default from architecture: `hermes` for Qwen2/3, `llama3_json` /
+`llama4_json` for Llama. Chat uses nested `tools` / `message.tool_calls`;
+Responses uses flat tools and top-level `function_call` /
+`function_call_output` items. Only `tool_choice` values `"auto"` and `"none"`
+are enforced.
+
 ### Prometheus Metrics
 
 Raw Prometheus metrics endpoint for scraping.
@@ -403,11 +470,11 @@ Raw Prometheus metrics endpoint for scraping.
 curl -s http://localhost:8080/metrics
 ```
 
-See [InferenceServerMonitoring.md](InferenceServerMonitoring.md) for Prometheus setup and available metrics.
+See the [full monitoring example](InferenceServerMonitoring.md#full-monitoring-example) for Prometheus and scheduler metrics setup.
 
 ---
 
-### 4. NUMA and Multi-Instance Configuration
+## NUMA and Multi-Instance Configuration
 
 The launcher uses `numactl` to pin each engine instance to specific CPU cores and NUMA memory nodes.
 
@@ -440,74 +507,22 @@ pace-server \
 
 Each engine instance also sets:
 - `OMP_NUM_THREADS` = number of cores in its binding
-- `OMP_WAIT_POLICY=active` for optimal thread utilization
+- `OMP_WAIT_POLICY` from `--omp_wait_policy` (`active` by default)
 
----
+## Continuous batching example
 
-### 5. Launch Examples
+Use a pooled KV cache with `continuous_batch`. This example limits each engine step to 2,048 tokens and each prefill chunk to 512 tokens.
 
-**Basic single-instance server:**
-```bash
-pace-server --server_model meta-llama/Llama-3.1-8B-Instruct --dtype bfloat16
-```
-
-**Continuous batching with chunked prefill:**
 ```bash
 pace-server \
-  --server_model meta-llama/Llama-3.1-8B-Instruct \
+  --server_model Qwen/Qwen3-8B \
   --kv_cache_type SLAB_POOL \
   --serve_type continuous_batch \
   --token_budget 2048 \
-  --max_num_running_reqs 128
+  --max_prefill_chunk 512
 ```
 
-**Multi-instance with custom ports:**
-```bash
-pace-server \
-  --server_model meta-llama/Llama-3.1-8B-Instruct \
-  --server_port 9000 \
-  --router_port 9080 \
-  --num_engine_instances 2 \
-  --kv_cache_type SLAB_POOL \
-  --serve_type continuous_batch
-```
-
-**With speculative decoding (PARD):**
-```bash
-pace-server \
-  --server_model Qwen/Qwen2.5-7B-Instruct \
-  --dtype bfloat16 \
-  --kv_cache_type SLAB_POOL \
-  --spec_config '{"model_name": "amd/PARD-Qwen2.5-0.5B", "num_speculative_tokens": 12}' \
-  --serve_type continuous_batch
-```
-
-**Complete setup with monitoring:**
-```bash
-pace-server \
-  --server_model meta-llama/Llama-3.1-8B-Instruct \
-  --dtype bfloat16 \
-  --num_engine_instances 2 \
-  --numa_physcpubind "0-127;128-255" \
-  --numa_membind "0;1" \
-  --kv_cache_type SLAB_POOL \
-  --serve_type continuous_batch \
-  --scheduler_metrics_enabled True \
-  --enable_prometheus \
-  --kv_cache_memory_gb 16
-```
-
----
-
-### 6. [Engine Documentation](../pace/server/engine/README.md)
-
-### 7. Monitoring with Prometheus
-
-Monitor PACE server metrics (TTFT, TPOT, request rates) using Prometheus. See [InferenceServerMonitoring.md](InferenceServerMonitoring.md) for setup instructions.
-
----
-
-### 8. HTTP Timeout Configuration
+## HTTP Timeout Configuration
 
 The router uses configurable HTTP timeouts for communicating with engine instances. Override via environment variables:
 
@@ -522,83 +537,40 @@ The router uses configurable HTTP timeouts for communicating with engine instanc
 
 ## Online Speculative Decoding (PARD)
 
-The inference server supports speculative decoding via PARD (PARallel Draft Model Adaptation). A smaller draft model predicts multiple tokens ahead, which are then verified in parallel by the target model, reducing the number of forward passes needed for generation. For details on PARD's offline/Python API usage and its architecture, see the [Speculative Decoding documentation](SpeculativeDecoding.md).
-
-### Server Configuration
-
-Speculative decoding is configured at launch via `--spec_config`:
-
-```bash
-pace-server \
-  --server_model Qwen/Qwen2.5-7B-Instruct \
-  --dtype bfloat16 \
-  --kv_cache_type SLAB_POOL \
-  --spec_config '{"model_name": "amd/PARD-Qwen2.5-0.5B", "num_speculative_tokens": 12}' \
-  --serve_type continuous_batch
-```
-
-**`spec_config` JSON fields:**
+Set `--spec_config` at launch to enable PARD1 or PARD2 for the server instance. See [Serve Qwen3 8B with PARD2](SpeculativeDecoding.md#serve-qwen3-8b-with-pard2) for the launch command and first request.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
+| `type` | `str` | `"pard"` | Only `"pard"` is supported, including PARD2 |
 | `model_name` | `str` | *required* | HuggingFace name or path to the draft model |
 | `num_speculative_tokens` | `int` | `12` | Number of tokens to speculate per step |
 | `draft_kv_cache_memory_gb` | `float` | `None` | Memory budget for draft model's KV cache |
+| `pard2_mode` | `str` | `"auto"` | `auto`, `independent`, or `dependent`. Target-dependent PARD2 bypasses prefix-cache reuse, including when `auto` selects it |
 
-> The server currently only supports `type: "pard"` (the default). Speculative decoding applies to all requests served by that instance.
+Requests must use greedy decoding (`temperature: 0`). With `continuous_batch`, each speculative decode step reserves `num_speculative_tokens + 1` tokens against the step budget.
 
-### Compatible Models
+The streaming format is unchanged. An SSE chunk can contain text from multiple accepted tokens, so don’t assume each chunk is one token:
 
-For compatible target/draft model pairs, see the [PARD repository](https://github.com/AMD-AGI/PARD).
-
-### Sending Requests
-
-The API is the same as regular completions — speculative decoding is transparent to the client:
-
-```bash
-curl -sS -X POST "http://localhost:8080/v1/completions" \
-  -H "Content-Type: application/json" \
-  --data-binary '{
-    "model": "Qwen/Qwen2.5-7B-Instruct",
-    "prompt": "Explain how speculative decoding works:",
-    "stream": true,
-    "max_tokens": 200,
-    "temperature": 0
-  }' --no-buffer
-```
-
-### PARD Output Behavior
-
-With speculative decoding, each decode step can produce **multiple tokens** (all accepted speculative tokens). In streaming mode, all accepted tokens from a single decode step are decoded together and emitted as a single SSE chunk:
-
-```
+```text
 data: {"id":"cmpl-...","object":"text_completion","choices":[{"index":0,"text":"Speculative decoding is a technique"}]}
-data: {"id":"cmpl-...","object":"text_completion","choices":[{"index":0,"text":" that uses a smaller"}]}
+
+data: {"id":"cmpl-...","object":"text_completion","choices":[{"index":0,"text":" that uses a draft model."}]}
+
 data: [DONE]
 ```
-
-> Each chunk may contain multiple tokens' worth of text when the draft model's predictions are accepted.
-
-### Important Notes
-
-1. PARD Speculative Decoding is **only enabled for Greedy Decoding** (`temperature=0`, `do_sample=false`).
-2. The `continuous_batch` scheduler accounts for each speculative decode as
-   `num_speculative_tokens + 1` tokens when enforcing its token budget.
-3. Speculative decoding is configured **server-wide** at launch time — all requests automatically use it.
-
-For the interactive speculative decoding demo, see the [Server Speculative Demo](../demos/pace_server_speculative_demo.py).
 
 ---
 
 ## Supported Models
 
-For the complete and up-to-date model support matrix (including dtype and quantization support status), refer to the [LLM documentation — Roadmap: Models](LLM.md#roadmap).
+See [Model and Feature Support](ModelSupport.md) for architectures, precision, and speculative decoding checkpoints.
 
 ## Examples
 
 - [Server Basic](../examples/pace_server_basic.py)
 - [Server Playbook](../examples/playbook_server.ipynb)
 - [PARD Playbook](../examples/playbook_server_speculative.ipynb)
+- [Engine internals](../pace/server/engine/README.md)
 
 ## Demos
 

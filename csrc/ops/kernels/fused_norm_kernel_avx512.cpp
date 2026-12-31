@@ -1,5 +1,5 @@
 /******************************************************************************
- * Modifications Copyright (c) 2024 Advanced Micro Devices, Inc. All rights
+ * Modifications Copyright (c) 2026 Advanced Micro Devices, Inc. All rights
  * reserved. Notified per clause 4(b) of the license.
  * Portions of this file consist of AI-generated content
  ******************************************************************************/
@@ -12,7 +12,7 @@
 #include <immintrin.h>
 #include <omp.h>
 #include <ops/exp_approx.h>
-#include <ops/kernels/avx512_bf16_utils.h>
+#include <ops/kernels/avx512_dtype_utils.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -23,179 +23,162 @@ namespace kernels {
 namespace impl {
 
 /**
- * Unified AVX-512 normalization kernel.
+ * BF16/FP16 normalization. Arithmetic stays in fp32; loads/stores go through
+ * Avx512LoadStore.
  *
- * Template parameters:
  *   IsRMSNorm       true  -> y = x / sqrt(mean(x^2) + eps) * w
  *                   false -> y = (x - mean) / sqrt(var + eps) * w + b
  *   IsFusedResidual true  -> x = input + residual before norm
- *                   false -> x = input directly
- *
- * Two passes per row, all arithmetic stays in fp32:
- *   Pass 1: accumulate stats; if fused, add residual and store the fp32
- *           sum into a thread-local scratch buffer (no bf16 round-trip).
- *   Pass 2: read the fp32 scratch (or original input), normalize, scale,
- *           write bf16 output (+ bf16 residual_out from the scratch).
  */
-template <bool IsRMSNorm, bool IsFusedResidual>
+template <typename T, bool IsRMSNorm, bool IsFusedResidual>
 static void norm_impl(
-    at::BFloat16* __restrict__ out,
-    at::BFloat16* __restrict__ res_out,
-    const at::BFloat16* __restrict__ input,
-    const at::BFloat16* __restrict__ residual,
-    const at::BFloat16* __restrict__ weight,
-    const at::BFloat16* __restrict__ bias,
+    T* __restrict__ out,
+    T* __restrict__ res_out,
+    const T* __restrict__ input,
+    const T* __restrict__ residual,
+    const T* __restrict__ weight,
+    const T* __restrict__ bias,
     float eps,
     int64_t num_rows,
     int64_t C) {
+  using LS = Avx512LoadStore<T>;
   const int64_t vec_end = C & ~15LL;
   const float inv_C = 1.0f / static_cast<float>(C);
 
 #pragma omp parallel for schedule(static) if (num_rows > 1)
   for (int64_t i = 0; i < num_rows; ++i) {
-    const at::BFloat16* x_row = input + i * C;
-    at::BFloat16* o_row = out + i * C;
+    const T* x_row = input + i * C;
+    T* o_row = out + i * C;
 
-    // Thread-local fp32 scratch for fused residual sum (avoids bf16 round-trip)
     static thread_local std::vector<float> scratch;
     float* fp32_buf = nullptr;
-    if constexpr (IsFusedResidual) {
+    constexpr bool store_row = IsFusedResidual || !IsRMSNorm;
+    if constexpr (store_row) {
       if (static_cast<int64_t>(scratch.size()) < C)
         scratch.resize(C);
       fp32_buf = scratch.data();
     }
 
-    const at::BFloat16* r_row = nullptr;
+    const T* r_row = nullptr;
     if constexpr (IsFusedResidual) {
       r_row = residual + i * C;
     }
 
-    // Pass 1: accumulate stats (fused add stays in fp32)
     __m512 var_acc = _mm512_setzero_ps();
     __m512 sum_acc = _mm512_setzero_ps();
 
     for (int64_t j = 0; j < vec_end; j += 16) {
-      __m512 x = load_bf16_fp32(x_row + j);
-
+      __m512 x = LS::load(x_row + j);
       if constexpr (IsFusedResidual) {
-        x = _mm512_add_ps(x, load_bf16_fp32(r_row + j));
+        x = _mm512_add_ps(x, LS::load(r_row + j));
+      }
+      if constexpr (store_row) {
         _mm512_storeu_ps(fp32_buf + j, x);
       }
-
       if constexpr (!IsRMSNorm) {
         sum_acc = _mm512_add_ps(sum_acc, x);
+      } else {
+        var_acc = _mm512_fmadd_ps(x, x, var_acc);
       }
-      var_acc = _mm512_fmadd_ps(x, x, var_acc);
     }
 
-    float variance = _mm512_reduce_add_ps(var_acc);
     float sum = 0.0f;
+    float variance = 0.0f;
     if constexpr (!IsRMSNorm) {
       sum = _mm512_reduce_add_ps(sum_acc);
+    } else {
+      variance = _mm512_reduce_add_ps(var_acc);
     }
 
     for (int64_t j = vec_end; j < C; ++j) {
       float v = static_cast<float>(x_row[j]);
       if constexpr (IsFusedResidual) {
         v += static_cast<float>(r_row[j]);
+      }
+      if constexpr (store_row) {
         fp32_buf[j] = v;
       }
       if constexpr (!IsRMSNorm) {
         sum += v;
+      } else {
+        variance += v * v;
       }
-      variance += v * v;
     }
 
-    // Compute normalization constants
     float inv_denom, mean_val = 0.0f;
     if constexpr (IsRMSNorm) {
       inv_denom = 1.0f / std::sqrt(variance * inv_C + eps);
     } else {
       mean_val = sum * inv_C;
-      float var = std::max(0.0f, variance * inv_C - mean_val * mean_val);
-      inv_denom = 1.0f / std::sqrt(var + eps);
+      __m512 mean_v = _mm512_set1_ps(mean_val);
+      var_acc = _mm512_setzero_ps();
+      for (int64_t j = 0; j < vec_end; j += 16) {
+        __m512 d = _mm512_sub_ps(_mm512_loadu_ps(fp32_buf + j), mean_v);
+        var_acc = _mm512_fmadd_ps(d, d, var_acc);
+      }
+      variance = _mm512_reduce_add_ps(var_acc);
+      for (int64_t j = vec_end; j < C; ++j) {
+        float d = fp32_buf[j] - mean_val;
+        variance += d * d;
+      }
+      inv_denom = 1.0f / std::sqrt(variance * inv_C + eps);
     }
     __m512 inv_denom_v = _mm512_set1_ps(inv_denom);
 
-    // Pass 2: normalize, scale, write bf16 output
-    // For fused: read fp32 scratch, also write bf16 residual_out.
-    at::BFloat16* ro_row = IsFusedResidual ? (res_out + i * C) : nullptr;
+    T* ro_row = IsFusedResidual ? (res_out + i * C) : nullptr;
 
     if constexpr (IsRMSNorm) {
       for (int64_t j = 0; j < vec_end; j += 16) {
         __m512 val;
         if constexpr (IsFusedResidual) {
           val = _mm512_loadu_ps(fp32_buf + j);
-          store_fp32_bf16(ro_row + j, val);
+          LS::store(ro_row + j, val);
         } else {
-          val = load_bf16_fp32(x_row + j);
+          val = LS::load(x_row + j);
         }
-        __m512 w = load_bf16_fp32(weight + j);
-        store_fp32_bf16(
-            o_row + j, _mm512_mul_ps(_mm512_mul_ps(val, inv_denom_v), w));
+        __m512 w = LS::load(weight + j);
+        LS::store(o_row + j, _mm512_mul_ps(_mm512_mul_ps(val, inv_denom_v), w));
       }
       for (int64_t j = vec_end; j < C; ++j) {
         float v = IsFusedResidual ? fp32_buf[j] : static_cast<float>(x_row[j]);
         if constexpr (IsFusedResidual) {
-          ro_row[j] = at::BFloat16(v);
+          ro_row[j] = T(v);
         }
-        o_row[j] = at::BFloat16(v * inv_denom * static_cast<float>(weight[j]));
+        o_row[j] = T(v * inv_denom * static_cast<float>(weight[j]));
       }
     } else {
       __m512 mean_v = _mm512_set1_ps(mean_val);
       for (int64_t j = 0; j < vec_end; j += 16) {
-        __m512 val;
+        __m512 val = _mm512_loadu_ps(fp32_buf + j);
         if constexpr (IsFusedResidual) {
-          val = _mm512_loadu_ps(fp32_buf + j);
-          store_fp32_bf16(ro_row + j, val);
-        } else {
-          val = load_bf16_fp32(x_row + j);
+          LS::store(ro_row + j, val);
         }
         val = _mm512_sub_ps(val, mean_v);
-        __m512 w = load_bf16_fp32(weight + j);
-        __m512 b = load_bf16_fp32(bias + j);
-        store_fp32_bf16(
+        __m512 w = LS::load(weight + j);
+        __m512 b = LS::load(bias + j);
+        LS::store(
             o_row + j, _mm512_fmadd_ps(_mm512_mul_ps(val, inv_denom_v), w, b));
       }
       for (int64_t j = vec_end; j < C; ++j) {
-        float v = IsFusedResidual ? fp32_buf[j] : static_cast<float>(x_row[j]);
+        float v = fp32_buf[j];
         if constexpr (IsFusedResidual) {
-          ro_row[j] = at::BFloat16(v);
+          ro_row[j] = T(v);
         }
         v = (v - mean_val) * inv_denom * static_cast<float>(weight[j]) +
             static_cast<float>(bias[j]);
-        o_row[j] = at::BFloat16(v);
+        o_row[j] = T(v);
       }
     }
   }
 }
 
-} // namespace impl
-
-at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps) {
-  const auto orig_shape = x.sizes();
-  const int64_t C = orig_shape.back();
-  const int64_t num_rows = x.numel() / C;
-  auto x_contig = x.contiguous();
-  auto out = at::empty({num_rows, C}, x.options());
-  impl::norm_impl<true, false>(
-      out.data_ptr<at::BFloat16>(),
-      nullptr,
-      x_contig.data_ptr<at::BFloat16>(),
-      nullptr,
-      weight.data_ptr<at::BFloat16>(),
-      nullptr,
-      static_cast<float>(eps),
-      num_rows,
-      C);
-  return out.reshape(orig_shape);
-}
-
-at::Tensor rmsnorm_gated(
+template <typename T>
+static at::Tensor rmsnorm_gated_impl(
     const at::Tensor& input,
     const at::Tensor& gate,
     const at::Tensor& weight,
     double eps) {
+  using LS = Avx512LoadStore<T>;
   const auto orig_shape = input.sizes();
   const int64_t D = orig_shape.back();
   const int64_t N = input.numel() / D;
@@ -204,10 +187,10 @@ at::Tensor rmsnorm_gated(
   auto g = gate.contiguous();
   auto output = at::empty({N, D}, input.options());
 
-  const at::BFloat16* __restrict__ x_ptr = x.data_ptr<at::BFloat16>();
-  const at::BFloat16* __restrict__ g_ptr = g.data_ptr<at::BFloat16>();
-  const at::BFloat16* __restrict__ w_ptr = weight.data_ptr<at::BFloat16>();
-  at::BFloat16* __restrict__ o_ptr = output.data_ptr<at::BFloat16>();
+  const T* __restrict__ x_ptr = x.data_ptr<T>();
+  const T* __restrict__ g_ptr = g.data_ptr<T>();
+  const T* __restrict__ w_ptr = weight.data_ptr<T>();
+  T* __restrict__ o_ptr = output.data_ptr<T>();
 
   const int64_t vec_end = D & ~15LL;
   const float eps_f = static_cast<float>(eps);
@@ -224,14 +207,13 @@ at::Tensor rmsnorm_gated(
 
 #pragma omp parallel for schedule(static) if (N > 1)
   for (int64_t i = 0; i < N; ++i) {
-    const at::BFloat16* xi = x_ptr + i * D;
-    const at::BFloat16* gi = g_ptr + i * D;
-    at::BFloat16* oi = o_ptr + i * D;
+    const T* xi = x_ptr + i * D;
+    const T* gi = g_ptr + i * D;
+    T* oi = o_ptr + i * D;
 
-    // Pass 1: variance
     __m512 var_acc = _mm512_setzero_ps();
     for (int64_t j = 0; j < vec_end; j += 16) {
-      __m512 v = impl::load_bf16_fp32(xi + j);
+      __m512 v = LS::load(xi + j);
       var_acc = _mm512_fmadd_ps(v, v, var_acc);
     }
     float variance = _mm512_reduce_add_ps(var_acc);
@@ -243,28 +225,22 @@ at::Tensor rmsnorm_gated(
     float inv_rms = 1.0f / std::sqrt(variance / static_cast<float>(D) + eps_f);
     __m512 inv_rms_v = _mm512_set1_ps(inv_rms);
 
-    // Pass 2: normalize, scale by weight, multiply by SiLU(gate)
     for (int64_t j = 0; j < vec_end; j += 16) {
-      __m512 xv = impl::load_bf16_fp32(xi + j);
-      __m512 wv = impl::load_bf16_fp32(w_ptr + j);
-      __m512 gv = impl::load_bf16_fp32(gi + j);
+      __m512 xv = LS::load(xi + j);
+      __m512 wv = LS::load(w_ptr + j);
+      __m512 gv = LS::load(gi + j);
 
-      // RMSNorm: weight * (x * inv_rms)
       __m512 normed = _mm512_mul_ps(_mm512_mul_ps(xv, inv_rms_v), wv);
 
-      // SiLU(gate) = gate / (1 + exp(-gate)), fully vectorized through the
-      // shared exp approximation (same one the attention softmax uses).
-      // MAXPS returns its second operand when either is NaN, so the gate goes
-      // second to keep a NaN gate NaN.
+      // MAXPS keeps NaN when the NaN operand is second.
       const __m512 gc = _mm512_max_ps(min_silu_arg_v, gv);
       __m512 exp_neg_g;
       EXP_APPROX_AVX512(_mm512_sub_ps(zero_v, gc), exp_neg_g);
       __m512 silu_v = _mm512_div_ps(gc, _mm512_add_ps(one_v, exp_neg_g));
 
-      impl::store_fp32_bf16(oi + j, _mm512_mul_ps(normed, silu_v));
+      LS::store(oi + j, _mm512_mul_ps(normed, silu_v));
     }
 
-    // Scalar tail
     for (int64_t j = vec_end; j < D; ++j) {
       float xv = static_cast<float>(xi[j]);
       float wv = static_cast<float>(w_ptr[j]);
@@ -273,11 +249,90 @@ at::Tensor rmsnorm_gated(
       const float gc = std::max(gv, kMinSiluArg);
       float exp_neg_g;
       EXP_APPROX_SCALAR(-gc, exp_neg_g);
-      oi[j] = at::BFloat16(normed * gc / (1.0f + exp_neg_g));
+      oi[j] = T(normed * gc / (1.0f + exp_neg_g));
     }
   }
 
   return output.reshape(orig_shape);
+}
+
+} // namespace impl
+
+namespace {
+
+template <bool IsRMSNorm, bool IsFusedResidual>
+inline void norm_dispatch(
+    at::ScalarType dtype,
+    void* out,
+    void* res_out,
+    const void* input,
+    const void* residual,
+    const void* weight,
+    const void* bias,
+    float eps,
+    int64_t num_rows,
+    int64_t C) {
+  if (dtype == at::kBFloat16) {
+    impl::norm_impl<at::BFloat16, IsRMSNorm, IsFusedResidual>(
+        reinterpret_cast<at::BFloat16*>(out),
+        reinterpret_cast<at::BFloat16*>(res_out),
+        reinterpret_cast<const at::BFloat16*>(input),
+        reinterpret_cast<const at::BFloat16*>(residual),
+        reinterpret_cast<const at::BFloat16*>(weight),
+        reinterpret_cast<const at::BFloat16*>(bias),
+        eps,
+        num_rows,
+        C);
+  } else if (dtype == at::kHalf) {
+    impl::norm_impl<at::Half, IsRMSNorm, IsFusedResidual>(
+        reinterpret_cast<at::Half*>(out),
+        reinterpret_cast<at::Half*>(res_out),
+        reinterpret_cast<const at::Half*>(input),
+        reinterpret_cast<const at::Half*>(residual),
+        reinterpret_cast<const at::Half*>(weight),
+        reinterpret_cast<const at::Half*>(bias),
+        eps,
+        num_rows,
+        C);
+  } else {
+    TORCH_CHECK(false, "norm: unsupported dtype ", dtype);
+  }
+}
+
+} // namespace
+
+at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps) {
+  const auto orig_shape = x.sizes();
+  const int64_t C = orig_shape.back();
+  const int64_t num_rows = x.numel() / C;
+  auto x_contig = x.contiguous();
+  auto out = at::empty({num_rows, C}, x.options());
+  norm_dispatch</*RMS=*/true, /*Fused=*/false>(
+      x.scalar_type(),
+      out.data_ptr(),
+      nullptr,
+      x_contig.data_ptr(),
+      nullptr,
+      weight.data_ptr(),
+      nullptr,
+      static_cast<float>(eps),
+      num_rows,
+      C);
+  return out.reshape(orig_shape);
+}
+
+at::Tensor rmsnorm_gated(
+    const at::Tensor& input,
+    const at::Tensor& gate,
+    const at::Tensor& weight,
+    double eps) {
+  if (input.scalar_type() == at::kBFloat16) {
+    return impl::rmsnorm_gated_impl<at::BFloat16>(input, gate, weight, eps);
+  }
+  if (input.scalar_type() == at::kHalf) {
+    return impl::rmsnorm_gated_impl<at::Half>(input, gate, weight, eps);
+  }
+  TORCH_CHECK(false, "rmsnorm_gated: unsupported dtype ", input.scalar_type());
 }
 
 std::tuple<at::Tensor, at::Tensor> fused_add_rmsnorm(
@@ -292,12 +347,13 @@ std::tuple<at::Tensor, at::Tensor> fused_add_rmsnorm(
   auto res_contig = residual.contiguous();
   auto out = at::empty({num_rows, C}, x.options());
   auto res_out = at::empty({num_rows, C}, x.options());
-  impl::norm_impl<true, true>(
-      out.data_ptr<at::BFloat16>(),
-      res_out.data_ptr<at::BFloat16>(),
-      x_contig.data_ptr<at::BFloat16>(),
-      res_contig.data_ptr<at::BFloat16>(),
-      weight.data_ptr<at::BFloat16>(),
+  norm_dispatch</*RMS=*/true, /*Fused=*/true>(
+      x.scalar_type(),
+      out.data_ptr(),
+      res_out.data_ptr(),
+      x_contig.data_ptr(),
+      res_contig.data_ptr(),
+      weight.data_ptr(),
       nullptr,
       static_cast<float>(eps),
       num_rows,
@@ -315,13 +371,14 @@ at::Tensor layernorm(
   const int64_t num_rows = x.numel() / C;
   auto x_contig = x.contiguous();
   auto out = at::empty({num_rows, C}, x.options());
-  impl::norm_impl<false, false>(
-      out.data_ptr<at::BFloat16>(),
+  norm_dispatch</*RMS=*/false, /*Fused=*/false>(
+      x.scalar_type(),
+      out.data_ptr(),
       nullptr,
-      x_contig.data_ptr<at::BFloat16>(),
+      x_contig.data_ptr(),
       nullptr,
-      weight.data_ptr<at::BFloat16>(),
-      bias.data_ptr<at::BFloat16>(),
+      weight.data_ptr(),
+      bias.data_ptr(),
       static_cast<float>(eps),
       num_rows,
       C);
@@ -341,13 +398,14 @@ std::tuple<at::Tensor, at::Tensor> fused_add_layernorm(
   auto res_contig = residual.contiguous();
   auto out = at::empty({num_rows, C}, x.options());
   auto res_out = at::empty({num_rows, C}, x.options());
-  impl::norm_impl<false, true>(
-      out.data_ptr<at::BFloat16>(),
-      res_out.data_ptr<at::BFloat16>(),
-      x_contig.data_ptr<at::BFloat16>(),
-      res_contig.data_ptr<at::BFloat16>(),
-      weight.data_ptr<at::BFloat16>(),
-      bias.data_ptr<at::BFloat16>(),
+  norm_dispatch</*RMS=*/false, /*Fused=*/true>(
+      x.scalar_type(),
+      out.data_ptr(),
+      res_out.data_ptr(),
+      x_contig.data_ptr(),
+      res_contig.data_ptr(),
+      weight.data_ptr(),
+      bias.data_ptr(),
       static_cast<float>(eps),
       num_rows,
       C);

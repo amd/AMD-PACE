@@ -164,7 +164,7 @@ pool.remove_sequence(0)
 
 - **`create_sequence(seq_id, max_seq_len)`** — registers a sequence and pre-reserves vector capacity for block indices.
 - **`cache_update(seq_ids, keys, values, token_counts)`** — writes KV data into pool blocks. Allocates new blocks as needed.
-- **`attention(seq_ids, query, query_lens, q_start_offsets, scale, sliding_window, sinks, chunk_size=0)`** — computes attention for all sequences in one call. Supports 3D ragged and 4D batched query input. Pass `[]` for `q_start_offsets` (computed internally for 4D input).
+- **`attention(seq_ids, query, query_lens, q_start_offsets, scale, sliding_window, sinks, chunk_size=0[, out])`** — computes attention for all sequences in one call. Supports 3D ragged and 4D batched query input. Pass `[]` for `q_start_offsets` (computed internally for 4D input). `chunk_size=0` disables chunked local attention. The optional `out` argument may be **omitted** (the kernel allocates internally and returns the result), or set to a pre-allocated **CPU, contiguous, BF16** tensor with the same numel as the output (`total_tokens * num_q_heads * head_dim` for 3D, or `B*S*H*D` for 4D); it must not overlap `query`. When provided, the kernel writes through it in place and returns storage aliasing it, skipping the internal allocation and the per-step memcpy that an outer caller would otherwise need. The `torch.classes.pace.SlabPool` binding takes `out` as a `Tensor` defaulting to an undefined tensor, so callers should either omit the argument or pass a valid tensor — passing Python `None` raises a type error. Used by pace-vllm's `unified_attention_with_output` integration.
 - **`remove_sequence(seq_id)`** — returns all blocks to the free list and erases the sequence.
 - **`truncate_sequence(seq_id, remove_len)`** — removes tokens from the end of a sequence, freeing blocks that are no longer needed.
 
@@ -182,11 +182,11 @@ Each sequence is classified by its query length:
 | `1 < q_len <= 64` | Multi-Token Decode | Per-(q_head, q_row) dot-product attention |
 | `q_len > 64` | Prefill | BRGeMM-tiled matrix attention |
 
-For decode, the sub-strategy depends on thread utilization:
+For decode, the sub-strategy depends on thread utilization. With `gqa_items = n_decode_seqs * num_kv`:
 
-- **DECODE_GQA**: One work item per KV head. All `n_rep` Q heads share a single KV read per block. Preferred when `gqa_items >= num_threads / 2`.
-- **DECODE_HEAD**: One work item per Q head. More parallelism but redundant KV reads. Used when GQA items are too few.
-- **DECODE_SPLITK**: GQA with block-range splitting. Each split produces a `PartialSoftmax` that is merged after the parallel region. Triggered when GQA items are close to `num_threads` and KV is long enough (sp >= 4).
+- **DECODE_GQA**: One work item per KV head. All `n_rep` Q heads share a single KV read per block. Used when `gqa_items >= num_threads / 2`.
+- **DECODE_SPLITK**: GQA with block-range splitting, used when `gqa_items < num_threads / 2` and `splits = min(num_threads / gqa_items, live_blocks, SLAB_MAX_SPLITS) >= 2`. Only the blocks inside the sliding or chunked window are split. Each split produces a `PartialSoftmax`. A per-group atomic counter tracks the splits still running, and the thread that finishes a group's last split merges its partials, so there is no team barrier.
+- **DECODE_HEAD**: One work item per Q head. Used for MHA (`n_rep == 1`), or when there are too few live blocks to split. For GQA it reads the same KV `n_rep` times.
 
 ### Phase 2: Build Work Items
 
@@ -251,4 +251,4 @@ A thread-local `BrgemmCache` lazily initializes and caches the BRGeMM ukernel ob
 | `SLAB_BLOCK_SIZE` | auto-tuned from L2 | Block size (must be multiple of 16, max 256) |
 | `SLAB_LAYOUT` | `head_major` | Pool layout: `head_major` or `block_major` |
 | `SLAB_SCHEDULE` | auto | OMP scheduling override: `static` or `dynamic` |
-| `SLAB_MAX_SPLITS` | auto from threads/heads | Maximum Split-K splits |
+| `SLAB_MAX_SPLITS` | `min(num_threads / num_kv_heads, 32)` | Maximum Split-K splits |

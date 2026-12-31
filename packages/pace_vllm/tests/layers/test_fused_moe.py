@@ -280,6 +280,13 @@ class TestResolveActivation(unittest.TestCase):
         layer = SimpleNamespace(activation="swigluoai")
         self.assertEqual(_resolve_activation_str(layer), "gptoss_glu")
 
+    def test_gelu_tanh_maps_to_gelu(self) -> None:
+        layer = SimpleNamespace(activation="gelu_tanh")
+        act = _resolve_activation_str(layer)
+        self.assertEqual(act, "gelu")
+        self.assertFalse(PaceUnquantizedFusedMoEMethod._gate_up_interleaved(act))
+        self.assertIn(act, PaceUnquantizedFusedMoEMethod._SUPPORTED_ACTIVATIONS)
+
     def test_swigluoai_enum_maps_to_gptoss_glu(self) -> None:
         from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 

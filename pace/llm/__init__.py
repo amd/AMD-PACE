@@ -6,7 +6,7 @@
 
 from .llm import LLMModel
 from .embedding import EmbeddingModel
-from .pooling import PoolingType
+from .pooling import EncodeConfig, PoolingType
 from .attention.base import KVCacheType, Cache, CacheContext
 from .attention import (
     SlabPoolManager,
@@ -35,6 +35,7 @@ __all__ = [
     "LLMModel",
     "EmbeddingModel",
     "PoolingType",
+    "EncodeConfig",
     "EmbeddingOutput",
     "ClassifierOutput",
     "GenerationBackendConfig",

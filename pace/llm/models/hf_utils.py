@@ -1,5 +1,5 @@
 # *******************************************************************************
-# Modifications Copyright (c) 2025 Advanced Micro Devices, Inc. All rights
+# Modifications Copyright (c) 2026 Advanced Micro Devices, Inc. All rights
 # reserved. Notified per clause 4(b) of the license.
 # Portions of this file consist of AI-generated content
 # *******************************************************************************
@@ -11,13 +11,14 @@ from typing import Union
 
 import fnmatch
 from tqdm import tqdm
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerBase
 from huggingface_hub import (
     constants,
     HfFileSystem,
     snapshot_download,
     hf_hub_download,
 )
+from huggingface_hub.errors import EntryNotFoundError
 
 from pace.llm.models.model_list import models_supported
 
@@ -130,6 +131,34 @@ def download_or_cached_weights(
             pass
 
     return Path(hf_folder)
+
+
+def _has_file(name_or_path: Union[str, os.PathLike], filename: str) -> bool:
+    if os.path.isdir(name_or_path):
+        return os.path.isfile(os.path.join(name_or_path, filename))
+    # Fetched the way from_pretrained fetches it: from the cache when offline or when the Hub fails.
+    try:
+        hf_hub_download(os.fspath(name_or_path), filename)
+    except EntryNotFoundError:
+        return False
+    return True
+
+
+def load_tokenizer(name_or_path: Union[str, os.PathLike]) -> PreTrainedTokenizerBase:
+    """
+    Load a tokenizer, with transformers' fix for the faulty pre-tokenizer regex some Mistral checkpoints saved in their tokenizer.json.
+
+    The fix is only asked for when there is a tokenizer.json. For a checkpoint with only Mistral's tekken.json, it would make transformers convert that file into a tokenizer with more tokens than the model embeds.
+
+    Args:
+        name_or_path: Hub id or local directory.
+
+    Returns:
+        PreTrainedTokenizerBase: The tokenizer.
+    """
+    if _has_file(name_or_path, "tokenizer.json"):
+        return AutoTokenizer.from_pretrained(name_or_path, fix_mistral_regex=True)
+    return AutoTokenizer.from_pretrained(name_or_path)
 
 
 def resolve_model_path(

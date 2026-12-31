@@ -3,7 +3,7 @@
  * All rights reserved.
  * Portions of this file consist of AI-generated content
  *
- * BRGeMM tiled prefill attention op for BMC cache layout.
+ * BRGeMM tiled prefill attention op for BMC cache layout (bf16/fp16).
  *
  * Takes contiguous Q [B, N_q, S_padded, H], K [B, N_kv, KV_padded, H],
  * V [B, N_kv, KV_padded, H] with per-sequence q_offsets and q_lens
@@ -20,6 +20,7 @@
 #include <omp.h>
 #include <ops/attention/bmc/bmc_prefill_kernels.h>
 #include <torch/library.h>
+#include <utils/utils.h>
 #include <cmath>
 #include <cstring>
 
@@ -36,66 +37,37 @@ int64_t choose_block_size(int64_t kv_len) {
   return DEFAULT_BLOCK_SIZE;
 }
 
-} // namespace
-
-at::Tensor prefill_attention(
-    const at::Tensor& query,
-    const at::Tensor& key,
-    const at::Tensor& value,
+template <typename scalar_t>
+at::Tensor prefill_attention_typed(
+    const at::Tensor& q_contig,
+    const at::Tensor& k_contig,
+    const at::Tensor& v_contig,
     const std::vector<int64_t>& q_offsets,
     const std::vector<int64_t>& q_lens) {
-  TORCH_CHECK(
-      query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
-      "prefill_attention requires 4D inputs [B, N, S, H]");
-  TORCH_CHECK(
-      query.scalar_type() == at::kBFloat16,
-      "prefill_attention requires BFloat16 inputs");
-  TORCH_CHECK(
-      key.scalar_type() == at::kBFloat16 &&
-          value.scalar_type() == at::kBFloat16,
-      "prefill_attention requires BFloat16 K/V");
-  TORCH_CHECK(
-      key.sizes() == value.sizes(),
-      "prefill_attention: K and V must have same shape");
+  const int64_t B = q_contig.size(0);
+  const int64_t num_q_heads = q_contig.size(1);
+  const int64_t q_padded = q_contig.size(2);
+  const int64_t head_dim = q_contig.size(3);
+  const int64_t num_kv_heads = k_contig.size(1);
+  const int64_t kv_padded = k_contig.size(2);
 
-  const int64_t B = query.size(0);
-  const int64_t num_q_heads = query.size(1);
-  const int64_t q_padded = query.size(2);
-  const int64_t head_dim = query.size(3);
-  const int64_t num_kv_heads = key.size(1);
-  const int64_t kv_padded = key.size(2);
-
-  TORCH_CHECK(
-      num_q_heads % num_kv_heads == 0,
-      "prefill_attention: num_q_heads must be divisible by num_kv_heads");
   const bool has_per_seq = !q_offsets.empty();
-  if (has_per_seq) {
-    TORCH_CHECK(
-        static_cast<int64_t>(q_offsets.size()) == B &&
-            static_cast<int64_t>(q_lens.size()) == B,
-        "prefill_attention: q_offsets and q_lens must match batch size");
-  }
-
   const int64_t n_rep = num_q_heads / num_kv_heads;
   const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
-  at::Tensor q_contig = query.contiguous();
-  at::Tensor k_contig = key.contiguous();
-  at::Tensor v_contig = value.contiguous();
-
   at::Tensor output = at::empty(
       {B, num_q_heads, q_padded, head_dim},
-      at::TensorOptions().dtype(at::kBFloat16).device(at::kCPU));
+      at::TensorOptions().dtype(q_contig.scalar_type()).device(at::kCPU));
 
   const int64_t q_head_stride = q_padded * head_dim;
   const int64_t q_token_stride = head_dim;
   const int64_t kv_head_stride = kv_padded * head_dim;
 
   struct BatchInfo {
-    const at::BFloat16* k_ptr;
-    const at::BFloat16* v_ptr;
-    const at::BFloat16* q_ptr;
-    at::BFloat16* o_ptr;
+    const scalar_t* k_ptr;
+    const scalar_t* v_ptr;
+    const scalar_t* q_ptr;
+    scalar_t* o_ptr;
     int64_t q_len;
     int64_t q_offset;
     int64_t kv_len;
@@ -121,12 +93,12 @@ at::Tensor prefill_attention(
     if (bi.n_blocks > max_n_blocks)
       max_n_blocks = bi.n_blocks;
 
-    const at::BFloat16* k_base = k_contig[b].data_ptr<at::BFloat16>();
-    const at::BFloat16* v_base = v_contig[b].data_ptr<at::BFloat16>();
+    const scalar_t* k_base = k_contig[b].data_ptr<scalar_t>();
+    const scalar_t* v_base = v_contig[b].data_ptr<scalar_t>();
     bi.k_ptr = k_base + qo * head_dim;
     bi.v_ptr = v_base + qo * head_dim;
-    bi.q_ptr = q_contig[b].data_ptr<at::BFloat16>();
-    bi.o_ptr = output[b].data_ptr<at::BFloat16>();
+    bi.q_ptr = q_contig[b].data_ptr<scalar_t>();
+    bi.o_ptr = output[b].data_ptr<scalar_t>();
   }
 
   if (total_work == 0) {
@@ -165,7 +137,7 @@ at::Tensor prefill_attention(
     if (bi.q_len == 0)
       return;
 
-    kernels::BmcKernelCtx ctx;
+    kernels::BmcKernelCtx<scalar_t> ctx;
     ctx.k_ptr = bi.k_ptr;
     ctx.v_ptr = bi.v_ptr;
     ctx.q_ptr = bi.q_ptr;
@@ -180,7 +152,7 @@ at::Tensor prefill_attention(
     ctx.q_token_stride = q_token_stride;
     ctx.scale_f = scale;
 
-    kernels::bmc_prefill_tile(
+    kernels::bmc_prefill_tile<scalar_t>(
         ctx,
         bi.kv_len,
         bi.q_len,
@@ -200,6 +172,57 @@ at::Tensor prefill_attention(
   }
 
   return output;
+}
+
+} // namespace
+
+at::Tensor prefill_attention(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const std::vector<int64_t>& q_offsets,
+    const std::vector<int64_t>& q_lens) {
+  TORCH_CHECK(
+      query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
+      "prefill_attention requires 4D inputs [B, N, S, H]");
+  const auto qdt = query.scalar_type();
+  TORCH_CHECK(
+      qdt == at::kBFloat16 || qdt == at::kHalf,
+      "prefill_attention requires BFloat16 or Half query, got ",
+      qdt);
+  TORCH_CHECK(
+      key.scalar_type() == qdt && value.scalar_type() == qdt,
+      "prefill_attention requires K and V dtype to match query dtype");
+  TORCH_CHECK(
+      key.sizes() == value.sizes(),
+      "prefill_attention: K and V must have same shape");
+
+  const int64_t num_q_heads = query.size(1);
+  const int64_t num_kv_heads = key.size(1);
+  TORCH_CHECK(
+      num_q_heads % num_kv_heads == 0,
+      "prefill_attention: num_q_heads must be divisible by num_kv_heads");
+
+  const bool has_per_seq = !q_offsets.empty();
+  if (has_per_seq) {
+    const int64_t B = query.size(0);
+    TORCH_CHECK(
+        static_cast<int64_t>(q_offsets.size()) == B &&
+            static_cast<int64_t>(q_lens.size()) == B,
+        "prefill_attention: q_offsets and q_lens must match batch size");
+  }
+
+  at::Tensor q_contig = query.contiguous();
+  at::Tensor k_contig = key.contiguous();
+  at::Tensor v_contig = value.contiguous();
+
+  if (qdt == at::kHalf) {
+    pace::check_fp16_simd_supported("prefill_attention");
+    return prefill_attention_typed<at::Half>(
+        q_contig, k_contig, v_contig, q_offsets, q_lens);
+  }
+  return prefill_attention_typed<at::BFloat16>(
+      q_contig, k_contig, v_contig, q_offsets, q_lens);
 }
 
 } // namespace pace

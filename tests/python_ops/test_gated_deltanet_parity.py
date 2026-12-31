@@ -4,7 +4,7 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
-"""Numerical parity between the JIT (AVX-512 C++) and NATIVE Gated DeltaNet
+"""Numerical parity between the AVX512 (AVX-512 C++) and NATIVE Gated DeltaNet
 backends.
 
 The model frontend is backend-agnostic, so the only contract the C++ kernels
@@ -34,7 +34,19 @@ from pace.ops import RMSNormGated
 from pace.ops.enum import BackendType, DataType
 from pace.ops.gated_deltanet import GatedDeltaAttention
 
-_HAS_JIT_OPS = hasattr(torch.ops.pace, "recurrent_gated_delta_rule")
+_HAS_AVX512_OPS = hasattr(torch.ops.pace, "recurrent_gated_delta_rule")
+
+
+def _fp16_simd_ok() -> bool:
+    return bool(torch.ops.pace.cpu_has_avx512fp16())
+
+
+def _parity_dtypes():
+    """FLOAT16 ops require AVX512_FP16; skip that dtype when the ISA is absent."""
+    if _fp16_simd_ok():
+        return (torch.bfloat16, torch.float16)
+    return (torch.bfloat16,)
+
 
 # bf16 in / fp32 accumulate: the two backends reassociate differently, so
 # compare with bf16-level tolerances rather than exact equality.
@@ -62,7 +74,7 @@ def _inputs(batch, seq_len, num_k_heads, num_groups, head_k_dim, head_v_dim):
     )
 
 
-@unittest.skipUnless(_HAS_JIT_OPS, "pace Gated DeltaNet C++ ops not built")
+@unittest.skipUnless(_HAS_AVX512_OPS, "pace Gated DeltaNet C++ ops not built")
 class TestGatedDeltaRecurrenceParity(TestCase):
 
     def setUp(self):
@@ -79,13 +91,13 @@ class TestGatedDeltaRecurrenceParity(TestCase):
         out_native, state_native = _gdn(BackendType.NATIVE).recurrence(
             **args, state=state.clone(), num_groups=num_groups
         )
-        out_jit, state_jit = _gdn(BackendType.JIT).recurrence(
+        out_avx512, state_avx512 = _gdn(BackendType.AVX512).recurrence(
             **args, state=state.clone(), num_groups=num_groups
         )
 
-        self.assertEqual(out_jit.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
         self.assertEqual(
-            state_jit.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
+            state_avx512.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
         )
 
     def test_decode_without_gqa(self):
@@ -117,14 +129,14 @@ class TestGatedDeltaRecurrenceParity(TestCase):
         out_native, state_native = _gdn(BackendType.NATIVE).recurrence(
             **args, state=None, num_groups=2
         )
-        out_jit, state_jit = _gdn(BackendType.JIT).recurrence(
+        out_avx512, state_avx512 = _gdn(BackendType.AVX512).recurrence(
             **args, state=None, num_groups=2
         )
 
-        self.assertEqual(out_jit.shape, out_native.shape)
-        self.assertEqual(out_jit.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
+        self.assertEqual(out_avx512.shape, out_native.shape)
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
         self.assertEqual(
-            state_jit.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
+            state_avx512.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
         )
 
     def test_prefill_within_one_chunk(self):
@@ -139,7 +151,7 @@ class TestGatedDeltaRecurrenceParity(TestCase):
         state = torch.zeros(2, 8, 64, 64, dtype=torch.float32)
         before = state.clone()
 
-        _, new_state = _gdn(BackendType.JIT).recurrence(
+        _, new_state = _gdn(BackendType.AVX512).recurrence(
             **args, state=state, num_groups=2
         )
 
@@ -158,18 +170,18 @@ class TestGatedDeltaRecurrenceParity(TestCase):
         out_native, state_native = _gdn(BackendType.NATIVE).recurrence(
             **args, state=packed.clone(), num_groups=1
         )
-        out_jit, state_jit = _gdn(BackendType.JIT).recurrence(
+        out_avx512, state_avx512 = _gdn(BackendType.AVX512).recurrence(
             **args, state=packed, num_groups=1
         )
 
-        self.assertTrue(state_jit.is_contiguous())
-        self.assertEqual(out_jit.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
+        self.assertTrue(state_avx512.is_contiguous())
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
         self.assertEqual(
-            state_jit.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
+            state_avx512.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
         )
 
 
-@unittest.skipUnless(_HAS_JIT_OPS, "pace Gated DeltaNet C++ ops not built")
+@unittest.skipUnless(_HAS_AVX512_OPS, "pace Gated DeltaNet C++ ops not built")
 class TestCausalConv1dParity(TestCase):
 
     def setUp(self):
@@ -183,13 +195,13 @@ class TestCausalConv1dParity(TestCase):
         out_native, state_native = _gdn(BackendType.NATIVE).conv1d_update(
             x, conv_state.clone(), weight
         )
-        out_jit, state_jit = _gdn(BackendType.JIT).conv1d_update(
+        out_avx512, state_avx512 = _gdn(BackendType.AVX512).conv1d_update(
             x, conv_state.clone(), weight
         )
 
-        self.assertEqual(out_jit.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
         self.assertEqual(
-            state_jit.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
+            state_avx512.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
         )
 
     def test_decode_kernel_size_4_fast_path(self):
@@ -214,14 +226,16 @@ class TestCausalConv1dParity(TestCase):
         out_native, state_native = _gdn(BackendType.NATIVE).conv1d_update(
             x, conv_state, weight
         )
-        out_jit, state_jit = _gdn(BackendType.JIT).conv1d_update(x, conv_state, weight)
+        out_avx512, state_avx512 = _gdn(BackendType.AVX512).conv1d_update(
+            x, conv_state, weight
+        )
 
-        self.assertEqual(out_jit.shape, out_native.shape)
-        self.assertEqual(out_jit.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
+        self.assertEqual(out_avx512.shape, out_native.shape)
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
         # The next cache is a copy of input tokens, so it must match exactly.
-        self.assertTrue(torch.equal(state_jit, state_native))
+        self.assertTrue(torch.equal(state_avx512, state_native))
         # Decode steps write through the state's raw pointer.
-        self.assertTrue(state_jit.is_contiguous())
+        self.assertTrue(state_avx512.is_contiguous())
 
     def test_prefill_matches_native(self):
         self._prefill_case(
@@ -253,9 +267,9 @@ class TestCausalConv1dParity(TestCase):
         weight = torch.full((40, 4), 0.25, dtype=torch.bfloat16)
 
         out_native, _ = _gdn(BackendType.NATIVE).conv1d_update(x, None, weight)
-        out_jit, _ = _gdn(BackendType.JIT).conv1d_update(x, None, weight)
+        out_avx512, _ = _gdn(BackendType.AVX512).conv1d_update(x, None, weight)
 
-        self.assertEqual(out_jit.float(), out_native.float(), atol=1e-6, rtol=0)
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=1e-6, rtol=0)
 
     def test_decode_state_is_updated_in_place(self):
         x = torch.randn(1, 32, 1, dtype=torch.bfloat16)
@@ -263,7 +277,7 @@ class TestCausalConv1dParity(TestCase):
         conv_state = torch.randn(1, 32, 3, dtype=torch.bfloat16)
         before = conv_state.clone()
 
-        _, new_state = _gdn(BackendType.JIT).conv1d_update(x, conv_state, weight)
+        _, new_state = _gdn(BackendType.AVX512).conv1d_update(x, conv_state, weight)
 
         self.assertIs(new_state, conv_state)
         self.assertFalse(torch.equal(conv_state, before))
@@ -277,17 +291,19 @@ class TestCausalConv1dParity(TestCase):
         out_native, state_native = _gdn(BackendType.NATIVE).conv1d_update(
             x, packed.clone(), weight
         )
-        out_jit, state_jit = _gdn(BackendType.JIT).conv1d_update(x, packed, weight)
+        out_avx512, state_avx512 = _gdn(BackendType.AVX512).conv1d_update(
+            x, packed, weight
+        )
 
-        self.assertTrue(state_jit.is_contiguous())
-        self.assertEqual(out_jit.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
+        self.assertTrue(state_avx512.is_contiguous())
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
         self.assertEqual(
-            state_jit.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
+            state_avx512.float(), state_native.float(), atol=_ATOL, rtol=_RTOL
         )
 
 
 @unittest.skipUnless(
-    _HAS_JIT_OPS and hasattr(torch.ops.pace, "rmsnorm_gated"),
+    _HAS_AVX512_OPS and hasattr(torch.ops.pace, "rmsnorm_gated"),
     "pace rmsnorm_gated C++ op not built",
 )
 class TestRMSNormGatedParity(TestCase):
@@ -295,62 +311,90 @@ class TestRMSNormGatedParity(TestCase):
     def setUp(self):
         torch.manual_seed(0)
 
-    def _norm(self, backend: BackendType, dim: int) -> RMSNormGated:
-        norm = RMSNormGated(
-            dim, eps=1e-6, dtype=DataType.BFLOAT16, backend_impl=backend
-        )
+    def _norm(
+        self, backend: BackendType, dim: int, dtype: torch.dtype = torch.bfloat16
+    ) -> RMSNormGated:
+        pace_dtype = DataType.FLOAT16 if dtype == torch.float16 else DataType.BFLOAT16
+        norm = RMSNormGated(dim, eps=1e-6, dtype=pace_dtype, backend_impl=backend)
         with torch.no_grad():
-            norm.weight.copy_(torch.randn(dim, dtype=torch.bfloat16))
+            norm.weight.copy_(torch.randn(dim, dtype=dtype))
         return norm
 
-    def _run_case(self, rows, dim):
-        x = torch.randn(rows, dim, dtype=torch.bfloat16)
-        gate = torch.randn(rows, dim, dtype=torch.bfloat16)
+    def _run_case(self, rows, dim, dtype=torch.bfloat16):
+        x = torch.randn(rows, dim, dtype=dtype)
+        gate = torch.randn(rows, dim, dtype=dtype)
 
-        native = self._norm(BackendType.NATIVE, dim)
-        jit = self._norm(BackendType.JIT, dim)
+        native = self._norm(BackendType.NATIVE, dim, dtype)
+        avx512 = self._norm(BackendType.AVX512, dim, dtype)
         with torch.no_grad():
-            jit.weight.copy_(native.weight)
+            avx512.weight.copy_(native.weight)
 
         out_native = native(x, gate)
-        out_jit = jit(x, gate)
+        out_avx512 = avx512(x, gate)
 
-        self.assertEqual(out_jit.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
+        self.assertEqual(out_avx512.float(), out_native.float(), atol=_ATOL, rtol=_RTOL)
 
     def test_aligned_dim(self):
-        self._run_case(rows=32, dim=128)
+        for dtype in _parity_dtypes():
+            with self.subTest(dtype=dtype):
+                self._run_case(rows=32, dim=128, dtype=dtype)
 
     def test_single_row(self):
-        self._run_case(rows=1, dim=128)
+        for dtype in _parity_dtypes():
+            with self.subTest(dtype=dtype):
+                self._run_case(rows=1, dim=128, dtype=dtype)
 
     def test_dim_not_multiple_of_16(self):
-        self._run_case(rows=8, dim=40)
+        for dtype in _parity_dtypes():
+            with self.subTest(dtype=dtype):
+                self._run_case(rows=8, dim=40, dtype=dtype)
 
     def test_gate_is_required(self):
-        x = torch.randn(4, 64, dtype=torch.bfloat16)
-        for backend in (BackendType.NATIVE, BackendType.JIT):
-            with self.assertRaises(TypeError):
-                self._norm(backend, 64)(x)
+        for dtype in _parity_dtypes():
+            x = torch.randn(4, 64, dtype=dtype)
+            for backend in (BackendType.NATIVE, BackendType.AVX512):
+                with self.subTest(dtype=dtype, backend=backend):
+                    with self.assertRaises(TypeError):
+                        self._norm(backend, 64, dtype)(x)
 
     def test_very_negative_gate(self):
-        # exp(-gate) is not representable below gate = -88; SiLU must still go
-        # to zero there. 40 columns cover both the vector lanes and the tail.
-        x = torch.randn(6, 40, dtype=torch.bfloat16)
-        gate = torch.tensor(
-            [-90.0, -150.0, -1e3, -1e5, -1e30, -3e38], dtype=torch.bfloat16
-        )[:, None].expand(-1, 40)
+        # Below ~-88, SiLU must go to ~0. FP16 keeps values finite (larger
+        # magnitudes overflow to -inf where F.silu is NaN).
+        for dtype in _parity_dtypes():
+            with self.subTest(dtype=dtype):
+                x = torch.randn(6, 40, dtype=dtype)
+                gate_values = (
+                    [-90.0, -150.0, -1e3, -1e4, -3e4, -6e4]
+                    if dtype == torch.float16
+                    else [-90.0, -150.0, -1e3, -1e5, -1e30, -3e38]
+                )
+                gate = torch.tensor(gate_values, dtype=dtype)[:, None].expand(-1, 40)
 
-        native = self._norm(BackendType.NATIVE, 40)
-        jit = self._norm(BackendType.JIT, 40)
-        with torch.no_grad():
-            jit.weight.copy_(native.weight)
+                native = self._norm(BackendType.NATIVE, 40, dtype)
+                avx512 = self._norm(BackendType.AVX512, 40, dtype)
+                with torch.no_grad():
+                    avx512.weight.copy_(native.weight)
 
-        self.assertEqual(
-            jit(x, gate).float(), native(x, gate).float(), atol=1e-6, rtol=0
-        )
+                self.assertEqual(
+                    avx512(x, gate).float(),
+                    native(x, gate).float(),
+                    atol=1e-6,
+                    rtol=0,
+                )
+
+    def test_fp16_neg_inf_gate_cpp_clamps_to_zero(self):
+        if not _fp16_simd_ok():
+            self.skipTest("CPU lacks AVX512_FP16")
+        # C++ clamps gate before SiLU (-inf -> ~0); NATIVE silu(-inf) is NaN.
+        x = torch.randn(1, 40, dtype=torch.float16)
+        gate = torch.full((1, 40), float("-inf"), dtype=torch.float16)
+        weight = torch.ones(40, dtype=torch.float16)
+        out = torch.ops.pace.rmsnorm_gated(x, gate, weight, 1e-6)
+        self.assertFalse(torch.isnan(out).any())
+        self.assertEqual(out.float(), torch.zeros_like(out.float()), atol=1e-6, rtol=0)
 
 
-@unittest.skipUnless(_HAS_JIT_OPS, "pace Gated DeltaNet C++ ops not built")
+@unittest.skipUnless(_HAS_AVX512_OPS, "pace Gated DeltaNet C++ ops not built")
 class TestFakeRegistrations(TestCase):
     """torch.compile support: each op's fake (pace/_register_fake.py) must
     agree with the real kernel on output shapes, dtypes and strides, and its
@@ -413,15 +457,17 @@ class TestFakeRegistrations(TestCase):
         )
 
     def test_rmsnorm_gated(self):
-        self._opcheck(
-            torch.ops.pace.rmsnorm_gated,
-            (
-                torch.randn(6, 40, dtype=torch.bfloat16),
-                torch.randn(6, 40, dtype=torch.bfloat16),
-                torch.randn(40, dtype=torch.bfloat16),
-                1e-6,
-            ),
-        )
+        for dtype in _parity_dtypes():
+            with self.subTest(dtype=dtype):
+                self._opcheck(
+                    torch.ops.pace.rmsnorm_gated,
+                    (
+                        torch.randn(6, 40, dtype=dtype),
+                        torch.randn(6, 40, dtype=dtype),
+                        torch.randn(40, dtype=dtype),
+                        1e-6,
+                    ),
+                )
 
 
 if __name__ == "__main__":

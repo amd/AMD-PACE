@@ -72,7 +72,9 @@ def _make_config(world_size: int, executor, dtype: torch.dtype = torch.bfloat16)
         scheduler_config=SimpleNamespace(async_scheduling=None),
         cache_config=SimpleNamespace(
             enable_prefix_caching=False,
+            enable_extensible_kv_cache=True,
             block_size=16,
+            cache_dtype="auto",
             kv_offloading_size=None,
             mamba_block_size=None,
             mamba_cache_mode="none",
@@ -157,44 +159,63 @@ class TestCheckAndUpdateConfigUniProc(unittest.TestCase):
 
 
 class TestCheckAndUpdateConfigBf16Guard(unittest.TestCase):
-    """Pace's slab attention C++ kernel is bf16-only.
-    check_and_update_config must fail loudly at startup with an
-    actionable message rather than letting the user wait through
-    model load + profiling before PaceKVCache rejects the dtype."""
+    """Pace slab attention accepts bf16/fp16; other dtypes fail at startup."""
 
     def test_bf16_dtype_passes_through(self) -> None:
         cfg = _make_config(world_size=1, executor="uni", dtype=torch.bfloat16)
         _run_with_fake_super(cfg)
         # Got past the guard; worker was swapped as the normal path does.
         self.assertEqual(cfg.parallel_config.worker_cls, _PACE_WORKER_CLS)
+        # Do not suppress an explicit request: vLLM's config resolver must
+        # retain responsibility for rejecting extensible KV on CPU.
+        self.assertTrue(cfg.cache_config.enable_extensible_kv_cache)
 
-    def test_fp16_dtype_raises_with_actionable_message(self) -> None:
+    def test_fp16_dtype_passes_or_requires_avx512fp16(self) -> None:
         cfg = _make_config(world_size=1, executor="uni", dtype=torch.float16)
-        with self.assertRaisesRegex(ValueError, "bfloat16") as cm:
-            PacePlatform.check_and_update_config(cfg)
-        msg = str(cm.exception)
-        # Message must name the knob (dtype=bfloat16) and the bypass
-        # (unset VLLM_PLUGINS) so the user knows their two options
-        # without reading pace's source.
-        self.assertIn("dtype='bfloat16'", msg)
-        self.assertIn("VLLM_PLUGINS", msg)
+        if bool(torch.ops.pace.cpu_has_avx512fp16()):
+            _run_with_fake_super(cfg)
+            self.assertEqual(cfg.parallel_config.worker_cls, _PACE_WORKER_CLS)
+        else:
+            with self.assertRaisesRegex(ValueError, "AVX512_FP16"):
+                PacePlatform.check_and_update_config(cfg)
 
     def test_fp32_dtype_raises(self) -> None:
         cfg = _make_config(world_size=1, executor="uni", dtype=torch.float32)
         with self.assertRaisesRegex(ValueError, "bfloat16"):
             PacePlatform.check_and_update_config(cfg)
+        with self.assertRaisesRegex(ValueError, "VLLM_PLUGINS"):
+            PacePlatform.check_and_update_config(cfg)
 
     def test_guard_runs_before_super(self) -> None:
-        # If the bf16 guard runs first, super().check_and_update_config
-        # never executes -- our fake super would have run and flipped
-        # worker_cls / executor, but here neither should happen because
-        # we raised. This catches a regression that moves the guard
-        # after super().
-        cfg = _make_config(world_size=1, executor="uni", dtype=torch.float16)
+        # Unsupported dtype must raise before super() mutates worker_cls.
+        cfg = _make_config(world_size=1, executor="uni", dtype=torch.float32)
         with self.assertRaises(ValueError):
             _run_with_fake_super(cfg)
-        # worker_cls still "auto" -> the fake super never ran.
         self.assertEqual(cfg.parallel_config.worker_cls, "auto")
+
+    def test_auto_kv_cache_dtype_matches_model(self) -> None:
+        cfg = _make_config(world_size=1, executor="uni", dtype=torch.bfloat16)
+        cfg.cache_config.cache_dtype = "auto"
+        _run_with_fake_super(cfg)
+        self.assertEqual(cfg.parallel_config.worker_cls, _PACE_WORKER_CLS)
+
+    def test_explicit_matching_kv_cache_dtype_ok(self) -> None:
+        cfg = _make_config(world_size=1, executor="uni", dtype=torch.bfloat16)
+        cfg.cache_config.cache_dtype = "bfloat16"
+        _run_with_fake_super(cfg)
+        self.assertEqual(cfg.parallel_config.worker_cls, _PACE_WORKER_CLS)
+
+    def test_mismatched_kv_cache_dtype_raises(self) -> None:
+        cfg = _make_config(world_size=1, executor="uni", dtype=torch.bfloat16)
+        cfg.cache_config.cache_dtype = "float16"
+        with self.assertRaisesRegex(ValueError, "must match model"):
+            PacePlatform.check_and_update_config(cfg)
+
+    def test_quantized_kv_cache_dtype_raises(self) -> None:
+        cfg = _make_config(world_size=1, executor="uni", dtype=torch.bfloat16)
+        cfg.cache_config.cache_dtype = "fp8"
+        with self.assertRaises(ValueError):
+            PacePlatform.check_and_update_config(cfg)
 
 
 class TestPrefixConnectorInjection(unittest.TestCase):

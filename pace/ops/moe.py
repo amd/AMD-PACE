@@ -82,6 +82,8 @@ class MoEConfig:
     num_expert_group: int = 1  # grouped routing (DeepSeek)
     topk_group: int = 1  # grouped routing: eligible groups
     e_score_correction_bias: Optional[torch.Tensor] = None  # grouped routing bias
+    mxfp4_codes: bool = False  # experts hold only MXFP4 codes (0-element BF16
+    # weights); needs a fused backend and a loader that supplies the codes (gpt-oss).
 
     def __post_init__(self):
         if self.hidden_size is None:
@@ -146,6 +148,7 @@ class MoEConfig:
             renormalize=kwargs.pop("renormalize", _get("norm_topk_prob", default=True)),
             num_expert_group=_get("n_group", "num_expert_group", default=1) or 1,
             topk_group=_get("topk_group", default=1) or 1,
+            mxfp4_codes=kwargs.pop("mxfp4_codes", False),
         )
 
 
@@ -197,7 +200,15 @@ class MoEExperts(OperatorBase):
         # weights (the engine consumes the packed copies); without one they run
         # the reference path. The router and shared MLPs always use the requested
         # backend so routing and shared experts stay independently wired.
-        expert_backend = backend_impl if self.backend is None else None
+        expert_backend = backend_impl if self.backend is None else BackendType.NATIVE
+
+        # Experts keep only MXFP4 codes (0-element BF16 weights), which only the
+        # fused backend can run.
+        self._mxfp4_tile = moe_config.mxfp4_codes
+        if self._mxfp4_tile and self.backend is None:
+            raise ValueError(
+                "MoEExperts: mxfp4_codes requires a fused MoE backend (TPP)."
+            )
 
         self.build_router = moe_config.build_router
         self.router = (
@@ -223,13 +234,18 @@ class MoEExperts(OperatorBase):
         )
 
         def _linear(in_f, out_f):
-            return Linear(
+            linear = Linear(
                 in_features=in_f,
                 out_features=out_f,
                 bias=moe_config.bias,
                 dtype=dtype,
                 backend_impl=expert_backend,
             )
+            if self._mxfp4_tile:
+                linear.weight = nn.Parameter(
+                    torch.empty(0, dtype=linear.weight.dtype), requires_grad=False
+                )
+            return linear
 
         if moe_config.gate:
             self.gate_projs = nn.ModuleList(
@@ -302,6 +318,23 @@ class MoEExperts(OperatorBase):
         self._fused_down_bias = None
         self._folded_shared = False
 
+        # Per-expert codes from load_expert_codes(), packed by preprocess().
+        if self._mxfp4_tile:
+            n = moe_config.num_experts
+            self._q_gate_nib = [None] * n if moe_config.gate else None
+            self._q_gate_exp = [None] * n if moe_config.gate else None
+            self._q_up_nib = [None] * n
+            self._q_up_exp = [None] * n
+            self._q_down_nib = [None] * n
+            self._q_down_exp = [None] * n
+        # Packed codes (uint8): nibbles [E, Nk, Nc, 32, Hk], scales [E, Nk, Nc, 2, Hk].
+        self._fused_nib_gate: Optional[torch.Tensor] = None
+        self._fused_exp_gate: Optional[torch.Tensor] = None
+        self._fused_nib_up: Optional[torch.Tensor] = None
+        self._fused_exp_up: Optional[torch.Tensor] = None
+        self._fused_nib_down: Optional[torch.Tensor] = None
+        self._fused_exp_down: Optional[torch.Tensor] = None
+
     def load_expert_weights(
         self,
         expert_idx: int,
@@ -342,6 +375,31 @@ class MoEExperts(OperatorBase):
 
         if self.bias_available and down_bias is not None:
             self.down_projs[expert_idx].bias.data.copy_(down_bias)
+
+    def load_expert_codes(
+        self,
+        expert_idx: int,
+        gate_up_nib: Optional[torch.Tensor] = None,
+        gate_up_exp: Optional[torch.Tensor] = None,
+        down_nib: Optional[torch.Tensor] = None,
+        down_exp: Optional[torch.Tensor] = None,
+    ) -> None:
+        """MXFP4 counterpart of load_expert_weights(): store per-element codes
+        (nibble, scale byte). No-op unless mxfp4_codes is set."""
+        if not self._mxfp4_tile:
+            return
+        if gate_up_nib is not None:
+            if self.gate:
+                self._q_gate_nib[expert_idx] = gate_up_nib[::2, :].contiguous()
+                self._q_gate_exp[expert_idx] = gate_up_exp[::2, :].contiguous()
+                self._q_up_nib[expert_idx] = gate_up_nib[1::2, :].contiguous()
+                self._q_up_exp[expert_idx] = gate_up_exp[1::2, :].contiguous()
+            else:
+                self._q_up_nib[expert_idx] = gate_up_nib.contiguous()
+                self._q_up_exp[expert_idx] = gate_up_exp.contiguous()
+        if down_nib is not None:
+            self._q_down_nib[expert_idx] = down_nib.contiguous()
+            self._q_down_exp[expert_idx] = down_exp.contiguous()
 
     def _expert_ffn(self, x: torch.Tensor, e: int) -> torch.Tensor:
         """Run expert e's gate/up/down pace linears with the configured activation."""
@@ -468,6 +526,18 @@ class MoEExperts(OperatorBase):
         else:
             output = torch.zeros_like(hidden_states)
 
+        mxfp4_codes = (
+            dict(
+                nib_gate=self._fused_nib_gate,
+                exp_gate=self._fused_exp_gate,
+                nib_up=self._fused_nib_up,
+                exp_up=self._fused_exp_up,
+                nib_down=self._fused_nib_down,
+                exp_down=self._fused_exp_down,
+            )
+            if self._mxfp4_tile
+            else {}
+        )
         return self.backend.execute(
             output,
             hidden_states,
@@ -481,6 +551,7 @@ class MoEExperts(OperatorBase):
             self._fused_gate_bias,
             self._fused_up_bias,
             self._fused_down_bias,
+            **mxfp4_codes,
         )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

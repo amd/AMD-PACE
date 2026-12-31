@@ -40,9 +40,7 @@ def reshape_weights(weights: torch.Tensor) -> torch.Tensor:
             )
         use_dlp_reshape = True
 
-    # Only call AOCL-DLP reshape if enabled and dtype is bfloat16
-    # For other dtypes, let the linear operation validate and raise the error
-    if use_dlp_reshape and weights.dtype == torch.bfloat16:
+    if use_dlp_reshape and weights.dtype in (torch.bfloat16, torch.float16):
         reshaped_weights = torch.ops.pace.aocl_dlp_reshape_weights(reshaped_weights)
 
     return reshaped_weights
@@ -51,13 +49,21 @@ def reshape_weights(weights: torch.Tensor) -> torch.Tensor:
 # For higher BS(input = (BS = 64, 64, 4096) and above ) 1e-3 is not providing accurate results
 default_tolerance = 1e-2
 
+
+def _aocl_dtypes():
+    dtypes = [torch.bfloat16]
+    if torch.ops.pace.cpu_has_avx512fp16():
+        dtypes.append(torch.float16)
+    return dtypes
+
+
 # Common settings for hypothesis-based tests, adjusting input shapes and conditions.
 # Note: Only 2D weights are supported - 5D weight functionality has been disabled
 common_hypothesis = settings(deadline=None, max_examples=10)(
     given(
         input_shape=st.sampled_from([(128, 64, 128)]),
         weight_shape=st.sampled_from([(128, 128)]),
-        dtype=st.sampled_from([torch.bfloat16]),
+        dtype=st.sampled_from(_aocl_dtypes()),
         use_bias=st.booleans(),
     )
 )

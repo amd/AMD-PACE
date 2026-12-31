@@ -18,7 +18,7 @@ from pace.llm.generation import (
     GenerationStatus,
     NativeGenerationBackendConfig,
 )
-from pace.server.engine.server import ModelExecutor
+from pace.server.engine.server import DecodeExecutor
 from pace.server.engine.utils import ModelConfig
 
 
@@ -31,9 +31,9 @@ def generation_state(request_id):
     return state
 
 
-class TestModelExecutorBackendAdapter(TestCase):
+class TestDecodeExecutorBackendAdapter(TestCase):
     def test_prompt_logprobs_exclude_left_padding(self):
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         state = generation_state(uuid.uuid4())
         state.prompt_token_ids = torch.tensor([[0, 0, 1, 3]])
         state.backend_state = Mock(prompt_start=2)
@@ -45,7 +45,7 @@ class TestModelExecutorBackendAdapter(TestCase):
         self.assertEqual(len(result["token_logprobs"]), 2)
 
     def test_server_request_disables_padding_inference(self):
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         executor._backend = Mock()
         executor._backend.create_request.return_value = Mock()
 
@@ -55,7 +55,7 @@ class TestModelExecutorBackendAdapter(TestCase):
         self.assertFalse(request.infer_padding)
 
     def test_create_sequence_rejects_active_request_id(self):
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         request_id = uuid.uuid4()
         executor._backend = Mock()
         executor.decode_queue[request_id] = generation_state(request_id)
@@ -73,7 +73,7 @@ class TestModelExecutorBackendAdapter(TestCase):
         )
         for status, reason, token_ids, error in cases:
             with self.subTest(status=status):
-                executor = ModelExecutor()
+                executor = DecodeExecutor()
                 request_id = uuid.uuid4()
                 state = generation_state(request_id)
                 executor._backend = Mock()
@@ -100,7 +100,7 @@ class TestModelExecutorBackendAdapter(TestCase):
                 self.assertNotIn(request_id, executor.decode_queue)
 
     def test_remove_delegates_to_idempotent_backend_release(self):
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         request_id = uuid.uuid4()
         state = generation_state(request_id)
         executor._backend = Mock()
@@ -112,7 +112,7 @@ class TestModelExecutorBackendAdapter(TestCase):
         self.assertNotIn(request_id, executor.prefill_queue)
 
     def test_chunked_prefill_keeps_progress_cursor(self):
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         request_id = uuid.uuid4()
         state = generation_state(request_id)
         delta = GenerationDelta(
@@ -128,9 +128,9 @@ class TestModelExecutorBackendAdapter(TestCase):
         self.assertEqual(entry["actual_input_length"], 2)
 
 
-class TestModelExecutorSpecConfig(TestCase):
+class TestDecodeExecutorSpecConfig(TestCase):
     def spec_config_passed_to_backend(self, spec_config):
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         with patch.object(
             NativeGenerationBackendConfig, "initialize_backend", return_value=Mock()
         ) as initialize:
@@ -155,7 +155,7 @@ class TestModelExecutorSpecConfig(TestCase):
             self.spec_config_passed_to_backend({"type": "medusa", "model_name": "d"})
 
     def test_fp32_server_defaults_to_paged(self):
-        executor = ModelExecutor()
+        executor = DecodeExecutor()
         with patch.object(
             NativeGenerationBackendConfig,
             "initialize_backend",

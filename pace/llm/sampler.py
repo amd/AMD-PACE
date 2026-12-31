@@ -4,7 +4,8 @@
 # Portions of this file consist of AI-generated content
 # *******************************************************************************
 
-from functools import partial
+from collections import defaultdict
+from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple, Union
 
 import torch
@@ -12,7 +13,206 @@ import math
 
 from pace.llm.configs import SamplingConfig, SamplingMode
 from pace.llm.outputs import SamplerOutput
-from pace.utils.logging import PACE_LLM_ASSERT
+
+
+class _Filter:
+    rows: torch.Tensor
+
+    @property
+    def enabled(self) -> bool:
+        return self.rows.shape[0] > 0
+
+
+@dataclass
+class TopKFilter(_Filter):
+    rows: torch.Tensor
+    values: torch.Tensor
+    groups: Sequence[Tuple[int, torch.Tensor]] = ()
+
+
+@dataclass
+class TopPFilter(_Filter):
+    rows: torch.Tensor
+    values: torch.Tensor
+
+
+@dataclass
+class MinPFilter(_Filter):
+    rows: torch.Tensor
+    values: torch.Tensor
+
+
+def _build_filters(
+    configs: Sequence[SamplingConfig],
+    random_rows: Sequence[bool],
+    distribution_requests: Sequence[int],
+    candidates: int,
+    device: torch.device,
+) -> Tuple[TopKFilter, TopPFilter, MinPFilter]:
+    top_k_entries = []
+    top_p_entries = []
+    min_p_entries = []
+    for offset, row in enumerate(distribution_requests):
+        if not random_rows[row]:
+            continue
+        config = configs[row]
+        for candidate in range(candidates):
+            flat_row = offset * candidates + candidate
+            if config.top_k > 0:
+                value = min(config.top_k, torch.iinfo(torch.int64).max)
+                top_k_entries.append((flat_row, value))
+            if config.top_p < 1.0:
+                top_p_entries.append((flat_row, config.top_p))
+            if config.min_p > 0.0:
+                min_p_entries.append((flat_row, config.min_p))
+
+    def tensors(entries, dtype):
+        rows, values = zip(*entries) if entries else ((), ())
+        return (
+            torch.tensor(rows, dtype=torch.long, device=device),
+            torch.tensor(values, dtype=dtype, device=device),
+        )
+
+    top_k_rows, top_k_values = tensors(top_k_entries, torch.long)
+    group_rows = defaultdict(list)
+    for row, value in top_k_entries:
+        group_rows[value].append(row)
+    top_p_rows, top_p_values = tensors(top_p_entries, torch.float32)
+    min_p_rows, min_p_values = tensors(min_p_entries, torch.float32)
+    return (
+        TopKFilter(
+            rows=top_k_rows,
+            values=top_k_values,
+            groups=[
+                (value, torch.tensor(rows, dtype=torch.long, device=device))
+                for value, rows in group_rows.items()
+            ],
+        ),
+        TopPFilter(
+            rows=top_p_rows,
+            values=top_p_values,
+        ),
+        MinPFilter(
+            rows=min_p_rows,
+            values=min_p_values,
+        ),
+    )
+
+
+@dataclass
+class BatchSamplingConfig:
+    samplers: Sequence["Sampler"]
+    histories: Sequence[torch.Tensor]
+    repeated_temperatures: Optional[torch.Tensor]
+    top_k: TopKFilter
+    top_p: TopPFilter
+    min_p: MinPFilter
+    distribution_requests: Sequence[int]
+    distribution_offsets: Dict[int, int]
+    distribution_flat_rows: Optional[torch.Tensor]
+    frequency_penalties: Optional[torch.Tensor]
+    random_rows: Sequence[bool]
+    all_greedy: bool
+    has_penalties: bool
+    return_logprobs: Sequence[bool]
+    eos_token_ids: Sequence[torch.Tensor]
+    generators: Sequence[Optional[torch.Generator]]
+
+    @classmethod
+    def from_requests(
+        cls,
+        samplers: Sequence["Sampler"],
+        histories: Sequence[torch.Tensor],
+        device: torch.device,
+        candidates: int = 1,
+    ) -> "BatchSamplingConfig":
+        if len(samplers) != len(histories):
+            raise ValueError("samplers and histories must have equal length")
+        configs = [sampler.sampling_config for sampler in samplers]
+        random_rows = [
+            config.sampling_mode == SamplingMode.RANDOM_SAMPLING for config in configs
+        ]
+        has_penalties = any(
+            sampler.repetition_penalty != 1.0 or sampler.frequency_penalty != 0.0
+            for sampler in samplers
+        )
+        has_frequency_penalties = any(
+            sampler.frequency_penalty != 0.0 for sampler in samplers
+        )
+        distribution_requests = [
+            row
+            for row in range(len(samplers))
+            if random_rows[row]
+            or configs[row].return_probs
+            or configs[row].return_logprobs
+        ]
+        distribution_offsets = {
+            row: offset for offset, row in enumerate(distribution_requests)
+        }
+        needs_distributions = bool(distribution_requests)
+        distribution_request_rows = torch.tensor(
+            distribution_requests,
+            dtype=torch.long,
+            device=device,
+        )
+        distribution_flat_rows = (
+            (
+                distribution_request_rows.unsqueeze(1) * candidates
+                + torch.arange(candidates, device=device)
+            ).reshape(-1)
+            if needs_distributions
+            else None
+        )
+
+        def repeated(values, dtype):
+            if not needs_distributions:
+                return None
+            return torch.tensor(values, dtype=dtype, device=device).repeat_interleave(
+                candidates
+            )
+
+        top_k, top_p, min_p = _build_filters(
+            configs,
+            random_rows,
+            distribution_requests,
+            candidates,
+            device,
+        )
+        return cls(
+            samplers=samplers,
+            histories=histories,
+            repeated_temperatures=repeated(
+                [
+                    configs[row].temperature if random_rows[row] else 1.0
+                    for row in distribution_requests
+                ],
+                torch.float32,
+            ),
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+            distribution_requests=distribution_requests,
+            distribution_offsets=distribution_offsets,
+            distribution_flat_rows=distribution_flat_rows,
+            frequency_penalties=(
+                torch.tensor(
+                    [sampler.frequency_penalty for sampler in samplers],
+                    dtype=torch.float32,
+                    device=device,
+                )
+                if has_frequency_penalties
+                else None
+            ),
+            random_rows=random_rows,
+            all_greedy=not any(random_rows),
+            has_penalties=has_penalties,
+            return_logprobs=[config.return_logprobs for config in configs],
+            eos_token_ids=[config.eos_token_id for config in configs],
+            generators=[
+                sampler._generator_for(device) if random_rows[index] else None
+                for index, sampler in enumerate(samplers)
+            ],
+        )
 
 
 class Sampler(object):
@@ -35,32 +235,6 @@ class Sampler(object):
         self.repetition_penalty = self.sampling_config.repetition_penalty
         self.frequency_penalty = self.sampling_config.frequency_penalty
         self.initial_input_length = input_encodings.shape[-1]
-        self.sampler_preprocessors = []
-        if sampling_config.top_k != 0:
-            self.sampler_preprocessors.append(
-                partial(Sampler._apply_top_k, top_k=sampling_config.top_k)
-            )
-        if sampling_config.top_p < 1.0:
-            self.sampler_preprocessors.append(
-                partial(Sampler._apply_tok_p, top_p=sampling_config.top_p)
-            )
-        if sampling_config.min_p > 0:
-            self.sampler_preprocessors.append(
-                partial(Sampler._apply_min_p, min_p=sampling_config.min_p)
-            )
-
-        self.do_sampler_preprocessors = False
-        if len(self.sampler_preprocessors) > 0:
-            self.do_sampler_preprocessors = True
-
-        # Pre-decide greedy fast path (direct argmax, no preprocessing).
-        self._greedy_fast_path = (
-            sampling_config.sampling_mode == SamplingMode.GREEDY_SEARCH
-            and self.repetition_penalty == 1.0
-            and self.frequency_penalty == 0.0
-            and not getattr(sampling_config, "return_probs", False)
-            and not getattr(sampling_config, "return_logprobs", False)
-        )
 
     def _generator_for(self, device: torch.device) -> Optional[torch.Generator]:
         if self._sampling_seed is None:
@@ -77,230 +251,355 @@ class Sampler(object):
         if self._sampling_seed == other._sampling_seed:
             self._generators = other._generators
 
-    # Top-k, Top-p, Min-p samplers adapted from Huggingface's transformers library
-    # https://github.com/huggingface/transformers/blob/v4.44.0/src/transformers/generation/logits_process.py
     @staticmethod
-    def _apply_top_k(logits: torch.Tensor, top_k: torch.Tensor) -> torch.Tensor:
-        top_k = min(top_k, logits.size(-1))  # Safety check
-        # Remove all tokens with a probability less than the last token of the top-k
-        indices_to_remove = logits < torch.topk(logits, top_k)[0][..., -1, None]
-        logits_processed = logits.masked_fill(
-            indices_to_remove, torch.finfo(logits.dtype).min
-        )
-        return logits_processed
-
-    @staticmethod
-    def _apply_tok_p(logits: torch.Tensor, top_p: torch.Tensor) -> torch.Tensor:
-        sorted_logits, sorted_indices = torch.sort(logits, descending=False)
-        cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
-
-        # Remove tokens with cumulative top_p above the threshold (token with 0 are kept)
-        sorted_indices_to_remove = cumulative_probs <= (1 - top_p)
-        # Keep at least min_tokens_to_keep
-        sorted_indices_to_remove[..., -1:] = 0
-
-        # scatter sorted tensors to original indexing
-        indices_to_remove = sorted_indices_to_remove.scatter(
-            1, sorted_indices, sorted_indices_to_remove
-        )
-        logits_processed = logits.masked_fill(
-            indices_to_remove, torch.finfo(logits.dtype).min
-        )
-        return logits_processed
-
-    @staticmethod
-    def _apply_min_p(logits: torch.Tensor, min_p: torch.Tensor) -> torch.Tensor:
-
-        # Convert logits to probabilities
-        probs = torch.softmax(logits, dim=-1)
-        # Get the probability of the top token for each sequence in the batch
-        top_probs, _ = probs.max(dim=-1, keepdim=True)
-        # Calculate the actual min_p threshold by scaling min_p with the top token's probability
-        scaled_min_p = min_p * top_probs
-        # Create a mask for tokens that have a probability less than the scaled min_p
-        tokens_to_remove = probs < scaled_min_p
-
-        sorted_indices = torch.argsort(logits, descending=True, dim=-1)
-        sorted_indices_to_remove = torch.gather(
-            tokens_to_remove, dim=-1, index=sorted_indices
-        )
-        # Keep at least min_tokens_to_keep
-        sorted_indices_to_remove[..., :1] = False
-
-        indices_to_remove = sorted_indices_to_remove.scatter(
-            -1, sorted_indices, sorted_indices_to_remove
-        )
-        logits_processed = logits.masked_fill(
-            indices_to_remove, torch.finfo(logits.dtype).min
-        )
-        return logits_processed
-
-    def apply_repetition_penalty(
-        self, logits: torch.Tensor, input_encodings: torch.Tensor
+    def _apply_repetition_penalty(
+        logits: torch.Tensor,
+        rows: torch.Tensor,
+        tokens: torch.Tensor,
+        penalties: torch.Tensor,
     ) -> torch.Tensor:
-        """Multiplicative penalty on tokens already in prompt+output (vLLM/HF convention).
-
-        penalty > 1.0 discourages repeated tokens; penalty < 1.0 encourages them.
-        Positive logits are divided by the penalty; negative logits are multiplied.
-        """
-        logit = torch.gather(logits, 1, input_encodings)
-        logit = torch.where(
-            logit > 0, logit / self.repetition_penalty, logit * self.repetition_penalty
+        selected = logits[rows, tokens]
+        logits[rows, tokens] = torch.where(
+            selected > 0,
+            selected / penalties,
+            selected * penalties,
         )
-        logits_processed = logits.scatter(1, input_encodings, logit)
-        return logits_processed
-
-    def apply_frequency_penalty(
-        self, logits: torch.Tensor, input_encodings: torch.Tensor
-    ) -> torch.Tensor:
-        """Additive penalty proportional to token frequency in generated output only (OpenAI/vLLM convention).
-
-        penalty > 0 discourages frequent tokens; penalty < 0 encourages them.
-        Formula: logits[token] -= frequency_penalty * count(token in output)
-        """
-        output_tokens = input_encodings[:, self.initial_input_length :]
-        if output_tokens.shape[-1] == 0:
-            return logits
-        bin_counts = torch.zeros_like(logits)
-        bin_counts.scatter_add_(
-            1, output_tokens, torch.ones_like(output_tokens, dtype=logits.dtype)
-        )
-        logits = logits - self.frequency_penalty * bin_counts
         return logits
 
-    def set_min_new_tokens(self, logits: torch.Tensor, input_encodings) -> torch.Tensor:
-        """
-        enforcing a min-length of new tokens by setting EOS (End-Of-Sequence) token probability to 0.
-        Args:
-            logits: Model's output logits
-            input_encodings: Encoded input representations.
-        Returns:
-            logits: Processed logits with EOS token probability set to 0
-        """
-        eos_token_id = self.sampling_config.eos_token_id
-        vocab_tensor = torch.arange(logits.shape[-1], device=logits.device)
-        eos_token_mask = torch.isin(vocab_tensor, eos_token_id)
-        scores_processed = logits.clone()
-        if input_encodings.shape[-1] < (
-            self.initial_input_length + self.sampling_config.min_new_tokens
-        ):
-            scores_processed = torch.where(eos_token_mask, -math.inf, logits)
-        return scores_processed
-
-    def min_new_tokens_pending(self, input_encodings: torch.Tensor) -> bool:
-        return input_encodings.shape[-1] < (
-            self.initial_input_length + self.sampling_config.min_new_tokens
+    @staticmethod
+    def _apply_frequency_penalty(
+        logits: torch.Tensor,
+        flat_ids: torch.Tensor,
+        frequency_penalties: torch.Tensor,
+        candidates: int,
+    ) -> torch.Tensor:
+        vocab_size = logits.shape[-1]
+        unique_ids, counts = torch.unique(flat_ids, return_counts=True)
+        rows = torch.div(unique_ids, vocab_size, rounding_mode="floor")
+        tokens = unique_ids.remainder(vocab_size)
+        request_rows = torch.div(rows, candidates, rounding_mode="floor")
+        logits[rows, tokens] -= frequency_penalties[request_rows] * counts.to(
+            logits.dtype
         )
+        return logits
 
     @staticmethod
-    def sample_batch(
-        samplers: Sequence["Sampler"],
-        input_encodings: Sequence[torch.Tensor],
-        logits: Union[torch.Tensor, Sequence[torch.Tensor]],
-    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        """Run the homogeneous greedy fast path for a request batch."""
-        if not all(sampler._greedy_fast_path for sampler in samplers):
-            return None
-
-        batched_logits = (
-            logits if isinstance(logits, torch.Tensor) else torch.cat(logits, dim=0)
-        )
-        rows_to_mask = [
-            index
-            for index, (sampler, inputs) in enumerate(zip(samplers, input_encodings))
-            if sampler.min_new_tokens_pending(inputs)
-        ]
-        if rows_to_mask:
-            batched_logits = batched_logits.clone()
-            for index in rows_to_mask:
-                eos_ids = samplers[index].sampling_config.eos_token_id.to(
-                    batched_logits.device
-                )
-                batched_logits[index, eos_ids] = -torch.inf
-
-        valid_rows = ~torch.isnan(batched_logits).any(dim=-1)
-        next_tokens = torch.argmax(batched_logits, dim=-1)
-        return next_tokens, valid_rows
-
-    def sample(
-        self,
-        input_encodings: torch.Tensor,
+    def _apply_min_tokens(
         logits: torch.Tensor,
-    ) -> SamplerOutput:
-        """
-        Sample the next token from the model's output logits using the configured sampling strategy.
+        rows: torch.Tensor,
+        tokens: torch.Tensor,
+        copy: bool,
+    ) -> torch.Tensor:
+        if copy:
+            logits = logits.clone()
+        logits[rows, tokens] = -math.inf
+        return logits
 
-        Args:
-            input_encodings: Encoded input representations.
-            logits: Model's output logits
+    @staticmethod
+    def _apply_temperature(
+        logits: torch.Tensor,
+        temperatures: torch.Tensor,
+    ) -> torch.Tensor:
+        return logits / temperatures.unsqueeze(1)
 
-        Returns:
-            SamplerOutput object with the sampled token, probabilities, and log probabilities
-        """
+    @staticmethod
+    def _apply_top_k(
+        logits: torch.Tensor,
+        metadata: TopKFilter,
+    ) -> torch.Tensor:
+        vocab_size = logits.shape[-1]
+        if logits.device.type == "cpu":
+            return torch.ops.pace.topk_(logits, metadata.rows, metadata.values)
 
-        PACE_LLM_ASSERT(
-            logits is not None and not torch.isnan(logits).any(),
-            "Invalid logits provided for sampling, something went wrong!",
+        for value, value_rows in metadata.groups:
+            value = min(value, vocab_size)
+            if value >= vocab_size:
+                continue
+            value_logits = logits[value_rows]
+            thresholds = torch.topk(value_logits, value, dim=-1).values[:, -1:]
+            logits[value_rows] = value_logits.masked_fill(
+                value_logits < thresholds,
+                torch.finfo(logits.dtype).min,
+            )
+        return logits
+
+    @staticmethod
+    def _apply_top_p(
+        logits: torch.Tensor,
+        metadata: TopPFilter,
+    ) -> torch.Tensor:
+        row_logits = logits[metadata.rows]
+        sorted_logits, sorted_indices = torch.sort(row_logits, descending=False)
+        cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
+        remove = cumulative_probs <= (1 - metadata.values.unsqueeze(1))
+        remove[:, -1:] = False
+        remove = torch.zeros_like(remove).scatter_(1, sorted_indices, remove)
+        logits[metadata.rows] = row_logits.masked_fill(
+            remove, torch.finfo(logits.dtype).min
         )
+        return logits
 
-        # Greedy fast path: direct argmax, skip softmax/topk/temperature.
-        # Eligibility pre-decided at __init__ (no per-call overhead).
-        if self._greedy_fast_path:
-            if self.sampling_config.min_new_tokens > 0:
-                logits = self.set_min_new_tokens(logits, input_encodings)
-            next_tokens = torch.argmax(logits, dim=-1, keepdim=True)
-            return SamplerOutput(next_tokens, None, None)
+    @staticmethod
+    def _apply_min_p(
+        logits: torch.Tensor,
+        metadata: MinPFilter,
+    ) -> torch.Tensor:
+        row_logits = logits[metadata.rows]
+        probs = torch.softmax(row_logits, dim=-1)
+        thresholds = (
+            metadata.values.unsqueeze(1) * probs.max(dim=-1, keepdim=True).values
+        )
+        remove = probs < thresholds
+        logits[metadata.rows] = row_logits.masked_fill(
+            remove, torch.finfo(logits.dtype).min
+        )
+        return logits
 
-        if self.sampling_config.min_new_tokens > 0:
-            logits = self.set_min_new_tokens(logits, input_encodings)
+    @staticmethod
+    def sample(
+        logits: Union[torch.Tensor, Sequence[torch.Tensor]],
+        batch_config: BatchSamplingConfig,
+    ) -> Tuple[Sequence[SamplerOutput], torch.Tensor]:
+        batch_size = len(batch_config.samplers)
+        if isinstance(logits, torch.Tensor):
+            if logits.shape[0] != batch_size:
+                raise ValueError("logits batch size must match samplers")
+            batched_logits = logits
+        else:
+            if len(logits) != batch_size:
+                raise ValueError("logits and samplers must have equal length")
+            shapes = {tuple(row.shape[1:]) for row in logits}
+            if len(shapes) != 1:
+                raise ValueError("all logits rows must have equal shapes")
+            batched_logits = torch.cat(list(logits))
 
-        # Sampling preprocessors expect 2D [batch, vocab]. Speculative logits
-        # remain flattened until sampling is complete.
-        needs_reshape = logits.dim() == 3
-        if needs_reshape:
-            batch, num_cand, vocab = logits.shape
-            logits = logits.reshape(batch * num_cand, vocab)
-            input_encodings = input_encodings.repeat_interleave(num_cand, dim=0)
-
-        if self.repetition_penalty != 1.0:
-            logits = self.apply_repetition_penalty(logits, input_encodings)
-        if self.frequency_penalty != 0.0:
-            logits = self.apply_frequency_penalty(logits, input_encodings)
-
-        # Apply temperature scaling.
-        if self.sampling_config.temperature != 1.0:
-            logits.div_(self.sampling_config.temperature)
-
-        # Apply top_k, top_p, min_p
-        preprocessed_logits = logits
-        if self.do_sampler_preprocessors:
-            for sampler_preprocessor in self.sampler_preprocessors:
-                preprocessed_logits = sampler_preprocessor(logits=preprocessed_logits)
-
-        # Compute the probabilities.
-        probs = torch.softmax(preprocessed_logits, dim=-1, dtype=torch.float)
-        # Compute the log probabilities.
-        logprobs = torch.log_softmax(preprocessed_logits, dim=-1, dtype=torch.float)
-
-        next_tokens = None
-        if self.sampling_config.sampling_mode == SamplingMode.GREEDY_SEARCH:
-            next_tokens = torch.argmax(probs, dim=-1, keepdim=True)
-        else:  # By default, use random sampling
-            next_tokens = torch.multinomial(
-                probs,
-                num_samples=1,
-                generator=self._generator_for(probs.device),
+        speculative = batched_logits.dim() == 3
+        candidates = batched_logits.shape[1] if speculative else 1
+        vocab_size = batched_logits.shape[-1]
+        # max() propagates NaN, so a row holds a NaN iff its max is NaN. The same
+        # pass yields the greedy tokens unless the logits change below; it is one
+        # read of the logits instead of isnan().any() plus argmax.
+        row_max, row_argmax = batched_logits.reshape(-1, vocab_size).max(dim=-1)
+        valid = ~torch.isnan(row_max).reshape(batch_size, -1).any(dim=-1)
+        logits_changed = not bool(valid.all())
+        if logits_changed:
+            batched_logits = torch.where(
+                valid.reshape(batch_size, *([1] * (batched_logits.dim() - 1))),
+                batched_logits,
+                torch.zeros_like(batched_logits),
             )
 
-        # Make sure the next token is valid.
-        PACE_LLM_ASSERT(
-            next_tokens is not None or torch.isnan(next_tokens).any(),
-            "Invalid next token sampled, something went wrong!",
-        )
+        has_penalties = batch_config.has_penalties
+        needs_distributions = bool(batch_config.distribution_requests)
+        if has_penalties or needs_distributions:
+            batched_logits = batched_logits.to(dtype=torch.float32, copy=True)
 
-        if needs_reshape:
-            probs = probs.reshape(batch, num_cand, vocab)
-            logprobs = logprobs.reshape(batch, num_cand, vocab)
-            next_tokens = next_tokens.reshape(batch, num_cand, 1)
+        flat_logits = batched_logits.reshape(batch_size * candidates, vocab_size)
+        repetition_rows = []
+        repetition_tokens = []
+        repetition_values = []
+        frequency_ids = []
+        eos_rows = []
+        eos_tokens = []
+        for row, (sampler, history, eos_ids) in enumerate(
+            zip(
+                batch_config.samplers,
+                batch_config.histories,
+                batch_config.eos_token_ids,
+            )
+        ):
+            history = history.reshape(-1)
+            history_length = history.numel()
+            uses_history_values = (
+                sampler.repetition_penalty != 1.0 or sampler.frequency_penalty != 0.0
+            )
+            history_values = (
+                history.to(flat_logits.device) if uses_history_values else None
+            )
+            min_token_limit = (
+                sampler.initial_input_length + sampler.sampling_config.min_new_tokens
+            )
+            needs_eos_mask = history_length < min_token_limit
+            invalid_history = bool(
+                uses_history_values
+                and history_length
+                and bool(
+                    (history_values < 0).any() or (history_values >= vocab_size).any()
+                )
+            )
+            invalid_eos = bool(
+                needs_eos_mask
+                and eos_ids.numel()
+                and bool((eos_ids < 0).any() or (eos_ids >= vocab_size).any())
+            )
+            if invalid_history or invalid_eos:
+                valid[row] = False
+                continue
+            masked_eos_ids = (
+                eos_ids.to(flat_logits.device)
+                if needs_eos_mask and eos_ids.numel()
+                else eos_ids
+            )
+            for candidate in range(candidates):
+                flat_row = row * candidates + candidate
+                if sampler.repetition_penalty != 1.0:
+                    repetition_rows.append(
+                        torch.full_like(history_values, flat_row, dtype=torch.long)
+                    )
+                    repetition_tokens.append(history_values)
+                    repetition_values.append(
+                        torch.full(
+                            (history_length,),
+                            sampler.repetition_penalty,
+                            dtype=flat_logits.dtype,
+                            device=flat_logits.device,
+                        )
+                    )
+                if sampler.frequency_penalty != 0.0:
+                    output_tokens = history_values[sampler.initial_input_length :]
+                    if output_tokens.numel():
+                        frequency_ids.append(output_tokens + flat_row * vocab_size)
+                if (
+                    masked_eos_ids.numel()
+                    and history_length + candidate < min_token_limit
+                ):
+                    eos_rows.append(
+                        torch.full(
+                            (masked_eos_ids.numel(),),
+                            flat_row,
+                            dtype=torch.long,
+                            device=flat_logits.device,
+                        )
+                    )
+                    eos_tokens.append(masked_eos_ids)
 
-        return SamplerOutput(next_tokens, probs, logprobs)
+        if repetition_rows:
+            flat_logits = Sampler._apply_repetition_penalty(
+                flat_logits,
+                torch.cat(repetition_rows),
+                torch.cat(repetition_tokens),
+                torch.cat(repetition_values),
+            )
+        if frequency_ids:
+            assert batch_config.frequency_penalties is not None
+            flat_logits = Sampler._apply_frequency_penalty(
+                flat_logits,
+                torch.cat(frequency_ids),
+                batch_config.frequency_penalties,
+                candidates,
+            )
+        if eos_rows:
+            flat_logits = Sampler._apply_min_tokens(
+                flat_logits,
+                torch.cat(eos_rows),
+                torch.cat(eos_tokens),
+                copy=not has_penalties and not needs_distributions,
+            )
+
+        if logits_changed or repetition_rows or frequency_ids or eos_rows:
+            row_argmax = flat_logits.max(dim=-1).indices
+        greedy_tokens = row_argmax.unsqueeze(-1)
+        distribution_requests = batch_config.distribution_requests
+        distribution_offsets = batch_config.distribution_offsets
+        if distribution_requests:
+            assert batch_config.distribution_flat_rows is not None
+            assert batch_config.repeated_temperatures is not None
+            distribution_logits = flat_logits[batch_config.distribution_flat_rows]
+            distribution_logits = Sampler._apply_temperature(
+                distribution_logits, batch_config.repeated_temperatures
+            )
+            if batch_config.top_k.enabled:
+                distribution_logits = Sampler._apply_top_k(
+                    distribution_logits,
+                    batch_config.top_k,
+                )
+            if batch_config.top_p.enabled:
+                distribution_logits = Sampler._apply_top_p(
+                    distribution_logits,
+                    batch_config.top_p,
+                )
+            if batch_config.min_p.enabled:
+                distribution_logits = Sampler._apply_min_p(
+                    distribution_logits,
+                    batch_config.min_p,
+                )
+            distribution_probs = torch.softmax(
+                distribution_logits, dim=-1, dtype=torch.float
+            )
+            distribution_logprobs = torch.log_softmax(
+                distribution_logits, dim=-1, dtype=torch.float
+            )
+            distribution_valid = (
+                torch.isfinite(distribution_probs)
+                .reshape(len(distribution_requests), -1)
+                .all(dim=-1)
+            )
+            valid[batch_config.distribution_requests] &= distribution_valid
+        else:
+            distribution_probs = None
+            distribution_logprobs = None
+
+        next_tokens = greedy_tokens.clone()
+        if not batch_config.all_greedy:
+            valid_rows = valid.cpu().tolist()
+            generator_groups = defaultdict(list)
+            for row, (is_random, generator) in enumerate(
+                zip(batch_config.random_rows, batch_config.generators)
+            ):
+                if not is_random or not valid_rows[row]:
+                    continue
+                generator_groups[id(generator)].append(
+                    (row, distribution_offsets[row], generator)
+                )
+            for entries in generator_groups.values():
+                target_rows = torch.tensor(
+                    [
+                        row * candidates + candidate
+                        for row, _, _ in entries
+                        for candidate in range(candidates)
+                    ],
+                    dtype=torch.long,
+                    device=flat_logits.device,
+                )
+                source_rows = torch.tensor(
+                    [
+                        offset * candidates + candidate
+                        for _, offset, _ in entries
+                        for candidate in range(candidates)
+                    ],
+                    dtype=torch.long,
+                    device=flat_logits.device,
+                )
+                next_tokens[target_rows] = torch.multinomial(
+                    distribution_probs[source_rows],
+                    num_samples=1,
+                    generator=entries[0][2],
+                )
+
+        outputs = []
+        for row in range(batch_size):
+            start = row * candidates
+            end = start + candidates
+            token_row = next_tokens[start:end]
+            distribution_offset = distribution_offsets.get(row)
+            if distribution_offset is None:
+                prob_row = None
+                logprob_row = None
+            else:
+                distribution_start = distribution_offset * candidates
+                distribution_end = distribution_start + candidates
+                prob_row = distribution_probs[distribution_start:distribution_end]
+                logprob_row = (
+                    distribution_logprobs[distribution_start:distribution_end]
+                    if batch_config.random_rows[row]
+                    or batch_config.return_logprobs[row]
+                    else None
+                )
+            if speculative:
+                token_row = token_row.reshape(1, candidates, 1)
+                if prob_row is not None:
+                    prob_row = prob_row.reshape(1, candidates, vocab_size)
+                if logprob_row is not None:
+                    logprob_row = logprob_row.reshape(1, candidates, vocab_size)
+            outputs.append(SamplerOutput(token_row, prob_row, logprob_row))
+        return outputs, valid

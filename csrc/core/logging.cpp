@@ -1,5 +1,5 @@
 /******************************************************************************
- * Copyright (c) 2024 Advanced Micro Devices, Inc.
+ * Copyright (c) 2026 Advanced Micro Devices, Inc.
  * All rights reserved.
  * Portions of this file consist of AI-generated content
  ******************************************************************************/
@@ -26,6 +26,8 @@ std::string dtype_to_string(const at::ScalarType& type) {
       return "s32";
     case at::kBFloat16:
       return "bf16";
+    case at::kHalf:
+      return "fp16";
     case at::kFloat:
       return "f32";
     case at::kLong:

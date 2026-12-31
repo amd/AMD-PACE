@@ -19,7 +19,11 @@ from pace.llm.generation import (
     NativeGenerationBackend,
     TerminationReason,
 )
-from pace.llm.speculative import SpeculationOutput, VerificationOutput
+from pace.llm.speculative import (
+    SpeculationOutput,
+    SpeculativeRequestState,
+    VerificationOutput,
+)
 
 
 class FakeTokenizer:
@@ -88,12 +92,24 @@ class FakeModel:
             for position in range(input_ids.shape[1]):
                 token = int(input_ids[batch, position])
                 logits[batch, position, next_by_token.get(token, 2)] = 10
-        return SimpleNamespace(logits=logits)
+        selected_hidden_states = (
+            input_ids.to(torch.float32).unsqueeze(-1).expand(-1, -1, 2)
+            if kwargs.get("selected_hidden_layers") is not None
+            else None
+        )
+        return SimpleNamespace(
+            logits=logits,
+            selected_hidden_states=selected_hidden_states,
+        )
 
 
 class FakeSpeculativeDecoder:
     num_speculative_tokens = 1
+    max_position_embeddings = 32
     supports_mixed_batch = False
+    supports_prefix_cache = True
+    speculates_during_prefill = True
+    target_hidden_layers = None
 
     def __init__(self):
         self.draft_context = FakeCacheContext()
@@ -109,12 +125,76 @@ class FakeSpeculativeDecoder:
     ):
         return self.draft_context
 
+    def create_request_state(self, max_seq_length, kv_cache_type, device):
+        cache = self.create_draft_kv_cache(max_seq_length, kv_cache_type)
+        try:
+            counter = torch.zeros(1, dtype=torch.long, device=device)
+        except Exception:
+            self.remove_draft_context(cache)
+            raise
+        return SpeculativeRequestState(
+            kv_cache_manager=cache,
+            num_computed_tokens=counter,
+        )
+
+    def release_request_state(self, state):
+        self.remove_draft_context(state.kv_cache_manager)
+
+    def prefill_request(
+        self,
+        input_ids,
+        positions,
+        state,
+        target_hidden_states=None,
+    ):
+        pending = self.draft_prefill(
+            input_ids,
+            positions,
+            state.kv_cache_manager,
+            target_hidden_states,
+            state.data,
+            state.num_computed_tokens,
+        )
+        state.num_computed_tokens += input_ids.shape[-1]
+        if pending is not None:
+            state.data = pending
+
+    def speculate_request(
+        self,
+        model_input,
+        state,
+        initial_positions=None,
+    ):
+        return self.speculate(
+            model_input,
+            state.kv_cache_manager,
+            state.num_computed_tokens,
+            initial_positions,
+            state.data,
+        )
+
+    def verify_request(
+        self,
+        sampled_tokens,
+        speculated_input,
+        state,
+        target_hidden_states=None,
+    ):
+        return self.verify(
+            sampled_tokens,
+            speculated_input,
+            state.kv_cache_manager,
+            state.num_computed_tokens,
+            target_hidden_states,
+        )
+
     def speculate(
         self,
         model_input,
         draft_kv_cache,
         draft_num_computed,
         initial_positions=None,
+        request_data=None,
     ):
         draft_num_computed += model_input.shape[-1]
         proposed = torch.full(
@@ -133,14 +213,106 @@ class FakeSpeculativeDecoder:
         speculated_input,
         draft_kv_cache,
         draft_num_computed,
+        target_hidden_states=None,
     ):
         return VerificationOutput(
             accepted_tokens=sampled_tokens[:, :1],
             target_kv_cache_trim=1,
         )
 
+    @staticmethod
+    def draft_prefill(
+        input_ids,
+        positions,
+        draft_kv_cache,
+        target_hidden_states=None,
+        request_data=None,
+        draft_num_computed=None,
+    ):
+        return None
+
     def remove_draft_context(self, context):
         self.released.append(context)
+
+    @staticmethod
+    def commit(state, verification, keep_count):
+        if verification.commit_data is not None:
+            state.data = verification.commit_data[:, :keep_count]
+
+
+class FakePard2Decoder(FakeSpeculativeDecoder):
+    supports_prefix_cache = False
+    speculates_during_prefill = False
+    requires_target_hidden_states = True
+    target_hidden_layers = [-1]
+
+    def __init__(self):
+        super().__init__()
+        self.prefill_hidden = None
+        self.speculation_features = None
+        self.verification_hidden = None
+
+    def draft_prefill(
+        self,
+        input_ids,
+        positions,
+        draft_kv_cache,
+        target_hidden_states=None,
+        request_data=None,
+        draft_num_computed=None,
+    ):
+        self.prefill_hidden = target_hidden_states
+        return target_hidden_states[:, -1:]
+
+    def speculate(
+        self,
+        model_input,
+        draft_kv_cache,
+        draft_num_computed,
+        initial_positions=None,
+        request_data=None,
+    ):
+        self.speculation_features = request_data
+        return super().speculate(
+            model_input,
+            draft_kv_cache,
+            draft_num_computed,
+            initial_positions,
+            request_data,
+        )
+
+    def verify(
+        self,
+        sampled_tokens,
+        speculated_input,
+        draft_kv_cache,
+        draft_num_computed,
+        target_hidden_states=None,
+    ):
+        self.verification_hidden = target_hidden_states
+        result = super().verify(
+            sampled_tokens,
+            speculated_input,
+            draft_kv_cache,
+            draft_num_computed,
+            target_hidden_states,
+        )
+        result.commit_data = target_hidden_states[:, :1]
+        return result
+
+
+class FakePackedPard2Decoder(FakePard2Decoder):
+    supports_mixed_batch = True
+
+    def __init__(self):
+        super().__init__()
+        self.warmed = []
+
+    def prefill_request(self, input_ids, positions, state, target_hidden_states=None):
+        if int(input_ids[0, 0]) == 9:
+            raise RuntimeError("draft pool exhausted")
+        self.warmed.append((input_ids.clone(), target_hidden_states.clone()))
+        super().prefill_request(input_ids, positions, state, target_hidden_states)
 
 
 class TestNativeGenerationBackend(TestCase):
@@ -171,7 +343,7 @@ class TestNativeGenerationBackend(TestCase):
         ):
             NativeGenerationBackend._create_speculative_decoder(
                 spec_config=object(),
-                model_config=SimpleNamespace(),
+                model=SimpleNamespace(config=SimpleNamespace()),
                 dtype=torch.bfloat16,
                 opconfig=None,
                 kv_cache_type=KVCacheType.DYNAMIC,
@@ -390,7 +562,7 @@ class TestNativeGenerationBackend(TestCase):
             ]
         )
 
-        proposals = backend._sample_batch(
+        proposals = backend._sample_requests(
             states,
             [torch.ones(1, 8), torch.full((1, 8), torch.nan)],
             [GenerationStatus.DECODING_IN_PROGRESS] * 2,
@@ -402,6 +574,114 @@ class TestNativeGenerationBackend(TestCase):
             GenerationStatus.DECODING_IN_PROGRESS,
         )
         self.assertEqual(proposals["1"].status, GenerationStatus.ERROR)
+
+    def test_greedy_penalties_stay_on_batched_sampling_path(self):
+        backend = self._backend()
+        states = backend.create_requests(
+            [
+                GenerationRequest(
+                    request_id="repetition",
+                    input_ids=torch.tensor([[1, 2]]),
+                    sampling_config=SamplingConfig(
+                        max_new_tokens=2,
+                        do_sample=False,
+                        repetition_penalty=1.5,
+                    ),
+                ),
+                GenerationRequest(
+                    request_id="frequency",
+                    input_ids=torch.tensor([[1, 3, 3]]),
+                    sampling_config=SamplingConfig(
+                        max_new_tokens=2,
+                        do_sample=False,
+                        frequency_penalty=0.5,
+                    ),
+                ),
+            ]
+        )
+        backend._sample_proposal = Mock(
+            side_effect=AssertionError("per-request sampling must not run")
+        )
+
+        proposals = backend._sample_requests(
+            states,
+            torch.tensor(
+                [
+                    [0.0, 1.0, 4.0, 3.0, 2.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 2.0, 5.0, 4.8, 0.0, 0.0, 0.0],
+                ]
+            ),
+            [GenerationStatus.DECODING_IN_PROGRESS] * 2,
+            [2, 3],
+        )
+
+        backend._sample_proposal.assert_not_called()
+        self.assertEqual(set(proposals), {"repetition", "frequency"})
+
+    def test_sampling_failure_isolated_to_its_compatibility_group(self):
+        backend = self._backend()
+        states = backend.create_requests(
+            [
+                GenerationRequest(
+                    request_id="invalid",
+                    input_ids=torch.tensor([[1]]),
+                    sampling_config=SamplingConfig(
+                        max_new_tokens=2,
+                        min_new_tokens=1,
+                        eos_token_id=[99],
+                    ),
+                ),
+                GenerationRequest(
+                    request_id="valid",
+                    input_ids=torch.tensor([[1]]),
+                    sampling_config=SamplingConfig(
+                        max_new_tokens=2,
+                        eos_token_id=[2],
+                    ),
+                ),
+            ]
+        )
+
+        proposals = backend._sample_requests(
+            states,
+            torch.ones(2, 8),
+            [GenerationStatus.DECODING_IN_PROGRESS] * 2,
+            [1, 1],
+        )
+
+        self.assertEqual(proposals["invalid"].status, GenerationStatus.ERROR)
+        self.assertEqual(
+            proposals["valid"].status,
+            GenerationStatus.DECODING_IN_PROGRESS,
+        )
+
+    def test_retained_distributions_own_their_storage(self):
+        backend = self._backend()
+        states = backend.create_requests(
+            [
+                GenerationRequest(
+                    request_id=str(index),
+                    input_ids=torch.tensor([[1]]),
+                    sampling_config=SamplingConfig(
+                        max_new_tokens=2,
+                        return_probs=True,
+                        return_logprobs=True,
+                    ),
+                )
+                for index in range(2)
+            ]
+        )
+
+        proposals = backend._sample_requests(
+            states,
+            torch.ones(2, 8),
+            [GenerationStatus.DECODING_IN_PROGRESS] * 2,
+            [1, 1],
+        )
+
+        for proposal in proposals.values():
+            self.assertIsNone(proposal.probs._base)
+            self.assertIsNone(proposal.logprobs._base)
 
     def test_left_padded_pooled_prefill_is_packed_once(self):
         cache_backend = FakePackedCacheBackend()
@@ -457,6 +737,32 @@ class TestNativeGenerationBackend(TestCase):
         )
 
         cache_backend.evict_prefix_blocks.assert_called_once_with(3)
+
+    def test_prefix_cache_allowed_without_speculation(self):
+        cache_backend = FakeCacheBackend()
+        cache_backend.prefix_cache_enabled = True
+        backend = self._backend(cache_backend=cache_backend)
+        self.assertTrue(backend._prefix_cache_allowed())
+
+    def test_prefix_cache_allowed_for_independent_pard(self):
+        cache_backend = FakeCacheBackend()
+        cache_backend.prefix_cache_enabled = True
+        decoder = Mock(supports_prefix_cache=True)
+        backend = self._backend(
+            cache_backend=cache_backend,
+            spec_decoder=decoder,
+        )
+        self.assertTrue(backend._prefix_cache_allowed())
+
+    def test_prefix_cache_disabled_for_dependent_pard2(self):
+        cache_backend = FakeCacheBackend()
+        cache_backend.prefix_cache_enabled = True
+        decoder = Mock(supports_prefix_cache=False)
+        backend = self._backend(
+            cache_backend=cache_backend,
+            spec_decoder=decoder,
+        )
+        self.assertFalse(backend._prefix_cache_allowed())
 
     def test_prefix_hit_advances_chunk_cursor(self):
         cache_backend = FakeCacheBackend()
@@ -620,9 +926,7 @@ class TestNativeGenerationBackend(TestCase):
 
     def test_partial_draft_allocation_is_released(self):
         cache_backend = FakeCacheBackend()
-        draft_context = object()
-        decoder = Mock(num_speculative_tokens=2)
-        decoder.create_draft_kv_cache.return_value = draft_context
+        decoder = FakeSpeculativeDecoder()
         backend = self._backend(
             cache_backend=cache_backend,
             spec_decoder=decoder,
@@ -643,12 +947,12 @@ class TestNativeGenerationBackend(TestCase):
                 )
             )
 
-        decoder.remove_draft_context.assert_called_once_with(draft_context)
+        self.assertEqual(decoder.released, [decoder.draft_context])
         self.assertEqual(len(cache_backend.released), 1)
 
     def test_batched_speculation_allocates_one_draft_sequence_per_request(self):
         decoder = Mock(num_speculative_tokens=2)
-        decoder.create_draft_kv_cache.side_effect = [object(), object()]
+        decoder.create_request_state.side_effect = [object(), object()]
         backend = self._backend(
             cache_backend=FakePackedCacheBackend(),
             kv_cache_type=KVCacheType.SLAB_POOL,
@@ -666,7 +970,7 @@ class TestNativeGenerationBackend(TestCase):
             ]
         )
 
-        self.assertEqual(decoder.create_draft_kv_cache.call_count, 2)
+        self.assertEqual(decoder.create_request_state.call_count, 2)
         decoder.prepare_draft_batch.assert_called_once_with(
             3,
             KVCacheType.SLAB_POOL,
@@ -690,6 +994,132 @@ class TestNativeGenerationBackend(TestCase):
         self.assertEqual(len(cache_backend.released), 1)
         self.assertEqual(decoder.released, [decoder.draft_context])
         self.assertIsNotNone(output.speculative_stats)
+
+    def test_speculation_falls_back_without_context_headroom(self):
+        backend = self._backend(spec_decoder=FakeSpeculativeDecoder())
+        state = backend.create_request(
+            GenerationRequest(
+                request_id="request",
+                input_ids=torch.tensor([[1]]),
+                sampling_config=SamplingConfig(max_new_tokens=4),
+            )
+        )
+        state.num_computed_tokens = backend.model_config.max_position_embeddings - 1
+        self.assertFalse(backend._can_speculate(state))
+
+    def _packed_pard2_prefill(self, prompts):
+        decoder = FakePackedPard2Decoder()
+        backend = self._backend(
+            cache_backend=FakePackedCacheBackend(),
+            kv_cache_type=KVCacheType.SLAB_POOL,
+            spec_decoder=decoder,
+        )
+        states = backend.create_requests(
+            [
+                GenerationRequest(
+                    request_id=str(index),
+                    input_ids=torch.tensor([prompt]),
+                    sampling_config=SamplingConfig(max_new_tokens=2),
+                )
+                for index, prompt in enumerate(prompts)
+            ]
+        )
+        chunks = {state.request_id: (0, len(prompts[0])) for state in states}
+        return decoder, backend._run_packed(states, [], chunks)
+
+    def test_packed_pard2_prefill_gives_each_request_its_own_hidden_states(self):
+        decoder, proposals = self._packed_pard2_prefill([[1, 2], [4, 5]])
+
+        self.assertEqual(len(proposals), 2)
+        self.assertEqual(len(decoder.warmed), 2)
+        for (input_ids, hidden), prompt in zip(decoder.warmed, ([1, 2], [4, 5])):
+            self.assertEqual(input_ids.tolist(), [prompt])
+            self.assertEqual(hidden[0, :, 0].tolist(), [float(t) for t in prompt])
+
+    def test_packed_pard2_warmup_failure_only_fails_that_request(self):
+        decoder, proposals = self._packed_pard2_prefill([[9, 2], [4, 5]])
+
+        self.assertEqual(proposals["0"].status, GenerationStatus.ERROR)
+        self.assertEqual(proposals["1"].status, GenerationStatus.PREFILL_COMPLETED)
+        self.assertEqual(len(decoder.warmed), 1)
+
+    def test_packed_draft_failure_only_fails_that_request(self):
+        class FailingDraft(FakePackedPard2Decoder):
+            def __init__(self):
+                super().__init__()
+                self.fail_next = False
+
+            def speculate_request(self, model_input, state, initial_positions=None):
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("draft pool exhausted")
+                return super().speculate_request(model_input, state, initial_positions)
+
+        decoder = FailingDraft()
+        backend = self._backend(
+            cache_backend=FakePackedCacheBackend(),
+            kv_cache_type=KVCacheType.SLAB_POOL,
+            spec_decoder=decoder,
+        )
+        states = backend.create_requests(
+            [
+                GenerationRequest(
+                    request_id=str(index),
+                    input_ids=torch.tensor([prompt]),
+                    sampling_config=SamplingConfig(max_new_tokens=4),
+                )
+                for index, prompt in enumerate([[1], [4, 5]])
+            ]
+        )
+        chunks = {
+            "0": (0, 1),
+            "1": (0, 2),
+        }
+        prefill = backend.mixed(states, [], chunk_info=chunks)
+        self.assertNotEqual(prefill.deltas["0"].status, GenerationStatus.ERROR)
+        self.assertNotEqual(prefill.deltas["1"].status, GenerationStatus.ERROR)
+
+        decoder.fail_next = True
+        decode = backend.mixed([], states)
+        self.assertEqual(decode.deltas["0"].status, GenerationStatus.ERROR)
+        self.assertIn("draft pool exhausted", decode.deltas["0"].error)
+        self.assertNotEqual(decode.deltas["1"].status, GenerationStatus.ERROR)
+
+    def test_speculation_stops_at_the_draft_context_limit(self):
+        decoder = FakeSpeculativeDecoder()
+        decoder.max_position_embeddings = 8
+        backend = self._backend(spec_decoder=decoder)
+        state = backend.create_request(
+            GenerationRequest(
+                request_id="request",
+                input_ids=torch.tensor([[1]]),
+                sampling_config=SamplingConfig(max_new_tokens=4),
+            )
+        )
+        state.num_computed_tokens = 6
+        self.assertTrue(backend._can_speculate(state))
+        state.num_computed_tokens = 7
+        self.assertFalse(backend._can_speculate(state))
+        self.assertTrue(backend._can_speculate_prefill(state, 7))
+        self.assertFalse(backend._can_speculate_prefill(state, 8))
+
+    def test_dependent_pard2_features_follow_request_lifecycle(self):
+        decoder = FakePard2Decoder()
+        backend = self._backend(
+            cache_backend=FakeCacheBackend(),
+            model=FakeModel(),
+            spec_decoder=decoder,
+        )
+
+        output = backend.generate(
+            torch.tensor([[1]]),
+            SamplingConfig(max_new_tokens=4),
+        )
+
+        self.assertEqual(output.output_token_ids, torch.tensor([[1, 3, 2]]))
+        self.assertIsNotNone(decoder.prefill_hidden)
+        self.assertIsNotNone(decoder.speculation_features)
+        self.assertIsNotNone(decoder.verification_hidden)
 
     def test_batched_speculation_rejects_non_packing_cache(self):
         cache_backend = FakeCacheBackend()

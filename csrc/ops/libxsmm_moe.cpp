@@ -10,7 +10,8 @@
 #include <torch/library.h>
 
 #include "core/logging.h"
-#include "kernels/moe/moe.h"
+#include "kernels/moe/weight_policy.h"
+#include "kernels/mxfp4/mxfp4.h"
 
 namespace pace {
 
@@ -36,22 +37,14 @@ std::tuple<at::Tensor, at::Tensor> moe_route_softmax(
   return moe_route_softmax(router_logits, topk, true);
 }
 
-void libxsmm_moe_engine(
-    at::Tensor& output,
+// Checks shared by both engine ops: activations, output and routing.
+static void check_moe_engine_inputs(
+    const at::Tensor& output,
     const at::Tensor& hidden_states,
     const at::Tensor& topk_ids,
     const at::Tensor& topk_weights,
-    const c10::optional<at::Tensor>& wt_gate,
-    const at::Tensor& wt_up,
-    const at::Tensor& wt_down,
-    const c10::optional<at::Tensor>& gate_bias,
-    const c10::optional<at::Tensor>& up_bias,
-    const c10::optional<at::Tensor>& down_bias,
     const std::string& activation,
     int64_t num_experts) {
-  PROFILE_PACE_FUNCTION("libxsmm_moe_engine");
-
-  // --- Input validation ---
   TORCH_CHECK(
       hidden_states.dim() == 2,
       "moe_engine: hidden_states must be 2D [num_tokens, hidden_size]");
@@ -100,6 +93,32 @@ void libxsmm_moe_engine(
         "]");
   }
 
+  TORCH_CHECK(
+      activation == "silu" || activation == "gelu" || activation == "relu" ||
+          activation == "gptoss_glu",
+      "moe_engine: unsupported activation '",
+      activation,
+      "', must be silu/gelu/relu/gptoss_glu");
+}
+
+void libxsmm_moe_engine(
+    at::Tensor& output,
+    const at::Tensor& hidden_states,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& wt_gate,
+    const at::Tensor& wt_up,
+    const at::Tensor& wt_down,
+    const c10::optional<at::Tensor>& gate_bias,
+    const c10::optional<at::Tensor>& up_bias,
+    const c10::optional<at::Tensor>& down_bias,
+    const std::string& activation,
+    int64_t num_experts) {
+  PROFILE_PACE_FUNCTION("libxsmm_moe_engine");
+
+  check_moe_engine_inputs(
+      output, hidden_states, topk_ids, topk_weights, activation, num_experts);
+
   // Weights: 6D [E, Nk, Nc, 32, Hk, 2]
   TORCH_CHECK(wt_up.dim() == 6, "moe_engine: wt_up must be 6D");
   TORCH_CHECK(wt_down.dim() == 6, "moe_engine: wt_down must be 6D");
@@ -126,30 +145,124 @@ void libxsmm_moe_engine(
     }
   }
   TORCH_CHECK(
-      activation == "silu" || activation == "gelu" || activation == "relu" ||
-          activation == "gptoss_glu",
-      "moe_engine: unsupported activation '",
-      activation,
-      "', must be silu/gelu/relu/gptoss_glu");
-  TORCH_CHECK(
       activation != "gptoss_glu" || has_value(wt_gate),
       "moe_engine: activation 'gptoss_glu' requires wt_gate to be provided");
 
   // Void in-place op (schema `-> ()`): writes into `output`. See the note on
   // libxsmm_fused_moe re: torch.compile functionalization.
+  kernels::BF16WeightPolicy weights(
+      wt_gate, wt_up, wt_down, gate_bias, up_bias, down_bias);
   kernels::moe_engine_dispatch(
       output,
       hidden_states,
       topk_ids,
       topk_weights,
-      wt_gate,
-      wt_up,
-      wt_down,
-      gate_bias,
-      up_bias,
-      down_bias,
+      weights,
       activation,
       num_experts);
+}
+
+void libxsmm_moe_engine_mxfp4(
+    at::Tensor& output,
+    const at::Tensor& hidden_states,
+    const at::Tensor& topk_ids,
+    const at::Tensor& topk_weights,
+    const c10::optional<at::Tensor>& nib_gate,
+    const c10::optional<at::Tensor>& exp_gate,
+    const at::Tensor& nib_up,
+    const at::Tensor& exp_up,
+    const at::Tensor& nib_down,
+    const at::Tensor& exp_down,
+    const c10::optional<at::Tensor>& gate_bias,
+    const c10::optional<at::Tensor>& up_bias,
+    const c10::optional<at::Tensor>& down_bias,
+    const std::string& activation,
+    int64_t num_experts) {
+  PROFILE_PACE_FUNCTION("libxsmm_moe_engine_mxfp4");
+
+  check_moe_engine_inputs(
+      output, hidden_states, topk_ids, topk_weights, activation, num_experts);
+
+  const auto check_codes =
+      [&](const at::Tensor& n, const at::Tensor& s, const char* what) {
+        TORCH_CHECK(
+            n.scalar_type() == at::kByte && s.scalar_type() == at::kByte &&
+                n.is_contiguous() && s.is_contiguous(),
+            "moe_engine_mxfp4: ",
+            what,
+            " codes must be contiguous uint8");
+        TORCH_CHECK(
+            n.dim() == 5 && n.size(0) == num_experts && n.size(3) == 32 &&
+                n.size(4) % 16 == 0,
+            "moe_engine_mxfp4: ",
+            what,
+            " nibbles must be [num_experts, Nk, Nc, 32, Hk] with Hk % 16 == 0");
+        const auto ns = n.sizes();
+        TORCH_CHECK(
+            s.sizes() == at::IntArrayRef({ns[0], ns[1], ns[2], 2, ns[4]}),
+            "moe_engine_mxfp4: ",
+            what,
+            " scales must be [num_experts, Nk, Nc, 2, Hk]");
+      };
+  check_codes(nib_up, exp_up, "up");
+  check_codes(nib_down, exp_down, "down");
+  if (has_value(nib_gate)) {
+    TORCH_CHECK(
+        has_value(exp_gate),
+        "moe_engine_mxfp4: gate needs both nibble and scale codes");
+    check_codes(nib_gate.value(), exp_gate.value(), "gate");
+    TORCH_CHECK(
+        nib_gate.value().sizes() == nib_up.sizes() &&
+            exp_gate.value().sizes() == exp_up.sizes(),
+        "moe_engine_mxfp4: gate and up codes must have the same shape");
+  }
+  // Each Nc block covers 64 input features (32 rows x 2 VNNI nibbles).
+  TORCH_CHECK(
+      nib_up.size(2) * 64 == hidden_states.size(1),
+      "moe_engine_mxfp4: up input dimension must match hidden_states");
+  TORCH_CHECK(
+      nib_down.size(2) * 64 == nib_up.size(1) * nib_up.size(4),
+      "moe_engine_mxfp4: down input dimension must match up output size");
+  TORCH_CHECK(
+      nib_down.size(1) * nib_down.size(4) == output.size(1),
+      "moe_engine_mxfp4: output hidden dimension must match down output size");
+  TORCH_CHECK(
+      activation != "gptoss_glu" || has_value(nib_gate),
+      "moe_engine_mxfp4: activation 'gptoss_glu' requires gate codes");
+
+  kernels::MXFP4WeightPolicy weights(
+      nib_gate,
+      exp_gate,
+      nib_up,
+      exp_up,
+      nib_down,
+      exp_down,
+      gate_bias,
+      up_bias,
+      down_bias);
+  kernels::moe_engine_dispatch(
+      output,
+      hidden_states,
+      topk_ids,
+      topk_weights,
+      weights,
+      activation,
+      num_experts);
+}
+
+// Call once at load time, after packing.
+void mxfp4_repack_codes_(at::Tensor& nib) {
+  TORCH_CHECK(
+      nib.scalar_type() == at::kByte && nib.is_contiguous() && nib.dim() >= 2 &&
+          nib.size(-2) == 32,
+      "mxfp4_repack_codes_: expected contiguous uint8 [..., 32, Hk]");
+  const long hk = nib.size(-1);
+  TORCH_CHECK(
+      hk > 0 && hk % 16 == 0,
+      "mxfp4_repack_codes_: Hk must be a positive multiple of 16, got ",
+      hk);
+  kernels::mxfp4::repack_codes(
+      nib.data_ptr<uint8_t>(), nib.numel() / (32 * hk), hk);
 }
 
 } // namespace pace
@@ -177,6 +290,25 @@ TORCH_LIBRARY_FRAGMENT(pace, m) {
       "str activation, "
       "int num_experts"
       ") -> ()");
+  m.def(
+      "libxsmm_moe_engine_mxfp4("
+      "Tensor(a!) output, "
+      "Tensor hidden_states, "
+      "Tensor topk_ids, "
+      "Tensor topk_weights, "
+      "Tensor? nib_gate, "
+      "Tensor? exp_gate, "
+      "Tensor nib_up, "
+      "Tensor exp_up, "
+      "Tensor nib_down, "
+      "Tensor exp_down, "
+      "Tensor? gate_bias, "
+      "Tensor? up_bias, "
+      "Tensor? down_bias, "
+      "str activation, "
+      "int num_experts"
+      ") -> ()");
+  m.def("mxfp4_repack_codes_(Tensor(a!) nib) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(pace, CPU, m) {
@@ -186,4 +318,6 @@ TORCH_LIBRARY_IMPL(pace, CPU, m) {
       "moe_route_softmax",
       static_cast<MoeRouteSoftmaxFn>(&pace::moe_route_softmax));
   m.impl("libxsmm_moe_engine", pace::libxsmm_moe_engine);
+  m.impl("libxsmm_moe_engine_mxfp4", pace::libxsmm_moe_engine_mxfp4);
+  m.impl("mxfp4_repack_codes_", pace::mxfp4_repack_codes_);
 }

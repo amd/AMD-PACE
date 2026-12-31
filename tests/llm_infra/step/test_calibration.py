@@ -29,21 +29,35 @@ from transformers import (
     Mistral3Config,
     Mistral3ForConditionalGeneration,
     MistralConfig,
+    MllamaConfig,
+    MllamaForConditionalGeneration,
+    MllamaTextConfig,
+    MllamaVisionConfig,
+    OPTConfig,
+    OPTForCausalLM,
+    Phi3Config,
+    Phi3ForCausalLM,
+    PhiConfig,
+    PhiForCausalLM,
     PixtralVisionConfig,
     PreTrainedTokenizerFast,
     Qwen3Config,
     Qwen3ForCausalLM,
+    XGLMConfig,
+    XGLMForCausalLM,
 )
 
 from pace.llm.step.calibrate import (
     MAX_SHARD_SIZE,
+    _moved,
     calibrate,
+    channel_orders,
     layerwise_saliency,
     permuted_channels,
     save_reordered,
 )
 from pace.llm.step.config import StepCalibrationConfig
-from pace.llm.step.hf_modules import find_gated_mlps
+from pace.llm.step.hf_modules import find_ffn_blocks
 from pace.llm.step.loading import load_model
 from pace.llm.step.saliency import SaliencyAccumulator, channel_order
 from pace.utils.device import gpu_available
@@ -134,7 +148,73 @@ def tiny_decoders():
         "multimodal mistral3": lambda: Mistral3ForConditionalGeneration(
             Mistral3Config(text_config=MistralConfig(**SMALL), vision_config=vision)
         ),
+        "phi3 with a fused gate_up_proj": lambda: Phi3ForCausalLM(
+            Phi3Config(**SMALL, pad_token_id=0)
+        ),
+        "gemma4 as in E2B": gemma4_e2b,
+        "phi2 with biases and no gate": lambda: PhiForCausalLM(
+            PhiConfig(**SMALL, pad_token_id=0)
+        ),
+        "opt with its ffn in the decoder layer": lambda: OPTForCausalLM(
+            OPTConfig(
+                hidden_size=64,
+                ffn_dim=128,
+                num_hidden_layers=4,
+                num_attention_heads=4,
+                vocab_size=VOCAB,
+                max_position_embeddings=128,
+                word_embed_proj_dim=64,
+            )
+        ),
+        "xglm with its ffn in the decoder layer": lambda: XGLMForCausalLM(
+            XGLMConfig(
+                d_model=64,
+                ffn_dim=128,
+                num_layers=4,
+                attention_heads=4,
+                vocab_size=VOCAB,
+                max_position_embeddings=128,
+            )
+        ),
     }
+
+
+def gemma4_e2b():
+    """Per-layer inputs looked up from the tokens, and later layers reusing earlier ones' keys and values through FFNs twice as wide."""
+    return Gemma4ForCausalLM(
+        gemma4_config(
+            hidden_size_per_layer_input=16,
+            vocab_size_per_layer_input=VOCAB,
+            num_kv_shared_layers=2,
+            use_double_wide_mlp=True,
+        )
+    )
+
+
+def mllama():
+    """Llama 3.2 Vision with a cross-attention second layer, which text never runs."""
+    return MllamaForConditionalGeneration(
+        MllamaConfig(
+            text_config=MllamaTextConfig(
+                **SMALL,
+                cross_attention_layers=[1],
+                pad_token_id=0,
+                bos_token_id=2,
+                eos_token_id=1,
+            ),
+            vision_config=MllamaVisionConfig(
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=1,
+                num_global_layers=1,
+                attention_heads=2,
+                image_size=32,
+                patch_size=16,
+                vision_output_dim=64,
+                intermediate_layers_indices=[0],
+            ),
+        )
+    )
 
 
 def token_batches(sizes=(2, 2, 2, 1), length=16):
@@ -238,7 +318,7 @@ class TestSaliency(TestCase):
 
 
 def reorder_in_memory(model, orders):
-    for index, (_, block) in enumerate(find_gated_mlps(model)):
+    for index, (_, block) in enumerate(find_ffn_blocks(model)):
         for name, columns in (
             ("gate_proj", False),
             ("up_proj", False),
@@ -253,8 +333,8 @@ def reorder_in_memory(model, orders):
 def random_orders(model):
     generator = torch.Generator().manual_seed(0)
     return {
-        index: torch.randperm(block.up_proj.out_features, generator=generator)
-        for index, (_, block) in enumerate(find_gated_mlps(model))
+        index: torch.randperm(block.down_proj.in_features, generator=generator)
+        for index, (_, block) in enumerate(find_ffn_blocks(model))
     }
 
 
@@ -300,6 +380,30 @@ class TestSaveReordered(TestCase):
                         ),
                         name,
                     )
+
+    @torch.no_grad()
+    def test_every_ffn_layout_saves_a_checkpoint_that_matches_its_source(self):
+        tokens = token_batches()[0]
+        for family in (
+            "phi3 with a fused gate_up_proj",
+            "phi2 with biases and no gate",
+            "opt with its ffn in the decoder layer",
+            "xglm with its ffn in the decoder layer",
+        ):
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as root:
+                torch.manual_seed(0)
+                model = tiny_decoders()[family]().eval()
+                save_reordered(model, random_orders(model), f"{root}/reordered")
+                reordered = AutoModelForCausalLM.from_pretrained(f"{root}/reordered")
+                self.assertEqual(
+                    reordered.eval()(input_ids=tokens).logits,
+                    model(input_ids=tokens).logits,
+                    atol=1e-5,
+                    rtol=0,
+                )
+                _, block = find_ffn_blocks(model)[0]
+                _, saved = find_ffn_blocks(reordered)[0]
+                self.assertNotEqual(saved.down_proj.weight, block.down_proj.weight)
 
     def test_nothing_is_written_if_a_weight_would_go_out_unpermuted(self):
         with tempfile.TemporaryDirectory() as root:
@@ -372,20 +476,20 @@ class TestLayerwiseSaliency(TestCase):
             )
         self.assertTrue(all(a is b for a, b in zip(model.model.layers, layers)))
 
-    def test_layers_that_share_keys_and_values_are_refused(self):
-        model = Gemma4ForCausalLM(gemma4_config(num_kv_shared_layers=2)).eval()
-        with self.assertRaisesRegex(AssertionError, "reuse keys and values"):
-            layerwise_saliency(model, token_batches(), torch.device("cpu"))
-
-    def test_layer_arguments_that_change_between_batches_are_refused(self):
-        # Per-layer inputs are looked up from the token ids, so every batch gets different ones.
-        model = Gemma4ForCausalLM(
-            gemma4_config(
-                hidden_size_per_layer_input=16, vocab_size_per_layer_input=VOCAB
-            )
-        ).eval()
-        with self.assertRaisesRegex(AssertionError, "change from batch to batch"):
-            layerwise_saliency(model, token_batches(), torch.device("cpu"))
+    @torch.no_grad()
+    def test_layers_that_never_run_on_text_keep_their_channel_order(self):
+        torch.manual_seed(0)
+        model = mllama().eval()
+        batches = token_batches()
+        scores = layerwise_saliency(model, batches, torch.device("cpu"))
+        self.assertEqual(sorted(scores), [0, 2, 3])
+        with SaliencyAccumulator(model) as accumulator:
+            for batch in batches:
+                model(input_ids=batch, use_cache=False)
+            for index in sorted(scores):
+                self.assertEqual(scores[index], accumulator.score(index))
+        orders = channel_orders(find_ffn_blocks(model), scores)
+        self.assertEqual(orders[1], torch.arange(SMALL["intermediate_size"]))
 
 
 @unittest.skipUnless(gpu_available(), "needs a GPU")
@@ -403,15 +507,51 @@ class TestLayerwiseSaliencyOnGPU(TestCase):
             self.assertEqual(got[index], score)
 
     def test_hidden_states_kept_on_the_host_give_the_same_scores(self):
-        torch.manual_seed(0)
-        model = LlamaForCausalLM(LlamaConfig(**SMALL)).eval()
         batches = token_batches()
-        on_device = layerwise_saliency(model, batches, torch.device("cuda"))
-        # No free memory reported, so the hidden states have to wait on the host between layers.
-        with patch("torch.cuda.mem_get_info", return_value=(0, 1 << 40)):
-            on_host = layerwise_saliency(model, batches, torch.device("cuda"))
-        for index, score in on_device.items():
-            self.assertEqual(on_host[index], score)
+        for name, build in (
+            ("llama", lambda: LlamaForCausalLM(LlamaConfig(**SMALL))),
+            ("gemma4 as in E2B", gemma4_e2b),
+        ):
+            with self.subTest(model=name):
+                torch.manual_seed(0)
+                model = build().eval()
+                on_device = layerwise_saliency(model, batches, torch.device("cuda"))
+                # No free memory reported, so the hidden states have to wait on the host between layers.
+                with patch("torch.cuda.mem_get_info", return_value=(0, 1 << 40)):
+                    on_host = layerwise_saliency(model, batches, torch.device("cuda"))
+                for index, score in on_device.items():
+                    self.assertEqual(on_host[index], score)
+
+    def test_shared_keys_and_values_wait_on_the_host_between_replays(self):
+        torch.manual_seed(0)
+        model = gemma4_e2b().eval()
+        shared = []
+
+        def capture(module, args, kwargs):
+            mapping = kwargs["shared_kv_states"]
+            if all(mapping is not seen for seen in shared):
+                shared.append(mapping)
+
+        for layer in model.model.layers:
+            layer.register_forward_pre_hook(capture, with_kwargs=True)
+        batches = token_batches()
+        layerwise_saliency(model, batches, torch.device("cuda"))
+        self.assertEqual(len(shared), len(batches))
+        tensors = [
+            tensor for mapping in shared for pair in mapping.values() for tensor in pair
+        ]
+        self.assertTrue(tensors)
+        self.assertTrue(all(tensor.device.type == "cpu" for tensor in tensors))
+
+    def test_a_tensor_several_layers_receive_is_copied_to_the_host_once(self):
+        mask = torch.zeros(2, 4, device="cuda")
+        copies = {}
+        first = _moved(((mask,), {"attention_mask": mask}), "cpu", copies)
+        second = _moved(((), {"attention_mask": mask}), "cpu", copies)
+        recorded = first[0][0]
+        self.assertEqual(recorded.device.type, "cpu")
+        self.assertIs(first[1]["attention_mask"], recorded)
+        self.assertIs(second[1]["attention_mask"], recorded)
 
     def test_only_one_decoder_layer_is_on_the_gpu_at_a_time(self):
         torch.manual_seed(0)
@@ -444,21 +584,43 @@ class TestLayerwiseSaliencyOnGPU(TestCase):
 @suppress_logging_cls()
 class TestCalibrate(TestCase):
 
-    def test_a_model_without_gated_blocks_is_rejected_before_loading_data(self):
+    def _patched(self, **patches):
+        """`calibrate` with the device, tokenizer and config checks patched out, and `patches` on top."""
+        return patch.multiple(
+            "pace.llm.step.calibrate",
+            **{
+                "require_gpu": DEFAULT,
+                "use_expandable_segments": DEFAULT,
+                "load_tokenizer": DEFAULT,
+                "check_tokenizer": DEFAULT,
+                "supported_config": DEFAULT,
+                **patches,
+            },
+        )
+
+    def test_a_model_without_ffn_blocks_is_rejected_before_loading_data(self):
         config = StepCalibrationConfig(
             model_name_or_path="m", output_dir="o", device="cuda:0"
         )
-        with patch.multiple(
-            "pace.llm.step.calibrate",
-            require_gpu=DEFAULT,
-            AutoTokenizer=DEFAULT,
-            AutoConfig=DEFAULT,
+        with self._patched(
             load_model=Mock(return_value=nn.Sequential(nn.Linear(4, 4))),
             CalibrationDataset=DEFAULT,
         ) as patched:
-            with self.assertRaisesRegex(AssertionError, "no dense gate/up/down FFN"):
+            with self.assertRaisesRegex(AssertionError, "no dense FFN"):
                 calibrate(config)
         patched["CalibrationDataset"].assert_not_called()
+
+    def test_a_dtype_the_model_overflows_is_refused_before_its_weights_load(self):
+        config = StepCalibrationConfig(
+            model_name_or_path="m", output_dir="o", device="cuda:0"
+        )
+        gemma3 = Gemma3TextConfig(**SMALL, head_dim=16, dtype=torch.float16)
+        with self._patched(
+            supported_config=Mock(return_value=gemma3), load_model=DEFAULT
+        ) as patched:
+            with self.assertRaisesRegex(AssertionError, "overflows float16"):
+                calibrate(config)
+        patched["load_model"].assert_not_called()
 
     def test_a_failed_calibration_writes_nothing(self):
         directory = tempfile.mkdtemp()
@@ -471,11 +633,7 @@ class TestCalibrate(TestCase):
             size=Mock(return_value=4),
             get_batch=Mock(return_value={"input_ids": torch.zeros(4, 8).long()}),
         )
-        with patch.multiple(
-            "pace.llm.step.calibrate",
-            require_gpu=DEFAULT,
-            AutoTokenizer=DEFAULT,
-            AutoConfig=DEFAULT,
+        with self._patched(
             load_model=Mock(return_value=TinyModel()),
             CalibrationDataset=Mock(return_value=dataset),
             layerwise_saliency=Mock(side_effect=RuntimeError("out of memory")),

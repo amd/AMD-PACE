@@ -56,8 +56,8 @@ at::Tensor mlp_mlp_fusion(
       "pace::mlp_mlp_fusion only supports 2D tensors for now, got " +
           std::to_string(src_reshaped.dim()) + "D tensor");
   TORCH_CHECK(
-      dtype_supported(output_dtype, {at::kFloat, at::kBFloat16}),
-      "pace::mlp_mlp_fusion only support the dtypes Bfloat16 and Float types for output");
+      dtype_supported(output_dtype, {at::kFloat, at::kBFloat16, at::kHalf}),
+      "pace::mlp_mlp_fusion only support the dtypes Bfloat16, Float and Half types for output");
   if (weights_gateProj.has_value()) {
     TORCH_CHECK(
         nlf == "silu" || nlf == "Silu",

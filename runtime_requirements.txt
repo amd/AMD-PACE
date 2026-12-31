@@ -17,6 +17,7 @@ fastapi==0.138.2
 uvicorn==0.49.0
 uvloop==0.22.1
 pydantic>=2.13.4
+partial-json-parser>=0.2.1.1
 aiohttp>=3.14.1
 requests>=2.34.2
 prometheus_client==0.25.0

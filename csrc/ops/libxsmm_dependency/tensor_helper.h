@@ -1,5 +1,5 @@
 /******************************************************************************************************************
- * Modifications Copyright (c) 2025 Advanced Micro Devices, Inc. All rights
+ * Modifications Copyright (c) 2026 Advanced Micro Devices, Inc. All rights
  * reserved. Notified per clause 4(b) of the license.
  ******************************************************************************************************************/
 
@@ -67,12 +67,9 @@ inline at::Tensor wt_tensor_for_fwd(
     } else {
       if (input.dtype() == at::kBFloat16) {
         return wt_tensor_n2v<bfloat16>(Nk, Hk, Nc, Hc, input);
-      }
-      // else if (input.dtype() == at::kBFloat8) {
-      //   return wt_tensor_n2v<bfloat8>(Nk, Hk, Nc, Hc, input);
-      // }
-
-      else {
+      } else if (input.dtype() == at::kHalf) {
+        return wt_tensor_n2v<half>(Nk, Hk, Nc, Hc, input);
+      } else {
         TPP_ASSERT(false, "Unsupported datatype!");
       }
     }

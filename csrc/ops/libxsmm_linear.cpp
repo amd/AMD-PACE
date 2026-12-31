@@ -28,10 +28,10 @@ void _validate_inputs(
       weight.scalar_type(),
       ".");
   TORCH_CHECK(
-      dtype_supported(input.scalar_type(), {at::kBFloat16}),
+      dtype_supported(input.scalar_type(), {at::kBFloat16, at::kHalf}),
       "pace::",
       op_name,
-      " only supports bfloat16 types.");
+      " only supports bfloat16 and float16 types.");
   TORCH_CHECK(
       input.dim() == expected_input_dim,
       "pace::",
@@ -91,6 +91,36 @@ void _validate_inputs(
   }
 }
 
+// Dispatch libxsmmlinear_kernel on scalar type T + activation string.
+template <typename T>
+void _libxsmmlinear_dispatch_act(
+    at::Tensor& input,
+    at::Tensor& multiplier_tensor,
+    at::Tensor& weight,
+    at::Tensor& bias_opt,
+    at::Tensor& output,
+    const std::string& activation) {
+  using namespace pace::kernels;
+  if (activation == "libxsmmlinear_relu") {
+    libxsmmlinear_kernel<ReLUFwdTPP<T>>(
+        input, multiplier_tensor, weight, bias_opt, output);
+  } else if (activation == "libxsmmlinear_gelu") {
+    libxsmmlinear_kernel<GeluFwdTPP<T>>(
+        input, multiplier_tensor, weight, bias_opt, output);
+  } else if (activation == "libxsmmlinear_silu") {
+    libxsmmlinear_kernel<SiLUFwdTPP<T>>(
+        input, multiplier_tensor, weight, bias_opt, output);
+  } else if (activation == "libxsmmlinear_mul") {
+    libxsmmlinear_kernel<MulTPP<T, T>>(
+        input, multiplier_tensor, weight, bias_opt, output);
+  } else if (activation == "libxsmmlinear_plain") {
+    libxsmmlinear_kernel<NoOpActivationT<T>>(
+        input, multiplier_tensor, weight, bias_opt, output);
+  } else {
+    TORCH_CHECK(false, "Unsupported activation type: ", activation);
+  }
+}
+
 // Helper function for linear kernel (with and without activation)
 at::Tensor _libxsmmlinear(
     at::Tensor& input,
@@ -113,23 +143,12 @@ at::Tensor _libxsmmlinear(
     sizes[sizes.size() - 1] = wt_sizes[0] * wt_sizes[3];
     output = input.new_empty(sizes);
 
-    if (activation == "libxsmmlinear_relu") {
-      pace::kernels::libxsmmlinear_kernel<pace::kernels::ReLUActivation>(
-          input, multiplier_tensor, weight, bias_opt, output);
-    } else if (activation == "libxsmmlinear_gelu") {
-      pace::kernels::libxsmmlinear_kernel<pace::kernels::GeluActivation>(
-          input, multiplier_tensor, weight, bias_opt, output);
-    } else if (activation == "libxsmmlinear_silu") {
-      pace::kernels::libxsmmlinear_kernel<pace::kernels::SiLUActivation>(
-          input, multiplier_tensor, weight, bias_opt, output);
-    } else if (activation == "libxsmmlinear_mul") {
-      pace::kernels::libxsmmlinear_kernel<pace::kernels::MulActivation>(
-          input, multiplier_tensor, weight, bias_opt, output);
-    } else if (activation == "libxsmmlinear_plain") {
-      pace::kernels::libxsmmlinear_kernel<pace::kernels::NoOpActivation>(
-          input, multiplier_tensor, weight, bias_opt, output);
+    if (input.scalar_type() == at::kBFloat16) {
+      _libxsmmlinear_dispatch_act<at::BFloat16>(
+          input, multiplier_tensor, weight, bias_opt, output, activation);
     } else {
-      TORCH_CHECK(false, "Unsupported activation type: ", activation);
+      _libxsmmlinear_dispatch_act<at::Half>(
+          input, multiplier_tensor, weight, bias_opt, output, activation);
     }
   } else {
     // Fallback for non-5D weight
@@ -229,9 +248,9 @@ at::Tensor libxsmm_fused_mlp(
   PROFILE_PACE_FUNCTION("libxsmm_fused_mlp");
   static const std::string op = "pace::libxsmm_fused_mlp";
   TORCH_CHECK(
-      dtype_supported(input.scalar_type(), {at::kBFloat16}),
+      dtype_supported(input.scalar_type(), {at::kBFloat16, at::kHalf}),
       op,
-      " only supports bfloat16, got ",
+      " only supports bfloat16 and float16, got ",
       input.scalar_type(),
       ".");
   TORCH_CHECK(
@@ -301,11 +320,13 @@ at::Tensor libxsmm_fused_mlp(
                            int64_t expected_size) {
     if (b.has_value() && b.value().numel() > 0 && b.value().dim() > 0) {
       TORCH_CHECK(
-          b.value().scalar_type() == at::kBFloat16,
+          b.value().scalar_type() == input.scalar_type(),
           op,
           " expected ",
           name,
-          " to be bfloat16, got ",
+          " dtype to match input (",
+          input.scalar_type(),
+          "), got ",
           b.value().scalar_type(),
           ".");
       TORCH_CHECK(

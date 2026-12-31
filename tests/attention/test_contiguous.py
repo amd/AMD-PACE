@@ -43,7 +43,7 @@ class TestContiguousAttention(TestCase):
 
     @given(
         backend=st.sampled_from(
-            [AttentionBackendType.JIT, AttentionBackendType.NATIVE]
+            [AttentionBackendType.ONEDNN, AttentionBackendType.NATIVE]
         ),
     )
     def test_mha(self, backend):
@@ -63,7 +63,7 @@ class TestContiguousAttention(TestCase):
 
     @given(
         backend=st.sampled_from(
-            [AttentionBackendType.JIT, AttentionBackendType.NATIVE]
+            [AttentionBackendType.ONEDNN, AttentionBackendType.NATIVE]
         ),
     )
     def test_gqa(self, backend):
@@ -83,7 +83,7 @@ class TestContiguousAttention(TestCase):
 
     @given(
         backend=st.sampled_from(
-            [AttentionBackendType.JIT, AttentionBackendType.NATIVE]
+            [AttentionBackendType.ONEDNN, AttentionBackendType.NATIVE]
         ),
     )
     def test_mha_correctness(self, backend):
@@ -112,7 +112,7 @@ class TestContiguousAttention(TestCase):
 
     @given(
         backend=st.sampled_from(
-            [AttentionBackendType.JIT, AttentionBackendType.NATIVE]
+            [AttentionBackendType.ONEDNN, AttentionBackendType.NATIVE]
         ),
     )
     def test_gqa_correctness(self, backend):
@@ -145,7 +145,7 @@ class TestContiguousAttention(TestCase):
 
     def test_list_kv_cache(self):
         """Test attention with list of kv_caches (per-sequence, serving mode)."""
-        opconfig = _make_opconfig(AttentionBackendType.JIT)
+        opconfig = _make_opconfig(AttentionBackendType.ONEDNN)
         attn = Attention(num_heads=4, num_kv_heads=4, head_dim=16, opconfig=opconfig)
 
         batch, seq, head, dim = 3, 2, 4, 16
@@ -616,3 +616,81 @@ class TestEncoderMaskDevice(TestCase):
             )
 
         self.assertEqual(len(_encoder_masks), _ENCODER_MASK_CACHE_ENTRIES)
+
+
+class TestBrgemmPrefillDispatch(TestCase):
+    """BMC/contiguous dispatch must admit FP16 tiled prefill on AVX512_FP16."""
+
+    @staticmethod
+    def _qkv(dtype, q_len=512, n_q=8, n_kv=2, head_dim=64):
+        q = torch.randn(1, n_q, q_len, head_dim, dtype=dtype)
+        k = torch.randn(1, n_kv, q_len, head_dim, dtype=dtype)
+        return q, k
+
+    def test_bf16_long_prompt_uses_tiled_prefill(self):
+        from pace.llm.attention.contiguous.backend import _can_use_brgemm_prefill
+
+        q, k = self._qkv(torch.bfloat16)
+        self.assertTrue(_can_use_brgemm_prefill(q, k, sinks=None, sliding_window=0))
+
+    def test_fp16_long_prompt_uses_tiled_prefill_when_avx512fp16(self):
+        from unittest.mock import patch
+
+        import pace  # noqa: F401
+        from pace.llm.attention.contiguous.backend import _can_use_brgemm_prefill
+
+        q, k = self._qkv(torch.float16)
+        with patch("torch.ops.pace.cpu_has_avx512fp16", return_value=True):
+            self.assertTrue(_can_use_brgemm_prefill(q, k, sinks=None, sliding_window=0))
+
+    def test_fp16_falls_back_without_avx512fp16(self):
+        from unittest.mock import patch
+
+        import pace  # noqa: F401
+        from pace.llm.attention.contiguous.backend import _can_use_brgemm_prefill
+
+        q, k = self._qkv(torch.float16)
+        with patch("torch.ops.pace.cpu_has_avx512fp16", return_value=False):
+            self.assertFalse(
+                _can_use_brgemm_prefill(q, k, sinks=None, sliding_window=0)
+            )
+
+    def test_fp16_short_prompt_still_falls_back(self):
+        from unittest.mock import patch
+
+        import pace  # noqa: F401
+        from pace.llm.attention.contiguous.backend import _can_use_brgemm_prefill
+
+        q, k = self._qkv(torch.float16, q_len=256)
+        with patch("torch.ops.pace.cpu_has_avx512fp16", return_value=True):
+            self.assertFalse(
+                _can_use_brgemm_prefill(q, k, sinks=None, sliding_window=0)
+            )
+
+    def test_forward_routes_fp16_prefill_to_pace_op(self):
+        from unittest.mock import patch
+
+        import pace  # noqa: F401
+        from pace.llm.attention.contiguous.backend import ContiguousAttentionBackend
+
+        backend = ContiguousAttentionBackend(
+            num_heads=8,
+            num_kv_heads=2,
+            head_dim=64,
+            attn_backend=AttentionBackendType.NATIVE,
+        )
+        B, S, Hq, Hkv, D = 1, 512, 8, 2, 64
+        Q = torch.randn(B, S, Hq, D, dtype=torch.float16)
+        K = torch.randn(B, S, Hkv, D, dtype=torch.float16)
+        V = torch.randn(B, S, Hkv, D, dtype=torch.float16)
+        kv_cache = DynamicKVCache(max_seq_length=1024)
+        positions = _make_positions(B, S)
+        sentinel = torch.zeros(B, Hq, S, D, dtype=torch.float16)
+
+        with (
+            patch("torch.ops.pace.cpu_has_avx512fp16", return_value=True),
+            patch("torch.ops.pace.prefill_attention", return_value=sentinel) as prefill,
+        ):
+            out = backend.forward(Q, K, V, kv_cache, positions)
+            prefill.assert_called_once()
+            self.assertEqual(out.shape, (B, S, Hq, D))

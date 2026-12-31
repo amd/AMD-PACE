@@ -29,13 +29,14 @@ Module names mirror HuggingFace ``ModernBertModel`` so checkpoint weights load
 by direct name match (a leading ``model.`` prefix is stripped when present).
 """
 
-from typing import Any, Callable, Dict, Iterable, Optional, Tuple
+import os
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from pace.llm.attention import Attention
+from pace.llm.attention import Attention, AttentionBackendType
 from pace.llm.configs import OperatorConfig
 from pace.llm.models.base_embedding_model import BaseModelForEmbedding
 from pace.llm.outputs import (
@@ -45,14 +46,25 @@ from pace.llm.outputs import (
 )
 from pace.llm.ops import (
     Activation,
+    BackendType,
     LayerNorm,
     Linear,
     MergedMLP,
     RotaryEmbedding,
 )
+from pace.utils.logging import PACE_LLM_DEBUG, PACE_LLM_INFO
 
 FULL_ATTENTION = "full_attention"
 SLIDING_ATTENTION = "sliding_attention"
+
+# The fused stack's tiles: 32 output columns x 64-deep K blocks, with RoPE
+# pairs and the gated-MLP halves arranged 16 + 16 inside each tile.
+_TILE_N = 32
+_BLOCK_K = 64
+_HALF_TILE = 16
+# RoPE variants whose cos/sin cache is a plain [positions, head_dim / 2]
+# neox-style table, which is all the fused kernel reads.
+_FUSED_ROPE_TYPES = {"default", "linear", "dynamic", "yarn", "llama3"}
 
 
 def _layer_attention_type(config: PretrainedConfig, layer_id: int) -> str:
@@ -76,7 +88,9 @@ def _layer_rope_parameters(config: PretrainedConfig, attn_type: str) -> Dict[str
     return dict(config.rope_parameters[attn_type])
 
 
-def _rotary_embedding(config: PretrainedConfig, attn_type: str) -> RotaryEmbedding:
+def _rotary_embedding(
+    config: PretrainedConfig, attn_type: str, opconfig: OperatorConfig
+) -> RotaryEmbedding:
     """The ``RotaryEmbedding`` every layer of ``attn_type`` shares."""
     rope_params = _layer_rope_parameters(config, attn_type)
     return RotaryEmbedding(
@@ -84,6 +98,7 @@ def _rotary_embedding(config: PretrainedConfig, attn_type: str) -> RotaryEmbeddi
         rotary_dim=config.hidden_size // config.num_attention_heads,
         max_position_embeddings=config.max_position_embeddings,
         rope_theta=rope_params["rope_theta"],
+        backend_impl=opconfig.rope,
     )
 
 
@@ -209,6 +224,68 @@ def _checkpoint_entries(
         yield name, tensor
 
 
+def _dense_weight(weight: torch.Tensor) -> torch.Tensor:
+    """``[out, in]`` view of a Linear weight, undoing TPP's 5D VNNI packing."""
+    if weight.dim() == 2:
+        return weight
+    n_blocks, k_blocks, k_pairs, block_n, vnni = weight.shape
+    return weight.permute(0, 3, 1, 2, 4).reshape(
+        n_blocks * block_n, k_blocks * k_pairs * vnni
+    )
+
+
+def _pack_tiles(weight: torch.Tensor) -> torch.Tensor:
+    """``[out, in]`` bf16 -> ``[out/32, in/64, 32, 32, 2]`` VNNI tiles."""
+    n, k = weight.shape
+    return (
+        weight.reshape(n // _TILE_N, _TILE_N, k // _BLOCK_K, _BLOCK_K // 2, 2)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
+    )
+
+
+def _rope_tile_order(num_heads: int, head_dim: int) -> torch.Tensor:
+    """Q/K row order that puts 16 rotary dims and their partners in one tile."""
+    half = head_dim // 2
+    per_head = torch.cat(
+        [
+            torch.cat(
+                [
+                    torch.arange(start, start + _HALF_TILE),
+                    torch.arange(half + start, half + start + _HALF_TILE),
+                ]
+            )
+            for start in range(0, half, _HALF_TILE)
+        ]
+    )
+    return torch.cat([h * head_dim + per_head for h in range(num_heads)])
+
+
+def _interleave_halves(act: torch.Tensor, mul: torch.Tensor) -> torch.Tensor:
+    """Alternate 16-row groups of the activated and multiplier projections."""
+    rows = act.shape[0]
+    tail = act.shape[1:]
+    return torch.stack(
+        [
+            act.reshape(rows // _HALF_TILE, _HALF_TILE, *tail),
+            mul.reshape(rows // _HALF_TILE, _HALF_TILE, *tail),
+        ],
+        dim=1,
+    ).reshape(2 * rows, *tail)
+
+
+def _optional(tensor: Optional[torch.Tensor]) -> torch.Tensor:
+    """Empty tensor for an absent weight (the fused stack's 'None')."""
+    if tensor is None:
+        return torch.empty(0)
+    return tensor.detach()
+
+
+def _release(param: Optional[torch.Tensor]) -> None:
+    if param is not None:
+        param.data = torch.empty(0, dtype=param.dtype)
+
+
 class ModernBertEncoderLayer(nn.Module):
     def __init__(
         self,
@@ -252,8 +329,8 @@ class ModernBertModel(BaseModelForEmbedding):
         # cache pair per kind instead of per layer (16 MiB rather than 176 MiB
         # on a 32K-context, 22-layer model), and RoPE is evaluated twice per
         # forward instead of once per layer.
-        self.rotary_emb_global = _rotary_embedding(config, FULL_ATTENTION)
-        self.rotary_emb_local = _rotary_embedding(config, SLIDING_ATTENTION)
+        self.rotary_emb_global = _rotary_embedding(config, FULL_ATTENTION, opconfig)
+        self.rotary_emb_local = _rotary_embedding(config, SLIDING_ATTENTION, opconfig)
         self.layers = nn.ModuleList(
             [
                 ModernBertEncoderLayer(config, opconfig, layer_id)
@@ -261,12 +338,194 @@ class ModernBertModel(BaseModelForEmbedding):
             ]
         )
         self.final_norm = _norm(config, opconfig)
+        self._opconfig = opconfig
+        self._fused_stack = None
+
+    def _fused_stack_blocker(self) -> Optional[str]:
+        """Why the fused encoder stack cannot serve this model, or None."""
+        if os.getenv("PACE_FUSED_ENCODER", "1") == "0":
+            return "disabled by PACE_FUSED_ENCODER=0"
+        op = self._opconfig
+        if BackendType.NATIVE in (op.qkv_projection, op.out_projection, op.mlp):
+            return "a NATIVE linear backend was requested"
+        if BackendType.AOCLDLP in (op.qkv_projection, op.out_projection, op.mlp):
+            return "AOCLDLP-preprocessed weights use an incompatible layout"
+        if op.attention == AttentionBackendType.NATIVE:
+            return "NATIVE attention was requested"
+        if self.embeddings.tok_embeddings.weight.dtype != torch.bfloat16:
+            return "the model is not bfloat16"
+        if not torch.ops.pace.cpu_has_avx512bf16():
+            return "the CPU lacks AVX512_BF16"
+        config = self.config
+        hidden = config.hidden_size
+        head_dim = hidden // config.num_attention_heads
+        if (
+            hidden % _BLOCK_K
+            or config.intermediate_size % _BLOCK_K
+            or head_dim % _TILE_N
+        ):
+            return "hidden/intermediate sizes are not multiples of 64 or head_dim of 32"
+        if (getattr(config, "hidden_activation", None) or "gelu") != "gelu":
+            return f"hidden_activation={config.hidden_activation} (only exact gelu)"
+        for rope in (self.rotary_emb_global, self.rotary_emb_local):
+            if (
+                rope.rope_type not in _FUSED_ROPE_TYPES
+                or rope.rotary_dim != head_dim
+                or rope.cos_cache.shape[-1] != head_dim // 2
+            ):
+                return f"rope_type={rope.rope_type} is not a plain rotary table"
+        if int(getattr(config, "local_attention", 128)) == 1 and any(
+            not layer.attn.is_global for layer in self.layers
+        ):
+            return "local_attention=1 is a zero-radius window"
+        return None
+
+    @torch.no_grad()
+    def build_fused_stack(self) -> None:
+        """Hand every layer to the fused C++ encoder and drop the per-module copies.
+
+        Runs after the operator backends have preprocessed (packed) their
+        weights. The fused kernel needs its own tile layout, so weights are
+        unpacked, permuted, and repacked once here.
+        """
+        blocker = self._fused_stack_blocker()
+        if blocker is not None:
+            PACE_LLM_DEBUG(f"ModernBERT fused encoder stack not used: {blocker}")
+            return
+
+        config = self.config
+        num_heads = config.num_attention_heads
+        head_dim = config.hidden_size // num_heads
+        hidden = config.hidden_size
+        qk_order = _rope_tile_order(num_heads, head_dim)
+        qkv_order = torch.cat(
+            [qk_order, hidden + qk_order, torch.arange(2 * hidden, 3 * hidden)]
+        )
+        half_window = int(getattr(config, "local_attention", 128)) // 2
+
+        lists: Dict[str, List[torch.Tensor]] = {
+            key: []
+            for key in (
+                "attn_norm_w",
+                "attn_norm_b",
+                "wqkv",
+                "bqkv",
+                "wo",
+                "bo",
+                "mlp_norm_w",
+                "mlp_norm_b",
+                "wi",
+                "bi",
+                "wdown",
+                "bdown",
+                "rope_cos",
+                "rope_sin",
+            )
+        }
+        windows = []
+        for layer in self.layers:
+            attn, mlp = layer.attn, layer.mlp
+            norm = layer.attn_norm if isinstance(layer.attn_norm, LayerNorm) else None
+            lists["attn_norm_w"].append(_optional(norm.weight if norm else None))
+            lists["attn_norm_b"].append(_optional(norm.bias if norm else None))
+
+            lists["wqkv"].append(
+                _pack_tiles(_dense_weight(attn.Wqkv.weight)[qkv_order])
+            )
+            bqkv = attn.Wqkv.bias
+            lists["bqkv"].append(
+                _optional(bqkv[qkv_order] if bqkv is not None else None)
+            )
+            lists["wo"].append(_pack_tiles(_dense_weight(attn.Wo.weight)))
+            lists["bo"].append(_optional(attn.Wo.bias))
+
+            lists["mlp_norm_w"].append(_optional(layer.mlp_norm.weight))
+            lists["mlp_norm_b"].append(_optional(layer.mlp_norm.bias))
+
+            act, mul = mlp.gate_proj.linear, mlp.up_proj.linear
+            lists["wi"].append(
+                _pack_tiles(
+                    _interleave_halves(
+                        _dense_weight(act.weight), _dense_weight(mul.weight)
+                    )
+                )
+            )
+            lists["bi"].append(
+                _optional(
+                    _interleave_halves(act.bias, mul.bias)
+                    if act.bias is not None
+                    else None
+                )
+            )
+            lists["wdown"].append(_pack_tiles(_dense_weight(mlp.down_proj.weight)))
+            lists["bdown"].append(_optional(mlp.down_proj.bias))
+
+            rope = self.rotary_emb_global if attn.is_global else self.rotary_emb_local
+            lists["rope_cos"].append(rope.cos_cache)
+            lists["rope_sin"].append(rope.sin_cache)
+            windows.append(0 if attn.is_global else half_window)
+
+        embed_norm, final_norm = self.embeddings.norm, self.final_norm
+        self._fused_stack = torch.classes.pace.ModernBertEncoderStack(
+            self.embeddings.tok_embeddings.weight.detach(),
+            _optional(embed_norm.weight),
+            _optional(embed_norm.bias),
+            lists["attn_norm_w"],
+            lists["attn_norm_b"],
+            lists["wqkv"],
+            lists["bqkv"],
+            lists["wo"],
+            lists["bo"],
+            lists["mlp_norm_w"],
+            lists["mlp_norm_b"],
+            lists["wi"],
+            lists["bi"],
+            lists["wdown"],
+            lists["bdown"],
+            _optional(final_norm.weight),
+            _optional(final_norm.bias),
+            lists["rope_cos"],
+            lists["rope_sin"],
+            windows,
+            num_heads,
+            config.intermediate_size,
+            float(config.norm_eps),
+        )
+        # The stack owns repacked copies; the per-module weights are dead now.
+        for layer in self.layers:
+            for linear in (
+                layer.attn.Wqkv,
+                layer.attn.Wo,
+                layer.mlp.gate_proj.linear,
+                layer.mlp.up_proj.linear,
+                layer.mlp.down_proj,
+            ):
+                _release(linear.weight)
+                _release(linear.bias)
+            for name in (
+                "gate_proj_weight_chunks",
+                "gate_proj_bias_chunks",
+                "up_proj_weight_chunks",
+                "up_proj_bias_chunks",
+                "down_proj_weight_chunks",
+            ):
+                if hasattr(layer.mlp, name):
+                    setattr(layer.mlp, name, None)
+        PACE_LLM_INFO(
+            f"ModernBERT: {len(self.layers)} layers run on the fused encoder stack"
+        )
+
+    def preprocess_weights(self):
+        super().preprocess_weights()
+        self.build_fused_stack()
 
     def _encode(
         self,
         input_ids: torch.LongTensor,
         attention_mask: Optional[torch.Tensor],
     ) -> torch.Tensor:
+        if self._fused_stack is not None:
+            return self._fused_stack.forward(input_ids, attention_mask)
         seq_len = input_ids.shape[1]
         positions = (
             torch.arange(seq_len, device=input_ids.device)
@@ -350,6 +609,10 @@ class ModernBertForSequenceClassification(BaseModelForEmbedding):
             return (last_hidden_state * mask).sum(1) / mask.sum(1).clamp(min=1e-9)
         return last_hidden_state[:, 0]
 
+    def preprocess_weights(self):
+        super().preprocess_weights()
+        self.model.build_fused_stack()
+
     def forward(
         self,
         input_ids: torch.LongTensor,
@@ -423,6 +686,10 @@ class ModernBertForTokenClassification(BaseModelForEmbedding):
             bsz, seq_len, self.num_labels
         )
         return TokenClassifierOutput(logits=logits)
+
+    def preprocess_weights(self):
+        super().preprocess_weights()
+        self.model.build_fused_stack()
 
     def load_weights(self, weight_iterator: Iterable[Tuple[str, torch.Tensor]]):
         params = dict(self.named_parameters(remove_duplicate=False))

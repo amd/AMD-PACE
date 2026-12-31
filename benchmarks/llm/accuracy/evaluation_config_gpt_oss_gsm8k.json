@@ -4,7 +4,7 @@
         "tokenizer_name": "openai/gpt-oss-20b",
         "dtype": "bf16",
         "llm_operators": {
-            "Norm": "JIT",
+            "Norm": "AVX512",
             "QKVProjection": "TPP",
             "Attention": "SLAB",
             "OutProjection": "TPP",

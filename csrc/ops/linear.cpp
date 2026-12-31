@@ -16,20 +16,6 @@
 
 namespace pace {
 
-at::Tensor flatten_input(at::Tensor input) {
-  at::Tensor input_reshaped = input;
-  if (input.dim() != 2) {
-    const at::SymIntArrayRef input_sizes = input.sym_sizes();
-    c10::SymInt flattened_dim = 1;
-    for (int64_t i = 0, ndim = input_sizes.size(); i < ndim - 1; ++i) {
-      flattened_dim = flattened_dim * input_sizes[i];
-    }
-    input_reshaped = input.reshape_symint(
-        {flattened_dim, input_sizes.at(input_sizes.size() - 1)});
-  }
-  return input_reshaped;
-}
-
 void verify_linear_dims(
     std::string method_name,
     const at::Tensor& input,
@@ -87,11 +73,13 @@ at::Tensor _linear(
       weight.scalar_type(),
       ".");
   TORCH_CHECK(
-      dtype_supported(input.scalar_type(), {at::kBFloat16, at::kFloat}),
-      "pace::_linear only support the dtypes float and bfloat16");
+      dtype_supported(
+          input.scalar_type(), {at::kBFloat16, at::kFloat, at::kHalf}),
+      "pace::_linear only support the dtypes float, bfloat16 and float16");
   TORCH_CHECK(
-      dtype_supported(weight.scalar_type(), {at::kBFloat16, at::kFloat}),
-      "pace::_linear only support the dtypes float and bfloat16");
+      dtype_supported(
+          weight.scalar_type(), {at::kBFloat16, at::kFloat, at::kHalf}),
+      "pace::_linear only support the dtypes float, bfloat16 and float16");
   if (bias.dim() != 0) {
     TORCH_CHECK(
         (input.scalar_type() == bias.scalar_type()),
@@ -101,15 +89,16 @@ at::Tensor _linear(
         bias.scalar_type(),
         ".");
     TORCH_CHECK(
-        dtype_supported(bias.scalar_type(), {at::kBFloat16, at::kFloat}),
-        "pace::_linear only support the dtypes float and bfloat16");
+        dtype_supported(
+            bias.scalar_type(), {at::kBFloat16, at::kFloat, at::kHalf}),
+        "pace::_linear only support the dtypes float, bfloat16 and float16");
   }
 
   // If the input dim is more than 2, multiply all the
   // sizes to ndim-1 dims and flatten it, then later
   // reconstruct the output.
   const at::SymIntArrayRef input_sizes = input.sym_sizes();
-  at::Tensor input_reshaped = flatten_input(input);
+  at::Tensor input_reshaped = flatten_to_2D(input);
   memory input_mem = view_tensor_as_memory(input_reshaped);
 
   std::array<int64_t, 2> shape_arr;
@@ -127,11 +116,7 @@ at::Tensor _linear(
   memory bias_mem = get_bias_memory(bias);
   kernels::linear_kernel(input_mem, weight_mem, bias_mem, output_mem, attr);
 
-  // Reconstruct output in original shape
-  at::SymIntArrayRef new_size = input_sizes.slice(0, input_sizes.size() - 1);
-  c10::SymDimVector sizes_vec(new_size.begin(), new_size.end());
-  sizes_vec.push_back(output.sym_size(1));
-  return output.view_symint(sizes_vec);
+  return restore_from_2D(output, input_sizes);
 }
 
 at::Tensor linear(

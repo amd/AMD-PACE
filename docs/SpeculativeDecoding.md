@@ -45,7 +45,8 @@ from pace.llm.configs import PardSpecDecodeConfig
 pard_config = PardSpecDecodeConfig(
     model_name_or_path="path/to/draft/model",
     pard_token=None,  # Auto-detected from model config
-    num_speculative_tokens=12  # Number of tokens to speculate
+    num_speculative_tokens=12,  # Number of tokens to speculate
+    pard2_mode="auto",
 )
 ```
 
@@ -76,6 +77,56 @@ pard_config = PardSpecDecodeConfig(
     - **Server behavior**: If omitted while the target `kv_cache_memory_gb` is
       set, the server derives a proportional draft budget from the target and
       draft KV dimensions.
+
+- `pard2_mode` (str)
+    - **Values**: `"auto"`, `"independent"`, or `"dependent"`
+    - **Default**: `"auto"`
+    - **Behavior**: `auto` uses target-dependent mode for a PARD2 checkpoint and
+      ordinary PARD for other checkpoints. `independent` runs a PARD2 checkpoint
+      without target features. `dependent` requires a PARD2 checkpoint and its
+      published `warp_model.bin`.
+
+## PARD2
+
+Target-dependent PARD2 reads the target layers listed in the draft checkpoint,
+projects their concatenated hidden states into the draft hidden size, and adds
+the projected features to the draft token embeddings. Proposal verification and
+KV-cache rollback reuse the PARD path.
+
+Dependent PARD2 does not speculate during prefill. The draft needs target
+hidden states from the completed target forward, so prefill only warms the
+draft cache and the first token is a plain target sample. Decode then runs
+the normal draft/verify loop. This is by design and raises TTFT relative to
+PARD1, which can propose during prefill.
+
+PARD1 and target-independent PARD2 retain prefix caching. Target-dependent
+PARD2 bypasses prefix-cache claim and insertion until projected feature
+sidecars are stored with cached prefix blocks.
+
+### Serve Qwen3 8B with PARD2
+
+If the [Quickstart](../README.md#quickstart) server is still running, stop it
+before starting this one on the same port:
+
+```bash
+pace-server --server_model Qwen/Qwen3-8B --dtype bfloat16 \
+  --kv_cache_type SLAB_POOL --serve_type continuous_batch \
+  --spec_config '{"model_name": "amd/PARD2-Qwen3-8B", "num_speculative_tokens": 15, "pard2_mode": "dependent"}'
+```
+
+Send a chat request with `temperature: 0` for greedy decoding:
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3-8B",
+    "temperature": 0,
+    "messages": [
+      {"role": "user", "content": "Explain CPU inference in one sentence."}
+    ]
+  }'
+```
 
 ## Usage Example
 

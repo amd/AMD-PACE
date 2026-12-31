@@ -75,6 +75,16 @@ def _mamba_group(layer_names):
     return KVCacheGroupSpec(layer_names=list(layer_names), kv_cache_spec=spec)
 
 
+def _native_attn_group(layer_names, spec_cls_name):
+    from vllm.v1 import kv_cache_interface
+
+    spec_cls = getattr(kv_cache_interface, spec_cls_name)
+    spec = spec_cls(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
+    return kv_cache_interface.KVCacheGroupSpec(
+        layer_names=list(layer_names), kv_cache_spec=spec
+    )
+
+
 class TestPaceWorkerDetermineAvailableMemory(unittest.TestCase):
     def test_pure_attention_keeps_full_budget(self) -> None:
         worker = _stub_worker()
@@ -118,7 +128,8 @@ class TestPaceWorkerSplitKvBudget(unittest.TestCase):
         worker = _stub_worker(kv_cache_spec={"a": object()})
         groups = [_attn_group(["a0", "a1"])]
         with patch(
-            "vllm.v1.core.kv_cache_utils.get_kv_cache_groups", return_value=groups
+            "vllm.v1.core.kv_cache_planning.get_kv_cache_groups_from_builder",
+            return_value=groups,
         ):
             vllm_b, slab_b = worker._split_kv_budget(10 * _GIB)
         self.assertEqual((vllm_b, slab_b), (10 * _GIB, 10 * _GIB))
@@ -127,7 +138,8 @@ class TestPaceWorkerSplitKvBudget(unittest.TestCase):
         worker = _stub_worker(kv_cache_spec={"m": object()})
         groups = [_mamba_group(["m0", "m1"])]
         with patch(
-            "vllm.v1.core.kv_cache_utils.get_kv_cache_groups", return_value=groups
+            "vllm.v1.core.kv_cache_planning.get_kv_cache_groups_from_builder",
+            return_value=groups,
         ):
             vllm_b, slab_b = worker._split_kv_budget(10 * _GIB)
         self.assertEqual((vllm_b, slab_b), (10 * _GIB, 0))
@@ -140,7 +152,8 @@ class TestPaceWorkerSplitKvBudget(unittest.TestCase):
         ]
         budget = 40 * _GIB
         with patch(
-            "vllm.v1.core.kv_cache_utils.get_kv_cache_groups", return_value=groups
+            "vllm.v1.core.kv_cache_planning.get_kv_cache_groups_from_builder",
+            return_value=groups,
         ):
             vllm_b, slab_b = worker._split_kv_budget(budget)
         self.assertEqual(vllm_b, budget * 10 // 20)
@@ -156,7 +169,8 @@ class TestPaceWorkerSplitKvBudget(unittest.TestCase):
         ]
         budget = 30 * _GIB
         with patch(
-            "vllm.v1.core.kv_cache_utils.get_kv_cache_groups", return_value=groups
+            "vllm.v1.core.kv_cache_planning.get_kv_cache_groups_from_builder",
+            return_value=groups,
         ):
             vllm_b, slab_b = worker._split_kv_budget(budget)
         self.assertEqual(vllm_b, budget * 10 // 30)
@@ -166,6 +180,26 @@ class TestPaceWorkerSplitKvBudget(unittest.TestCase):
         worker = _stub_worker()
         vllm_b, slab_b = worker._split_kv_budget(7 * _GIB)
         self.assertEqual((vllm_b, slab_b), (7 * _GIB, 7 * _GIB))
+
+    def test_encoder_and_cross_groups_excluded_from_slab_split(self) -> None:
+        # Encoder-only / cross attention are AttentionSpec subclasses but stay
+        # on vLLM's native allocator, so they must not inflate num_attn_layers.
+        # Only the 10 decoder layers are slab-backed here.
+        worker = _stub_worker(kv_cache_spec={"x": object()})
+        groups = [
+            _mamba_group([f"m{i}" for i in range(10)]),
+            _attn_group([f"a{i}" for i in range(10)]),
+            _native_attn_group([f"e{i}" for i in range(6)], "EncoderOnlyAttentionSpec"),
+            _native_attn_group([f"c{i}" for i in range(4)], "CrossAttentionSpec"),
+        ]
+        budget = 40 * _GIB
+        with patch(
+            "vllm.v1.core.kv_cache_planning.get_kv_cache_groups_from_builder",
+            return_value=groups,
+        ):
+            vllm_b, slab_b = worker._split_kv_budget(budget)
+        self.assertEqual(vllm_b, budget * 10 // 20)
+        self.assertEqual(vllm_b + slab_b, budget)
 
 
 if __name__ == "__main__":

@@ -39,8 +39,9 @@ from pace.llm.generation.validation import validate_model_inputs
 from pace.llm.outputs import GeneratorOutput, SpeculativeStats
 from pace.llm.models.hf_utils import resolve_model_path
 from pace.llm.models.model_utils import get_tokenizer, init_model
-from pace.llm.sampler import Sampler
-from pace.llm.speculative import create_speculative_decoder
+from pace.llm.sampler import BatchSamplingConfig, Sampler
+from pace.llm.speculative import SpeculativeRequestState, create_speculative_decoder
+from pace.utils.dtype import runtime_dtype
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_ERROR
 
 
@@ -61,8 +62,7 @@ class NativeRequestState:
     prompt_start: int = 0
     actual_prompt_length: int = 0
     prefix_length: int = 0
-    draft_kv_cache_manager: Any = None
-    draft_num_computed_tokens: Optional[torch.Tensor] = None
+    speculative_state: Optional[SpeculativeRequestState] = None
     accepted_speculative_tokens: List[int] = field(default_factory=list)
     prompt_logits: List[torch.Tensor] = field(default_factory=list)
     block_hashes: List[bytes] = field(default_factory=list)
@@ -94,6 +94,8 @@ class NativeGenerationBackend(GenerationBackend):
             **kwargs,
         )
         backend.cache_backend.reserve_pool()
+        if backend.spec_decoder is not None:
+            backend.spec_decoder.reserve_draft_pool(backend.kv_cache_type)
         return backend
 
     @classmethod
@@ -109,6 +111,8 @@ class NativeGenerationBackend(GenerationBackend):
         cache_kwargs: Optional[Dict[str, Any]] = None,
         eviction_config: Optional[EvictionConfig] = None,
     ):
+        model_dtype = dtype
+        dtype = runtime_dtype(dtype)
         kv_cache_type = kv_cache_type or (
             KVCacheType.PAGED if dtype == torch.float32 else KVCacheType.SLAB_POOL
         )
@@ -127,7 +131,7 @@ class NativeGenerationBackend(GenerationBackend):
         )
         model = init_model(
             model_path,
-            dtype=dtype,
+            dtype=model_dtype,
             opconfig=finalized_opconfig,
             disable_tqdm=disable_tqdm,
         )
@@ -155,7 +159,7 @@ class NativeGenerationBackend(GenerationBackend):
         spec_decoder = (
             cls._create_speculative_decoder(
                 resolved_spec_config,
-                model.config,
+                model,
                 dtype,
                 finalized_opconfig,
                 kv_cache_type,
@@ -200,11 +204,12 @@ class NativeGenerationBackend(GenerationBackend):
     @staticmethod
     def _create_speculative_decoder(
         spec_config,
-        model_config,
+        model,
         dtype,
         opconfig,
         kv_cache_type,
     ):
+        model_config = model.config
         PACE_LLM_ASSERT(
             num_recurrent_layers(model_config) == 0,
             "Speculative decoding is not supported for Gated DeltaNet "
@@ -213,12 +218,14 @@ class NativeGenerationBackend(GenerationBackend):
             "decoding only). Disable speculative decoding (spec_config=None) "
             "for this model.",
         )
-        return create_speculative_decoder(
+        decoder = create_speculative_decoder(
             spec_config,
             dtype=dtype,
             opconfig=opconfig,
             cache_type=kv_cache_type,
         )
+        decoder.validate_target_model(model)
+        return decoder
 
     def __init__(
         self,
@@ -296,6 +303,12 @@ class NativeGenerationBackend(GenerationBackend):
         return self._batch_builder is not None and (
             self.spec_decoder is None or self.spec_decoder.supports_mixed_batch
         )
+
+    def _prefix_cache_allowed(self) -> bool:
+        if not getattr(self._cache_backend, "prefix_cache_enabled", False):
+            return False
+        # TODO: Re-enable dependent PARD2 after caching projected feature sidecars.
+        return self.spec_decoder is None or self.spec_decoder.supports_prefix_cache
 
     def _prepare_sampling_config(
         self,
@@ -402,20 +415,14 @@ class NativeGenerationBackend(GenerationBackend):
                 draft_length = max_seq_length
                 if self.kv_cache_type == KVCacheType.PAGED:
                     draft_length += self.spec_decoder.num_speculative_tokens
-                native_state.draft_kv_cache_manager = (
-                    self.spec_decoder.create_draft_kv_cache(
-                        draft_length,
-                        self.kv_cache_type,
-                    )
-                )
-                native_state.draft_num_computed_tokens = torch.zeros(
-                    1, dtype=torch.long, device=state.input_ids.device
+                native_state.speculative_state = self.spec_decoder.create_request_state(
+                    draft_length,
+                    self.kv_cache_type,
+                    state.input_ids.device,
                 )
         except Exception:
-            if native_state.draft_kv_cache_manager is not None:
-                self.spec_decoder.remove_draft_context(
-                    native_state.draft_kv_cache_manager
-                )
+            if native_state.speculative_state is not None:
+                self.spec_decoder.release_request_state(native_state.speculative_state)
             self._cache_backend.remove_context(kv_cache)
             state.backend_state = None
             raise
@@ -423,9 +430,7 @@ class NativeGenerationBackend(GenerationBackend):
     def _prompt_block_hashes(
         self, state: GenerationState, prompt_start: int
     ) -> List[bytes]:
-        if prompt_start != 0 or not getattr(
-            self._cache_backend, "prefix_cache_enabled", False
-        ):
+        if prompt_start != 0 or not self._prefix_cache_allowed():
             return []
         return compute_block_hashes(
             state.prompt_token_ids[0].tolist(),
@@ -471,7 +476,7 @@ class NativeGenerationBackend(GenerationBackend):
         if (
             backend_state.prompt_start != 0
             or state.sampling_config.return_input_logprobs
-            or not getattr(backend, "prefix_cache_enabled", False)
+            or not self._prefix_cache_allowed()
         ):
             return
         matched_blocks, matched_tokens = backend.try_prefix_match(
@@ -553,7 +558,7 @@ class NativeGenerationBackend(GenerationBackend):
         caches = [state.backend_state.kv_cache_manager for state in states]
         merged = self._merge_contiguous_contexts(caches)
         model_output = self._model_step(input_ids, positions, merged, None)
-        return self._sample_batch(
+        return self._sample_requests(
             states,
             model_output.logits[:, -1, :],
             [GenerationStatus.PREFILL_COMPLETED] * len(states),
@@ -578,6 +583,31 @@ class NativeGenerationBackend(GenerationBackend):
         if self.spec_decoder is not None:
             return self._decode_speculative_contiguous(states)
         return self._decode_contiguous(states)
+
+    def _speculation_context_limit(self) -> int:
+        return min(
+            self.model_config.max_position_embeddings,
+            self.spec_decoder.max_position_embeddings,
+        )
+
+    def _can_speculate(self, state: GenerationState) -> bool:
+        if self.spec_decoder is None:
+            return False
+        target_count = self.spec_decoder.num_speculative_tokens + 1
+        return (
+            state.num_computed_tokens + target_count
+            <= self._speculation_context_limit()
+        )
+
+    def _can_speculate_prefill(
+        self,
+        state: GenerationState,
+        prompt_query_count: int,
+    ) -> bool:
+        if self.spec_decoder is None:
+            return False
+        draft_count = self.spec_decoder.num_speculative_tokens
+        return prompt_query_count + draft_count <= self._speculation_context_limit()
 
     def _mixed(
         self,
@@ -640,8 +670,10 @@ class NativeGenerationBackend(GenerationBackend):
 
         if (
             self.spec_decoder is not None
+            and self.spec_decoder.speculates_during_prefill
             and chunk_info is None
             and backend_state.prefix_length == 0
+            and self._can_speculate_prefill(state, size)
         ):
             return self._prefill_speculative(state, start, size)
 
@@ -654,8 +686,26 @@ class NativeGenerationBackend(GenerationBackend):
         )
         self._ensure_token_headroom(size, prefill_count=1, decode_count=0)
         model_output = self._model_step(
-            input_ids, positions, backend_state.kv_cache_manager, metadata
+            input_ids,
+            positions,
+            backend_state.kv_cache_manager,
+            metadata,
+            selected_hidden_layers=(
+                self.spec_decoder.target_hidden_layers
+                if self.spec_decoder is not None
+                else None
+            ),
         )
+        if (
+            self.spec_decoder is not None
+            and not self.spec_decoder.speculates_during_prefill
+        ):
+            self._warm_draft_chunk(
+                state,
+                input_ids,
+                positions,
+                model_output.selected_hidden_states,
+            )
         full_logits = None
         if state.sampling_config.return_input_logprobs:
             backend_state.prompt_logits.append(model_output.logits)
@@ -674,7 +724,10 @@ class NativeGenerationBackend(GenerationBackend):
                 computed_prompt_tokens=computed,
             )
 
-        if self.spec_decoder is not None:
+        if (
+            self.spec_decoder is not None
+            and self.spec_decoder.speculates_during_prefill
+        ):
             self._warm_draft_cache(state)
         return self._sample_proposal(
             state,
@@ -690,10 +743,9 @@ class NativeGenerationBackend(GenerationBackend):
         backend_state = state.backend_state
         prompt = state.prompt_token_ids[:, start : start + size]
         positions = torch.arange(size, dtype=torch.long).unsqueeze(0)
-        speculation = self.spec_decoder.speculate(
+        speculation = self.spec_decoder.speculate_request(
             prompt,
-            draft_kv_cache=backend_state.draft_kv_cache_manager,
-            draft_num_computed=backend_state.draft_num_computed_tokens,
+            backend_state.speculative_state,
             initial_positions=positions,
         )
         extended = speculation.extended_input
@@ -753,31 +805,59 @@ class NativeGenerationBackend(GenerationBackend):
 
         decode_token_map = None
         speculated_inputs = None
+        draft_failures: Dict[str, Exception] = {}
         if self.spec_decoder is not None and decodes:
-            decode_token_map, speculated_inputs = self._draft_decode(decodes)
+            decode_token_map, speculated_inputs, draft_failures = self._draft_decode(
+                decodes
+            )
+        active_decodes = [
+            state for state in decodes if state.request_id not in draft_failures
+        ]
+        proposals: Dict[str, GenerationProposal] = {
+            request_id: self._error_proposal(error)
+            for request_id, error in draft_failures.items()
+        }
+        if not prefills and not active_decodes:
+            return proposals
 
         if not prefills and self.spec_decoder is None:
-            batch = self._batch_builder.build_decode_only_fast(decodes)
+            batch = self._batch_builder.build_decode_only_fast(active_decodes)
         else:
             batch = self._batch_builder.build_mixed_batch(
                 prefills,
-                decodes,
+                active_decodes,
                 effective_chunks or None,
                 decode_token_map,
             )
-        self._ensure_pool_headroom(batch, len(prefills), len(decodes))
+        self._ensure_pool_headroom(batch, len(prefills), len(active_decodes))
         model_output = self._model_step(
             batch.packed_input_ids,
             batch.packed_positions,
             batch.merged_kv_cache,
             batch.paged_attn_metadata,
+            selected_hidden_layers=(
+                self.spec_decoder.target_hidden_layers
+                if self.spec_decoder is not None
+                else None
+            ),
         )
         last_logits = batch.extract_logits_per_request(model_output.logits)
         full_logits = batch.extract_full_logits_per_request(model_output.logits)
-        proposals: Dict[str, GenerationProposal] = {}
-
+        full_hidden = (
+            batch.extract_full_logits_per_request(model_output.selected_hidden_states)
+            if model_output.selected_hidden_states is not None
+            else None
+        )
         if self.spec_decoder is not None:
-            for index, state in enumerate(decodes):
+            for index, state in enumerate(active_decodes):
+                if state.request_id not in speculated_inputs:
+                    proposals[state.request_id] = self._sample_proposal(
+                        state,
+                        last_logits[index].float(),
+                        GenerationStatus.DECODING_IN_PROGRESS,
+                        state.num_computed_tokens + 1,
+                    )
+                    continue
                 try:
                     proposals[state.request_id] = self._verify_speculation(
                         state,
@@ -786,20 +866,23 @@ class NativeGenerationBackend(GenerationBackend):
                         computed_before=state.num_computed_tokens,
                         target_query_count=batch.query_lens[index],
                         status=GenerationStatus.DECODING_IN_PROGRESS,
+                        target_hidden_states=(
+                            full_hidden[index] if full_hidden is not None else None
+                        ),
                     )
                 except Exception as error:
                     proposals[state.request_id] = self._error_proposal(error)
-        elif decodes:
+        elif active_decodes:
             proposals.update(
-                self._sample_batch(
-                    decodes,
-                    [last_logits[index] for index in range(len(decodes))],
-                    [GenerationStatus.DECODING_IN_PROGRESS] * len(decodes),
-                    [state.num_computed_tokens + 1 for state in decodes],
+                self._sample_requests(
+                    active_decodes,
+                    [last_logits[index] for index in range(len(active_decodes))],
+                    [GenerationStatus.DECODING_IN_PROGRESS] * len(active_decodes),
+                    [state.num_computed_tokens + 1 for state in active_decodes],
                 )
             )
 
-        decode_count = len(decodes)
+        decode_count = len(active_decodes)
         completed_prefills = []
         completed_logits = []
         completed_counts = []
@@ -808,6 +891,33 @@ class NativeGenerationBackend(GenerationBackend):
             logits_index = decode_count + index
             start, size = effective_chunks[state.request_id]
             computed = start + size
+            if (
+                self.spec_decoder is not None
+                and not self.spec_decoder.speculates_during_prefill
+            ):
+                physical_start = state.backend_state.prompt_start + start
+                chunk_ids = state.prompt_token_ids[
+                    :, physical_start : physical_start + size
+                ]
+                chunk_positions = torch.arange(
+                    start,
+                    start + size,
+                    dtype=torch.long,
+                ).unsqueeze(0)
+                try:
+                    self._warm_draft_chunk(
+                        state,
+                        chunk_ids,
+                        chunk_positions,
+                        (
+                            full_hidden[logits_index]
+                            if self.spec_decoder.requires_target_hidden_states
+                            else None
+                        ),
+                    )
+                except Exception as error:
+                    proposals[state.request_id] = self._error_proposal(error)
+                    continue
             if state.sampling_config.return_input_logprobs:
                 state.backend_state.prompt_logits.append(
                     full_logits[logits_index].clone()
@@ -827,7 +937,10 @@ class NativeGenerationBackend(GenerationBackend):
                 )
                 state.backend_state.prompt_logits.clear()
             try:
-                if self.spec_decoder is not None:
+                if (
+                    self.spec_decoder is not None
+                    and self.spec_decoder.speculates_during_prefill
+                ):
                     self._warm_draft_cache(state)
             except Exception as error:
                 proposals[state.request_id] = self._error_proposal(error)
@@ -838,7 +951,7 @@ class NativeGenerationBackend(GenerationBackend):
             completed_prompt_logits.append(prompt_logits)
         if completed_prefills:
             proposals.update(
-                self._sample_batch(
+                self._sample_requests(
                     completed_prefills,
                     completed_logits,
                     [GenerationStatus.PREFILL_COMPLETED] * len(completed_prefills),
@@ -858,9 +971,7 @@ class NativeGenerationBackend(GenerationBackend):
         # Also make pending hashes batch-local if engine execution becomes
         # concurrent.
         backend = self._cache_backend
-        if state.backend_state.prompt_start != 0 or not getattr(
-            backend, "prefix_cache_enabled", False
-        ):
+        if state.backend_state.prompt_start != 0 or not self._prefix_cache_allowed():
             return
         num_full_blocks = (start + size) // backend._prefix_block_size
         if num_full_blocks <= 0:
@@ -909,7 +1020,7 @@ class NativeGenerationBackend(GenerationBackend):
         caches = [state.backend_state.kv_cache_manager for state in states]
         merged = self._merge_contiguous_contexts(caches)
         model_output = self._model_step(input_ids, positions, merged, None)
-        return self._sample_batch(
+        return self._sample_requests(
             states,
             model_output.logits[:, -1, :],
             [GenerationStatus.DECODING_IN_PROGRESS] * len(states),
@@ -951,7 +1062,7 @@ class NativeGenerationBackend(GenerationBackend):
         for state in states:
             state.backend_state.cache_position += 1
         logits = model_output.logits[active_indices, -1, :]
-        return self._sample_batch(
+        return self._sample_requests(
             active,
             logits,
             [GenerationStatus.DECODING_IN_PROGRESS] * len(active),
@@ -967,7 +1078,18 @@ class NativeGenerationBackend(GenerationBackend):
     def _decode_speculative_contiguous(
         self, states: Sequence[GenerationState]
     ) -> Dict[str, GenerationProposal]:
-        token_map, speculated_inputs = self._draft_decode(states)
+        speculative_states = [state for state in states if self._can_speculate(state)]
+        fallback_states = [state for state in states if not self._can_speculate(state)]
+        proposals = self._decode_contiguous(fallback_states) if fallback_states else {}
+        if not speculative_states:
+            return proposals
+        states = speculative_states
+        token_map, speculated_inputs, draft_failures = self._draft_decode(states)
+        for request_id, error in draft_failures.items():
+            proposals[request_id] = self._error_proposal(error)
+        states = [state for state in states if state.request_id not in draft_failures]
+        if not states:
+            return proposals
         target_inputs = [token_map[state.request_id] for state in states]
         query_len = target_inputs[0].shape[-1]
         PACE_LLM_ASSERT(
@@ -988,8 +1110,13 @@ class NativeGenerationBackend(GenerationBackend):
         )
         caches = [state.backend_state.kv_cache_manager for state in states]
         merged = self._cache_backend.merge_contexts(caches, query_len=query_len)
-        model_output = self._model_step(input_ids, positions, merged, None)
-        proposals = {}
+        model_output = self._model_step(
+            input_ids,
+            positions,
+            merged,
+            None,
+            selected_hidden_layers=(self.spec_decoder.target_hidden_layers),
+        )
         for index, state in enumerate(states):
             try:
                 proposals[state.request_id] = self._verify_speculation(
@@ -999,6 +1126,11 @@ class NativeGenerationBackend(GenerationBackend):
                     computed_before=state.num_computed_tokens,
                     target_query_count=query_len,
                     status=GenerationStatus.DECODING_IN_PROGRESS,
+                    target_hidden_states=(
+                        model_output.selected_hidden_states[index : index + 1]
+                        if model_output.selected_hidden_states is not None
+                        else None
+                    ),
                 )
             except Exception as error:
                 proposals[state.request_id] = self._error_proposal(error)
@@ -1006,40 +1138,77 @@ class NativeGenerationBackend(GenerationBackend):
 
     def _draft_decode(
         self, states: Sequence[GenerationState]
-    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], Dict[str, Exception]]:
         token_map = {}
         speculated_inputs = {}
+        failures: Dict[str, Exception] = {}
         for state in states:
+            if not self._can_speculate(state):
+                continue
             backend_state = state.backend_state
-            draft_computed = int(backend_state.draft_num_computed_tokens[0].item())
+            spec_state = backend_state.speculative_state
+            draft_computed = int(spec_state.num_computed_tokens[0].item())
             logical_tokens = state.input_ids[:, backend_state.prompt_start :]
             missing = max(1, logical_tokens.shape[-1] - draft_computed)
             draft_input = logical_tokens[:, -missing:]
-            speculation = self.spec_decoder.speculate(
-                draft_input,
-                draft_kv_cache=backend_state.draft_kv_cache_manager,
-                draft_num_computed=backend_state.draft_num_computed_tokens,
-            )
+            try:
+                speculation = self.spec_decoder.speculate_request(
+                    draft_input,
+                    spec_state,
+                )
+            except Exception as error:
+                failures[state.request_id] = error
+                continue
             target_count = self.spec_decoder.num_speculative_tokens + 1
             target_input = speculation.extended_input[:, -target_count:]
             token_map[state.request_id] = target_input
             speculated_inputs[state.request_id] = speculation.extended_input
-        return token_map, speculated_inputs
+        return token_map, speculated_inputs, failures
 
     def _warm_draft_cache(self, state: GenerationState) -> None:
         backend_state = state.backend_state
-        if int(backend_state.draft_num_computed_tokens[0].item()) != 0:
+        if int(backend_state.speculative_state.num_computed_tokens[0].item()) != 0:
             return
         prompt = state.prompt_token_ids[
             :, backend_state.prompt_start : state.prompt_length
         ]
+        if prompt.shape[-1] > self.spec_decoder.max_position_embeddings:
+            # Past the draft's context the request never speculates.
+            return
         positions = torch.arange(prompt.shape[-1], dtype=torch.long).unsqueeze(0)
-        self.spec_decoder.draft_prefill(
-            prompt,
+        self._warm_draft_chunk(state, prompt, positions, None)
+
+    def _warm_draft_chunk(
+        self,
+        state: GenerationState,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        target_hidden_states: Optional[torch.Tensor],
+    ) -> None:
+        backend_state = state.backend_state
+        self.spec_decoder.prefill_request(
+            input_ids,
             positions,
-            backend_state.draft_kv_cache_manager,
+            backend_state.speculative_state,
+            target_hidden_states=target_hidden_states,
         )
-        backend_state.draft_num_computed_tokens += prompt.shape[-1]
+
+    @staticmethod
+    def _sample_states(
+        states: Sequence[GenerationState],
+        logits: Union[torch.Tensor, Sequence[torch.Tensor]],
+    ):
+        device = logits.device if isinstance(logits, torch.Tensor) else logits[0].device
+        first_logits = logits if isinstance(logits, torch.Tensor) else logits[0]
+        candidates = first_logits.shape[-2] if first_logits.dim() == 3 else 1
+        batch_config = BatchSamplingConfig.from_requests(
+            [state.sampler for state in states],
+            [state.input_ids for state in states],
+            device,
+            candidates,
+        )
+        outputs, valid = Sampler.sample(logits, batch_config)
+        return outputs, valid
 
     def _sample_proposal(
         self,
@@ -1050,7 +1219,10 @@ class NativeGenerationBackend(GenerationBackend):
         *,
         prompt_logits: Optional[torch.Tensor] = None,
     ) -> GenerationProposal:
-        sampler_output = state.sampler.sample(state.input_ids, logits)
+        sampler_outputs, valid = self._sample_states([state], logits)
+        if not valid[0]:
+            raise ValueError("invalid logits contain NaN")
+        sampler_output = sampler_outputs[0]
         token_ids = sampler_output.next_tokens.reshape(1, -1)
         prompt_logprobs = self._prompt_logprobs(state, prompt_logits)
         return GenerationProposal(
@@ -1058,11 +1230,15 @@ class NativeGenerationBackend(GenerationBackend):
             status=status,
             computed_prompt_tokens=computed_tokens,
             probs=(
-                sampler_output.probs if state.sampling_config.return_probs else None
+                sampler_output.probs.clone()
+                if state.sampling_config.return_probs
+                and sampler_output.probs is not None
+                else None
             ),
             logprobs=(
-                sampler_output.logprobs
+                sampler_output.logprobs.clone()
                 if state.sampling_config.return_logprobs
+                and sampler_output.logprobs is not None
                 else None
             ),
             prompt_logprobs=prompt_logprobs,
@@ -1078,7 +1254,7 @@ class NativeGenerationBackend(GenerationBackend):
             error=str(error),
         )
 
-    def _sample_batch(
+    def _sample_requests(
         self,
         states: Sequence[GenerationState],
         logits: Union[torch.Tensor, Sequence[torch.Tensor]],
@@ -1087,38 +1263,9 @@ class NativeGenerationBackend(GenerationBackend):
         prompt_logits: Optional[Sequence[Optional[torch.Tensor]]] = None,
     ) -> Dict[str, GenerationProposal]:
         prompt_logits = prompt_logits or [None] * len(states)
-        batched_input = isinstance(logits, torch.Tensor)
-
-        def logits_for(index: int) -> torch.Tensor:
-            if batched_input:
-                return logits[index : index + 1]
-            return logits[index]
-
-        batch_sample = Sampler.sample_batch(
-            [state.sampler for state in states],
-            [state.input_ids for state in states],
-            logits,
-        )
-        if batch_sample is None:
-            # TODO: Batch compatible non-greedy requests without sharing RNG,
-            # penalty history, or failure state across requests.
-            proposals = {}
-            for index, state in enumerate(states):
-                try:
-                    proposals[state.request_id] = self._sample_proposal(
-                        state,
-                        logits_for(index).float(),
-                        statuses[index],
-                        computed_tokens[index],
-                        prompt_logits=prompt_logits[index],
-                    )
-                except Exception as error:
-                    proposals[state.request_id] = self._error_proposal(error)
-            return proposals
-
-        token_ids, valid_rows = batch_sample
+        sampler_outputs, valid_rows = self._sample_states(states, logits)
         proposals = {}
-        for index, state in enumerate(states):
+        for index, (state, sampler_output) in enumerate(zip(states, sampler_outputs)):
             if not bool(valid_rows[index]):
                 proposals[state.request_id] = self._error_proposal(
                     ValueError("invalid logits contain NaN")
@@ -1126,9 +1273,21 @@ class NativeGenerationBackend(GenerationBackend):
                 continue
             try:
                 proposals[state.request_id] = GenerationProposal(
-                    token_ids=token_ids[index : index + 1].reshape(1, 1),
+                    token_ids=sampler_output.next_tokens.reshape(1, -1),
                     status=statuses[index],
                     computed_prompt_tokens=computed_tokens[index],
+                    probs=(
+                        sampler_output.probs.clone()
+                        if state.sampling_config.return_probs
+                        and sampler_output.probs is not None
+                        else None
+                    ),
+                    logprobs=(
+                        sampler_output.logprobs.clone()
+                        if state.sampling_config.return_logprobs
+                        and sampler_output.logprobs is not None
+                        else None
+                    ),
                     prompt_logprobs=self._prompt_logprobs(state, prompt_logits[index]),
                 )
             except Exception as error:
@@ -1145,17 +1304,21 @@ class NativeGenerationBackend(GenerationBackend):
         target_query_count: int,
         status: GenerationStatus,
         prompt_logits: Optional[torch.Tensor] = None,
+        target_hidden_states: Optional[torch.Tensor] = None,
     ) -> GenerationProposal:
         backend_state = state.backend_state
-        sampler_output = state.sampler.sample(state.input_ids, logits)
+        sampler_outputs, valid = self._sample_states([state], logits)
+        if not valid[0]:
+            raise ValueError("invalid logits contain NaN")
+        sampler_output = sampler_outputs[0]
         sampled_tokens = sampler_output.next_tokens
         if sampled_tokens.dim() == 3:
             sampled_tokens = sampled_tokens.squeeze(-1)
-        verification = self.spec_decoder.verify(
+        verification = self.spec_decoder.verify_request(
             sampled_tokens,
             speculated_input,
-            draft_kv_cache=backend_state.draft_kv_cache_manager,
-            draft_num_computed=backend_state.draft_num_computed_tokens,
+            backend_state.speculative_state,
+            target_hidden_states=target_hidden_states,
         )
         accepted = verification.accepted_tokens
         if verification.target_kv_cache_trim > 0:
@@ -1182,6 +1345,7 @@ class NativeGenerationBackend(GenerationBackend):
                 else None
             ),
             prompt_logprobs=self._prompt_logprobs(state, prompt_logits),
+            speculative_verification=verification,
         )
 
     @staticmethod
@@ -1191,8 +1355,8 @@ class NativeGenerationBackend(GenerationBackend):
         if tensor is None:
             return None
         if tensor.dim() == 3:
-            return tensor[:, :accepted_count, :]
-        return tensor
+            return tensor[:, :accepted_count, :].clone()
+        return tensor.clone()
 
     @staticmethod
     def _prompt_logprobs(
@@ -1209,12 +1373,15 @@ class NativeGenerationBackend(GenerationBackend):
         positions: torch.Tensor,
         kv_cache,
         paged_attn_metadata=None,
+        selected_hidden_layers=None,
     ):
         kwargs = (
             {"paged_attn_metadata": paged_attn_metadata}
             if paged_attn_metadata is not None
             else {}
         )
+        if selected_hidden_layers is not None:
+            kwargs["selected_hidden_layers"] = selected_hidden_layers
         return self.model(inputs, positions, kv_cache=kv_cache, **kwargs)
 
     def _finalize_proposal(
@@ -1226,6 +1393,12 @@ class NativeGenerationBackend(GenerationBackend):
     ) -> None:
         proposed_count = proposal.token_ids.numel()
         discard_count = proposed_count - keep_count
+        if proposal.speculative_verification is not None:
+            self.spec_decoder.commit(
+                state.backend_state.speculative_state,
+                proposal.speculative_verification,
+                keep_count,
+            )
         if discard_count > 0 and self.spec_decoder is not None:
             # Shared stopping only discards accepted tokens when the request is
             # terminal. Both target and draft contexts are released immediately,
@@ -1243,7 +1416,7 @@ class NativeGenerationBackend(GenerationBackend):
                 GenerationStatus.PREFILL_IN_PROGRESS,
                 GenerationStatus.PREFILL_COMPLETED,
             }
-            and getattr(self._cache_backend, "prefix_cache_enabled", False)
+            and self._prefix_cache_allowed()
         ):
             computed = min(proposal.computed_prompt_tokens, state.prompt_length)
             if computed > 0:
@@ -1268,11 +1441,11 @@ class NativeGenerationBackend(GenerationBackend):
             self._cache_backend.remove_context(backend_state.kv_cache_manager)
             backend_state.kv_cache_manager = None
         if (
-            backend_state.draft_kv_cache_manager is not None
+            backend_state.speculative_state is not None
             and self.spec_decoder is not None
         ):
-            self.spec_decoder.remove_draft_context(backend_state.draft_kv_cache_manager)
-            backend_state.draft_kv_cache_manager = None
+            self.spec_decoder.release_request_state(backend_state.speculative_state)
+            backend_state.speculative_state = None
 
     def _build_output(self, states: Sequence[GenerationState]) -> GeneratorOutput:
         output = super()._build_output(states)

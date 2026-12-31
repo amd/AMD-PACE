@@ -3,10 +3,10 @@
 # All rights reserved.
 # ******************************************************************************
 
-"""Tests for ContinuousBatchScheduler and mixed-step engine_client helpers.
+"""Tests for ContinuousBatchScheduler and mixed-step decode_client helpers.
 
 Uses the same mock-based approach as test_scheduler.py: mock aiohttp sessions
-return canned engine JSON so we can exercise the scheduler and engine_client
+return canned engine JSON so we can exercise the scheduler and decode_client
 logic without a running engine.
 """
 
@@ -18,7 +18,7 @@ from unittest.mock import Mock, AsyncMock, patch
 from typing import Dict, Any
 
 from pace.server.router.continuous_batch_scheduler import ContinuousBatchScheduler
-from pace.server.router.engine_client import (
+from pace.server.router.decode_client import (
     build_mixed_step_payload,
     process_mixed_step_prefills,
     process_mixed_step_decodes,
@@ -43,8 +43,7 @@ def _make_request(req_id=None, input_length=10):
     stats.input_length = input_length
     req.req_stats = stats
     req.token_queue = AsyncMock()
-    req.req = Mock()
-    req.req.prompt = list(range(input_length))
+    req.prompt = list(range(input_length))
     req.engine_gen_config = {"max_new_tokens": 50, "temperature": 0.0}
     req.assigned_engine_url = None
     req.assigned_engine_index = 0
@@ -186,7 +185,7 @@ class TestBuildMixedStepPayload(unittest.TestCase):
         payload, req_map = build_mixed_step_payload([(req, 0, 5)])
         self.assertEqual(len(payload["prefill_batch"]), 1)
         self.assertIn(req.request_id, req_map)
-        self.assertEqual(payload["prefill_batch"][0]["prompt"], req.req.prompt)
+        self.assertEqual(payload["prefill_batch"][0]["prompt"], req.prompt)
 
     def test_continuation_sends_empty_prompt(self):
         req = _make_request(input_length=100)
@@ -448,7 +447,7 @@ class TestCBSIntegration(unittest.IsolatedAsyncioTestCase):
         defaults.update(kw)
         return ContinuousBatchScheduler("http://localhost:8000", **defaults)
 
-    @patch("pace.server.router.continuous_batch_scheduler.aiohttp.ClientSession")
+    @patch("pace.server.router.decode_client.aiohttp.ClientSession")
     async def test_single_request_lifecycle(self, mock_session_cls):
         MixedStepMockFactory.create_mock(mock_session_cls, complete_after_decodes=2)
         sched = self._sched()
@@ -465,7 +464,7 @@ class TestCBSIntegration(unittest.IsolatedAsyncioTestCase):
         finally:
             await sched.stop()
 
-    @patch("pace.server.router.continuous_batch_scheduler.aiohttp.ClientSession")
+    @patch("pace.server.router.decode_client.aiohttp.ClientSession")
     async def test_cancellation_drains(self, mock_session_cls):
         MixedStepMockFactory.create_mock(mock_session_cls, complete_after_decodes=999)
         sched = self._sched()

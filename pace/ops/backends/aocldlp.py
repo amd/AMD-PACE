@@ -6,7 +6,7 @@
 
 import os
 import warnings
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -19,16 +19,20 @@ from pace.ops.enum import OperatorType, FusedOperatorType, BackendType, DataType
 
 
 @backend_registry.register(
-    OperatorType.LINEAR, BackendType.AOCLDLP, [DataType.BFLOAT16]
+    OperatorType.LINEAR,
+    BackendType.AOCLDLP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class AOCLDLPLinear(BackendBase):
     """
     AOCL-DLP backend for linear (fully connected) layers.
 
     Executes matrix multiplication using AMD AOCL-DLP libraries with bfloat16
-    support. Weights are preprocessed (transposed and optionally reordered via
-    AOCL-DLP reshape); inputs are normalized to 3D [batch, seq_len, K] for
-    the underlying ops.
+    and float16. Weights are preprocessed (transposed and optionally reordered
+    via AOCL-DLP reshape); inputs are normalized to 3D [batch, seq_len, K].
+
+    MergedMLP with this backend is composed from LINEAR + FUSEDLINEAR* children
+    (no separate fused-MLP holder).
     """
 
     def preprocess(self, layer):
@@ -49,7 +53,6 @@ class AOCLDLPLinear(BackendBase):
         """
         weight = layer.weight.data
 
-        # Transpose weight from [N, K] to [K, N] format
         weight = torch.transpose(weight, 0, 1).contiguous()
 
         # Default 1 (enabled). "1" enabled, "0" disabled. Other: warn and enable.
@@ -67,43 +70,39 @@ class AOCLDLPLinear(BackendBase):
                 )
             use_dlp_reshape = True
 
-        # Apply AOCL-DLP reshape if enabled and dtype is bfloat16
-        if use_dlp_reshape and weight.dtype == torch.bfloat16:
+        if use_dlp_reshape and weight.dtype in (torch.bfloat16, torch.float16):
             weight = torch.ops.pace.aocl_dlp_reshape_weights(weight)
 
-        # Update layer weight with preprocessed weight. No gradient is required
-        # for the preprocessed weight, set to False explicitly.
+        # Inference-only: preprocessed weight must not require grad.
         layer.weight = nn.Parameter(weight, requires_grad=False)
 
-    def preprocess_input(self, input: torch.Tensor) -> torch.Tensor:
+    def preprocess_input(self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Size]:
         """
         Preprocess the input tensor to ensure it has the correct shape.
 
-        AOCL-DLP operations expect 3D input [batch, seq_len, K]. Stores
-        original leading dimensions in self.orig_shape for postprocess_output.
+        AOCL-DLP operations expect 3D input [batch, seq_len, K].
 
         Args:
             input: Tensor with last dimension K (in_features). May be 2D or 3+ D.
 
         Returns:
-            Tensor of shape [batch, seq_len, K] (3D), view/reshape of input.
+            Tensor of shape [batch, seq_len, K] (3D), view/reshape of input,
+            together with the original leading dimensions.
         """
-        # Store original shape for postprocessing
-        self.orig_shape = input.shape[:-1]
+        orig_shape = input.shape[:-1]
 
         if input.dim() < 3:
-            # Reshape to 3D by adding dimensions
             for _ in range(3 - input.dim()):
                 input = input.unsqueeze(0)
         elif input.dim() > 3:
-            # Flatten all dimensions except the last one
             input = input.reshape(-1, input.size(-1))
-            # Then add batch dimension
             input = input.unsqueeze(0)
 
-        return input
+        return input, orig_shape
 
-    def postprocess_output(self, output: torch.Tensor) -> torch.Tensor:
+    def postprocess_output(
+        self, output: torch.Tensor, orig_shape: torch.Size
+    ) -> torch.Tensor:
         """
         Postprocess the output tensor to restore the original shape.
 
@@ -112,12 +111,12 @@ class AOCLDLPLinear(BackendBase):
 
         Args:
             output: Tensor of shape [batch, seq_len, N] from execute.
+            orig_shape: The original leading dimensions, from preprocess_input.
 
         Returns:
             Tensor with shape (*orig_shape, N) matching the original input.
         """
-        # Reshape output to match original input shape
-        output = output.reshape(*self.orig_shape, -1)
+        output = output.reshape(*orig_shape, -1)
         return output
 
     def execute(
@@ -137,20 +136,21 @@ class AOCLDLPLinear(BackendBase):
         Returns:
             Output tensor with shape (*orig_input_dims, N).
         """
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.aocl_dlp_linear_plain(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARRELU, BackendType.AOCLDLP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARRELU,
+    BackendType.AOCLDLP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class AOCLDLPFusedLinearRelu(AOCLDLPLinear):
     """
     AOCL-DLP backend for fused linear + ReLU.
 
     Same as AOCLDLPLinear but applies ReLU after the linear transform.
-    Registered for FusedOperatorType.FUSEDLINEARRELU with bfloat16.
     """
 
     def preprocess(self, layer):
@@ -174,24 +174,20 @@ class AOCLDLPFusedLinearRelu(AOCLDLPLinear):
         Returns:
             Output tensor with shape (*orig_input_dims, N), ReLU applied.
         """
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.aocl_dlp_linear_relu(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARGELU, BackendType.AOCLDLP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARGELU,
+    BackendType.AOCLDLP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class AOCLDLPFusedLinearGelu(AOCLDLPLinear):
-    """
-    AOCL-DLP backend for fused linear + GELU.
-
-    Same as AOCLDLPLinear but applies GELU after the linear transform.
-    Registered for FusedOperatorType.FUSEDLINEARGELU with bfloat16.
-    """
+    """AOCL-DLP backend for fused linear + GELU."""
 
     def preprocess(self, layer):
-        """Preprocess the underlying linear layer's weights (transpose and optional reshape)."""
         super().preprocess(layer.linear)
 
     def execute(
@@ -211,24 +207,20 @@ class AOCLDLPFusedLinearGelu(AOCLDLPLinear):
         Returns:
             Output tensor with shape (*orig_input_dims, N), GELU applied.
         """
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.aocl_dlp_linear_gelu(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARSILU, BackendType.AOCLDLP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARSILU,
+    BackendType.AOCLDLP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class AOCLDLPFusedLinearSilU(AOCLDLPLinear):
-    """
-    AOCL-DLP backend for fused linear + SiLU (Swish).
-
-    Same as AOCLDLPLinear but applies SiLU after the linear transform.
-    Registered for FusedOperatorType.FUSEDLINEARSILU with bfloat16.
-    """
+    """AOCL-DLP backend for fused linear + SiLU (Swish)."""
 
     def preprocess(self, layer):
-        """Preprocess the underlying linear layer's weights (transpose and optional reshape)."""
         super().preprocess(layer.linear)
 
     def execute(
@@ -248,25 +240,24 @@ class AOCLDLPFusedLinearSilU(AOCLDLPLinear):
         Returns:
             Output tensor with shape (*orig_input_dims, N), SiLU applied.
         """
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.aocl_dlp_linear_silu(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARMUL, BackendType.AOCLDLP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARMUL,
+    BackendType.AOCLDLP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class AOCLDLPFusedLinearMul(AOCLDLPLinear):
     """
     AOCL-DLP backend for fused linear + element-wise multiply.
 
-    Computes (linear(input) * mul) using AOCL-DLP. Both input and mul are
-    preprocessed to 3D; the result is postprocessed to match original input shape.
-    Registered for FusedOperatorType.FUSEDLINEARMUL with bfloat16.
+    Computes (linear(input) * mul). Used by MergedMLP gate/up composition.
     """
 
     def preprocess(self, layer):
-        """Preprocess the underlying linear layer's weights (transpose and optional reshape)."""
         super().preprocess(layer.linear)
 
     def execute(
@@ -288,7 +279,7 @@ class AOCLDLPFusedLinearMul(AOCLDLPLinear):
         Returns:
             Output tensor with shape (*orig_input_dims, N), (linear(input) * mul).
         """
-        input = self.preprocess_input(input)
-        mul = self.preprocess_input(mul)
+        input, orig_shape = self.preprocess_input(input)
+        mul, _ = self.preprocess_input(mul)
         output = torch.ops.pace.aocl_dlp_linear_mul(input, mul, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)

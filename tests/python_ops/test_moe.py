@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch.testing._internal.common_utils import TestCase
 
 from pace.llm.configs import OperatorConfig
+from pace.ops.base import BackendBase
 from pace.ops.enum import BackendType, DataType
 from pace.ops.linear import Linear
 from pace.ops.moe import MoEConfig, MoEExperts
@@ -409,6 +410,21 @@ class TestMoEExpertsTPP(TestCase):
         self.assertTrue(tpp._folded_shared)
         x = torch.randn(16, 128, dtype=torch.bfloat16) * 0.1
         self.assertEqual(tpp(x).float(), native(x).float(), atol=3e-2, rtol=3e-2)
+
+    def test_tpp_recursive_preprocess_keeps_expert_linears_native(self):
+        """The fused TPP engine owns expert packing; expert linears must not repack."""
+        cfg = MoEConfig(hidden_size=128, intermediate_size=256, num_experts=4, topk=2)
+        moe = MoEExperts(cfg, backend_impl=BackendType.TPP, dtype=DataType.BFLOAT16)
+
+        for _, module in moe.named_modules():
+            backend = getattr(module, "backend", None)
+            if isinstance(backend, BackendBase):
+                backend.preprocess(module)
+
+        for proj in (moe.gate_projs[0], moe.up_projs[0], moe.down_projs[0]):
+            self.assertEqual(proj.backend_impl, BackendType.NATIVE)
+        x = torch.randn(4, 128, dtype=torch.bfloat16)
+        self.assertEqual(moe(x).shape, x.shape)
 
     def test_default_operator_config_runs_fused_tpp(self):
         config = OperatorConfig()

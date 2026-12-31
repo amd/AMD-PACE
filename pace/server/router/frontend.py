@@ -13,15 +13,14 @@ Responsibilities limited to:
   - CLI argument parsing
   - uvicorn launch
 
-API route handlers live in request_handler.py; streaming in streaming.py;
-scheduling in scheduler.py; engine communication in engine_client.py.
+API route handlers live under request_handler.py and per-API packages;
+scheduling in scheduler.py; engine communication in decode_client.py.
 """
 
 import argparse
 import asyncio
 import json
 
-import aiohttp
 import uvicorn
 from fastapi import FastAPI
 from prometheus_client import make_asgi_app
@@ -30,15 +29,26 @@ import uvloop
 
 asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
 
-from transformers import AutoTokenizer
-
+from pace.server import transport
+from pace.server.engine.utils import _is_encoder_arch
 from pace.server.router.continuous_batch_scheduler import ContinuousBatchScheduler
-from pace.server.router.request_handler import router as api_router, set_dependencies
+from pace.server.router.decode_client import _make_timeout
+from pace.server.router.encoder_runtime import (
+    close_encoder_backends,
+    set_engine_instances,
+)
+from pace.server.router.request_handler import (
+    router as api_router,
+    set_dependencies,
+)
 from pace.server.router.scheduler import IterativeScheduler, PrefillFirstScheduler
-from pace.server.router.streaming import set_scheduler
+from pace.server.router.stream_drain import set_scheduler
+from pace.server.router.tool_parsers import ToolParserManager
 from pace.server.router.tokenizer_utils import init_tokenizer
-from pace.server.router.utils import http_config
+from pace.server.router.utils import engine_request_url, engine_session
+from pace.server.utils import build_engine_instance_urls
 from pace.llm.generation.config import resolve_generation_backend_config
+from pace.llm.models.hf_utils import load_tokenizer
 from pace.utils.logging import PACE_DEBUG, PACE_INFO, PACE_WARNING
 
 app = FastAPI()
@@ -46,6 +56,72 @@ app.include_router(api_router)
 
 metrics_app = make_asgi_app()
 app.mount("/metrics", metrics_app)
+
+
+def resolve_engine_urls(args) -> list[str]:
+    """Backend engine URLs from ``--server_host/--server_port/--server_uds``.
+
+    Instance *i* listens on ``server_port + i`` (TCP) or ``<server_uds>.<i>`` (UDS).
+    """
+    return build_engine_instance_urls(
+        host=args.server_host,
+        base_port=args.server_port,
+        uds_base=getattr(args, "server_uds", None),
+        num_instances=args.num_engine_instances,
+    )
+
+
+def instance_model_config(primary_config: dict, model: str, is_encoder: bool) -> dict:
+    config = dict(primary_config, modelId=model)
+    if is_encoder:
+        config.pop("spec_config", None)
+        config.pop("generation_backend_config", None)
+    return config
+
+
+async def configure_engine_instance(
+    instance_id: int,
+    engine_url: str,
+    primary_config: dict,
+    model: str,
+    is_encoder: bool,
+) -> None:
+    """Load the model on one engine; raises if an encoder engine rejects it."""
+    PACE_INFO(
+        f"Configuring engine instance {instance_id} at {engine_url} "
+        f"(model={model}, encoder={is_encoder})"
+    )
+    async with engine_session(engine_url, timeout=_make_timeout()) as client:
+        async with client.post(
+            engine_request_url(engine_url, "/config_server"),
+            json={
+                "modelConfig": instance_model_config(primary_config, model, is_encoder)
+            },
+        ) as response:
+            if response.status != 200:
+                raise RuntimeError(
+                    f"engine instance {instance_id} rejected its config: "
+                    f"{response.status} - {await response.text()}"
+                )
+            PACE_INFO(
+                f"Engine instance {instance_id} configured: {await response.json()}"
+            )
+        if not is_encoder:
+            return
+        async with client.get(
+            engine_request_url(engine_url, "/encoder_models")
+        ) as response:
+            body = await response.json() if response.status == 200 else {}
+        served = {
+            str(item.get("key") or item.get("name") or "").strip().lower()
+            for item in (body.get("models") or [])
+            if isinstance(item, dict)
+        }
+        if model.strip().lower() not in served:
+            raise RuntimeError(
+                f"engine instance {instance_id} does not serve encoder '{model}' "
+                f"(it reports: {sorted(served) or 'none'})"
+            )
 
 
 def _optional_json(value, warning):
@@ -76,14 +152,19 @@ def build_model_config(args):
     model_config = {
         "modelId": args.model,
         "dataType": args.dtype.lower(),
-        "norm_backend": op_config.get("norm_backend", ""),
-        "qkv_projection_backend": op_config.get("qkv_projection_backend", ""),
-        "attention_backend": op_config.get("attention_backend", ""),
-        "gated_deltanet_backend": op_config.get("gated_deltanet_backend", ""),
-        "out_projection_backend": op_config.get("out_projection_backend", ""),
-        "mlp_backend": op_config.get("mlp_backend", ""),
-        "lm_head_backend": op_config.get("lm_head_backend", ""),
     }
+    for key in (
+        "norm_backend",
+        "qkv_projection_backend",
+        "attention_backend",
+        "gated_deltanet_backend",
+        "out_projection_backend",
+        "mlp_backend",
+        "lm_head_backend",
+        "rope_backend",
+    ):
+        if key in op_config:
+            model_config[key] = op_config[key]
     if getattr(args, "kv_cache_type", None) is not None:
         model_config["kvCacheType"] = args.kv_cache_type
     if spec_config:
@@ -111,50 +192,57 @@ def resolve_serve_type(args) -> str:
     return args.serve_type
 
 
+async def configure_engines(
+    engine_urls: list[str],
+    primary_config: dict,
+    model: str,
+    is_encoder: bool,
+    *,
+    encoder_pack: bool = False,
+    encoder_max_num_seqs: int = 64,
+    encoder_max_num_tokens: int = 0,
+) -> None:
+    """Configure every backend instance and register URLs for request routing."""
+    PACE_INFO(f"Configuring {len(engine_urls)} engine instance(s)")
+    for instance_id, engine_url in enumerate(engine_urls):
+        try:
+            await configure_engine_instance(
+                instance_id, engine_url, primary_config, model, is_encoder
+            )
+        except Exception as e:
+            if is_encoder:
+                raise RuntimeError(
+                    f"Encoder engine instance {instance_id} ({model}) failed to "
+                    f"start: {e}"
+                ) from e
+            PACE_DEBUG(f"Error configuring engine instance {instance_id}: {e!r}")
+            PACE_WARNING(
+                f"Engine instance {instance_id} will start without pre-loading model."
+            )
+    set_engine_instances(
+        model,
+        engine_urls,
+        is_encoder,
+        encoder_pack=encoder_pack and is_encoder,
+        encoder_max_num_seqs=encoder_max_num_seqs,
+        encoder_max_num_tokens=encoder_max_num_tokens,
+    )
+
+
 def startup_event_wrapper(args):
     @app.on_event("startup")
     async def startup_event():
         """Configure all backend engine instances and start the scheduler."""
-        config_payload = {"modelConfig": build_model_config(args)}
-
-        num_instances = args.num_engine_instances
-        PACE_INFO(f"Configuring {num_instances} engine instance(s)")
-
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(
-                total=http_config.total,
-                connect=http_config.connect,
-                sock_connect=http_config.sock_connect,
-                sock_read=http_config.sock_read,
-            )
-        ) as client:
-            for instance_id in range(num_instances):
-                instance_port = args.server_port + instance_id
-                config_url = f"http://{args.server_host}:{instance_port}/config_server"
-
-                try:
-                    PACE_INFO(
-                        f"Configuring engine instance {instance_id} at port {instance_port} with model={args.model}, dtype={args.dtype.lower()}, kv_cache_type={args.kv_cache_type}"
-                    )
-                    async with client.post(config_url, json=config_payload) as response:
-                        if response.status == 200:
-                            PACE_INFO(
-                                f"Engine instance {instance_id} configured successfully: {await response.json()}"
-                            )
-                        else:
-                            error_text = await response.text()
-                            error_msg = f"Failed to configure engine instance {instance_id}: {response.status} - {error_text}"
-                            PACE_WARNING(error_msg)
-
-                except Exception as e:
-                    PACE_DEBUG(f"Error configuring engine instance {instance_id}: {e}")
-                    PACE_WARNING(
-                        f"Engine instance {instance_id} will start without pre-loading model. You can configure it later via API."
-                    )
-
-        PACE_INFO(
-            f"All {num_instances} engine instance(s) are running. You can now send requests."
+        await configure_engines(
+            args._engine_urls,
+            build_model_config(args),
+            args.model,
+            args._is_encoder,
+            encoder_pack=args.encoder_pack,
+            encoder_max_num_seqs=args.encoder_max_num_seqs,
+            encoder_max_num_tokens=args.encoder_max_num_tokens,
         )
+        PACE_INFO("All engine instance(s) configured. You can now send requests.")
 
         asyncio.create_task(scheduler.start())
         PACE_INFO("Frontend started and scheduler initialized")
@@ -164,6 +252,7 @@ def startup_event_wrapper(args):
 async def shutdown_event():
     """Stop the scheduler gracefully."""
     await scheduler.stop()
+    await close_encoder_backends()
     PACE_INFO("Frontend shutting down")
 
 
@@ -174,10 +263,11 @@ def main(args):
     else:
         PACE_INFO("Setting FastAPI/uvicorn log level to DEFAULT")
         args.fastapi_log_level = uvicorn.config.LOGGING_CONFIG
-    uvicorn.run(
+    transport.run_app(
         app,
         host=args.router_host,
         port=args.router_port,
+        uds=getattr(args, "router_uds", None),
         log_config=args.fastapi_log_level,
     )
 
@@ -189,12 +279,26 @@ def parse_router_arguments():
     )
     parser.add_argument("--router_port", type=int, help="Port to bind the server")
     parser.add_argument(
+        "--router_uds",
+        type=str,
+        default=None,
+        help="Path to a Unix domain socket for the router (XOR: when set, "
+        "the router listens on UDS only, no TCP).",
+    )
+    parser.add_argument(
         "--server_host",
         type=str,
         help="Host address to bind the backend inference server",
     )
     parser.add_argument(
         "--server_port", type=int, help="Port to bind the backend inference server"
+    )
+    parser.add_argument(
+        "--server_uds",
+        type=str,
+        default=None,
+        help="Socket base path of the backend engines: instance i listens on "
+        "<base>.<i> (UDS only, no TCP).",
     )
     parser.add_argument("--model", type=str, help="Model name to load")
     parser.add_argument("--dtype", type=str, help="Data type for the model")
@@ -261,6 +365,45 @@ def parse_router_arguments():
         default=0,
         help="Max prefill chunk size (0=no cap) for continuous_batch scheduler",
     )
+    parser.add_argument(
+        "--encoder_pack",
+        action="store_true",
+        help=(
+            "Coalesce concurrent encode requests per replica while a forward is "
+            "in flight (encoder models only)."
+        ),
+    )
+    parser.add_argument(
+        "--encoder_max_num_seqs",
+        type=int,
+        default=64,
+        help="Max sequences per packed encode forward when --encoder_pack is set",
+    )
+    parser.add_argument(
+        "--encoder_max_num_tokens",
+        type=int,
+        default=0,
+        help=(
+            "Max total tokens per packed encode forward when --encoder_pack is "
+            "set; 0 means no token-sum cap"
+        ),
+    )
+
+    parser.add_argument(
+        "--enable_auto_tool_choice",
+        action="store_true",
+        help="Let the model choose tools on /v1/chat/completions and /v1/responses",
+    )
+    parser.add_argument(
+        "--tool_call_parser",
+        type=str,
+        default=None,
+        help=(
+            "Tool-call parser name when --enable_auto_tool_choice is set "
+            f"({{{','.join(ToolParserManager.list_registered())}}}). Defaults to "
+            "architecture-based selection when omitted."
+        ),
+    )
     args = parser.parse_args()
     return args
 
@@ -275,11 +418,9 @@ if __name__ == "__main__":
     PACE_INFO(f"Using {args.serve_type} scheduler")
     PACE_INFO(f"Scheduler-Wide statistics enabled: {args.scheduler_metrics_enabled}")
 
-    engine_urls = []
-    for instance_id in range(args.num_engine_instances):
-        instance_port = args.server_port + instance_id
-        engine_url = f"http://{args.server_host}:{instance_port}"
-        engine_urls.append(engine_url)
+    args._engine_urls = resolve_engine_urls(args)
+    args._is_encoder = _is_encoder_arch(args.model)
+    engine_urls = [] if args._is_encoder else args._engine_urls
 
     PACE_INFO(
         f"Initializing scheduler with {len(engine_urls)} engine instance(s): {engine_urls}"
@@ -325,8 +466,7 @@ if __name__ == "__main__":
         raise ValueError(f"Unknown serve_type: {args.serve_type}")
 
     PACE_INFO(f"Loading tokenizer for model: {args.model}")
-    # fix_mistral_regex only changes Mistral tokenizers saved with the faulty pre-tokenizer regex.
-    tokenizer = AutoTokenizer.from_pretrained(args.model, fix_mistral_regex=True)
+    tokenizer = load_tokenizer(args.model)
     PACE_INFO("Tokenizer loaded successfully")
 
     init_tokenizer(tokenizer)

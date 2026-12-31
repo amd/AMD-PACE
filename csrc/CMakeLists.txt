@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -16,7 +16,7 @@ set(ALL_CPP_FILES
 
 add_library(${LIBRARY_NAME} SHARED ${ALL_CPP_FILES})
 add_dependencies(${LIBRARY_NAME} jit_backend libxsmm libaocl-dlp)
-target_compile_features(${LIBRARY_NAME} PRIVATE cxx_std_17)
+target_compile_features(${LIBRARY_NAME} PRIVATE cxx_std_20)
 
 # Automatic clang-format with the flag ENABLE_CLANG_FORMAT
 if(ENABLE_CLANG_FORMAT)

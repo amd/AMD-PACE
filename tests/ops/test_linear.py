@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2024 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -125,7 +125,7 @@ class TestLinear(TestCase):
     def test_linear_invalid_input_dtype(self):
         inputs, weights, bias = prepare_linear_input(1, torch.bfloat16)
         with self.assertRaisesRegex(
-            RuntimeError, "only support the dtypes float and bfloat16"
+            RuntimeError, "only support the dtypes float, bfloat16 and float16"
         ):
             torch.ops.pace.linear(
                 inputs.to(torch.int32), weights.to(torch.int32), bias.to(torch.int32)
@@ -169,7 +169,7 @@ class TestLinear(TestCase):
     def test_linear_invalid_input_dtype_relu(self):
         inputs, weights, bias = prepare_linear_input(1, torch.bfloat16)
         with self.assertRaisesRegex(
-            RuntimeError, "only support the dtypes float and bfloat16"
+            RuntimeError, "only support the dtypes float, bfloat16 and float16"
         ):
             torch.ops.pace.linear_relu(
                 inputs.to(torch.int32), weights.to(torch.int32), bias.to(torch.int32)

@@ -19,9 +19,7 @@ import time
 import traceback
 from typing import Dict, List, Set, Tuple, Union
 
-import aiohttp
-
-from pace.server.router.engine_client import (
+from pace.server.router.decode_client import (
     _make_timeout,
     build_mixed_step_payload,
     clear_concluded_request,
@@ -31,7 +29,7 @@ from pace.server.router.engine_client import (
     process_mixed_step_prefills,
 )
 from pace.server.router.scheduler import Scheduler
-from pace.server.router.utils import Request, RequestStatus
+from pace.server.router.utils import Request, RequestStatus, engine_session
 from pace.utils.logging import PACE_DEBUG, PACE_INFO, PACE_WARNING
 
 WorkItem = Tuple[Request, int, int]
@@ -147,7 +145,7 @@ class ContinuousBatchScheduler(Scheduler):
         PACE_INFO(f"[CBS WORKER-{worker_id}] Started (engine: {engine_url})")
 
         try:
-            async with aiohttp.ClientSession(timeout=_make_timeout()) as session:
+            async with engine_session(engine_url, timeout=_make_timeout()) as session:
                 while self.is_running:
                     # Drain cancellations
                     cancelled = self.cancelled_requests_per_worker[worker_id]

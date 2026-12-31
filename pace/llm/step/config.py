@@ -17,6 +17,7 @@ from pace.llm.generation.config import (
     register_generation_backend_config,
 )
 from pace.llm.step.backend import StepGenerationBackend
+from pace.utils.dtype import runtime_dtype
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_WARNING
 
 # Below this yield, a speculation round costs more than the plain decode step it replaces.
@@ -84,7 +85,7 @@ class StepGenerationBackendConfig(GenerationBackendConfig):
         gpu_index: CUDA/HIP device ordinal for the prefix.
         cpu_threads: Threads for the residual. None leaves the torch default.
         residual_backend: "pace" uses the libxsmm kernels, "torch" plain ops, "auto" prefers PACE and falls back.
-        speculation: "on", "off", or "auto". "off" decodes one token per full-model forward, which is plain tensor parallelism. "auto" stops speculating if the yield falls below `min_tokens_per_step`.
+        speculation: "on", "off", or "auto". "off" decodes one token per full-model forward, which is plain tensor parallelism. "auto" stops speculating if the yield falls below `min_tokens_per_step`, and does not draft while the whole FFN is on the GPU.
         min_tokens_per_step: Rolling tokens per step below which `speculation="auto"` stops.
         speculation_window: Rounds averaged before the auto decision is taken.
         draft_kv_window: Cap on the context the draft attends to. None lets the draft see everything.
@@ -175,7 +176,10 @@ class StepGenerationBackendConfig(GenerationBackendConfig):
         Returns:
             bool: True when the packed kernel path is reachable.
         """
-        return self.residual_backend != "torch" and dtype == torch.bfloat16
+        return self.residual_backend != "torch" and (
+            dtype == torch.bfloat16
+            or (dtype == torch.float16 and bool(torch.ops.pace.cpu_has_avx512fp16()))
+        )
 
     def check_residual_backend(self, dtype: torch.dtype) -> None:
         """
@@ -185,8 +189,11 @@ class StepGenerationBackendConfig(GenerationBackendConfig):
             dtype: Runtime dtype.
         """
         PACE_LLM_ASSERT(
-            self.residual_backend != "pace" or dtype == torch.bfloat16,
-            f"the PACE residual kernels are bfloat16 only, got {dtype}; use residual_backend 'auto' or 'torch'",
+            self.residual_backend != "pace"
+            or dtype == torch.bfloat16
+            or (dtype == torch.float16 and bool(torch.ops.pace.cpu_has_avx512fp16())),
+            f"the PACE residual kernels need bfloat16, or float16 with AVX512_FP16, got {dtype}; "
+            "use residual_backend 'auto' or 'torch'",
         )
 
     def initialize_backend(
@@ -208,6 +215,7 @@ class StepGenerationBackendConfig(GenerationBackendConfig):
 
         STeP keeps its own HuggingFace model and KV caches, so the native cache and operator settings have nothing to act on. Their defaults are accepted and anything else is refused.
         """
+        dtype = runtime_dtype(dtype)
         self.check_shared_settings(
             serving=serving,
             dtype=dtype,

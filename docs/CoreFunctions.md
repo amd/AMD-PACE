@@ -47,6 +47,6 @@ This method provides an API to python to log messages to the console.
     pacelogger(logLevel.INFO, message)
     ```
 
-The logging can be controlled by setting the environment variable `PACE_LOG_LEVEL`. Refer to [README](../README.md#verbose) for more details.
+    The logging can be controlled by setting the environment variable `PACE_LOG_LEVEL`. Refer to the [Performance Guide](PerformanceGuide.md#profiling) for more details.
 
 More information for developers can be found [here](./Contributing.md#logging-in-amd-pace)

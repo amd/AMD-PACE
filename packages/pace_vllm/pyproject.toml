@@ -32,6 +32,10 @@ Issues        = "https://github.com/amd/amd-pace/issues"
 [project.entry-points."vllm.platform_plugins"]
 pace = "pace_vllm:register"
 
+# vLLM-SR http_classify on /classify. Opt-in: vLLM loads endpoint plugins only when named in VLLM_PLUGINS.
+[project.entry-points."vllm.endpoint_plugins"]
+pace_vllm_sr = "pace_vllm.vllm_sr:VllmSrPlugin"
+
 [tool.setuptools_scm]
 root = "../.."
 relative_to = "pyproject.toml"

@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -13,7 +13,27 @@ from typing import List, Optional
 import torch
 
 from utils import PACE_LLM_ASSERT
-from datastructs import ModelArgs, GenerationArgs, TokenArgs, BenchmarkArgs
+from datastructs import (
+    ModelArgs,
+    GenerationArgs,
+    TokenArgs,
+    BenchmarkArgs,
+    MultiInstanceArgs,
+)
+
+# Local rather than pace.utils.dtype: HF, vLLM and ZenTorch runs must not need
+# PACE installed. "auto" stays a string: PACE resolves it per model, and HF and
+# vLLM accept it.
+DTYPES = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "float16": torch.float16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+    "float": torch.float32,
+    "auto": "auto",
+}
 
 
 def check_if_lib_available(packages: List[str]):
@@ -40,11 +60,6 @@ def verify_input_config(spec_config: Optional[dict], generation_args: dict):
         PACE_LLM_ASSERT(
             input_tokens is None,
             "input_tokens must be omitted or null when spec_config is provided.",
-        )
-        PACE_LLM_ASSERT(
-            generation_args["batch_size"] == 1,
-            "Speculative decoding benchmarks require batch_size=1 "
-            "to avoid input padding.",
         )
         return
 
@@ -77,17 +92,57 @@ def verify_and_convert_operators(operators: dict) -> dict:
         op_key = LLMOperatorType(key)
         if op_key == LLMOperatorType.Attention:
             PACE_LLM_ASSERT(
-                value in [b.value for b in AttentionBackendType],
-                f"Unsupported attention backend: {value}, only {list([b.value for b in AttentionBackendType])} are supported.",
+                value.upper() in AttentionBackendType.__members__,
+                f"Unsupported attention backend: {value}, "
+                f"only {list(AttentionBackendType.__members__)} are supported.",
             )
-            verified_operators[op_key] = AttentionBackendType(value)
+            verified_operators[op_key] = AttentionBackendType[value.upper()]
         else:
             PACE_LLM_ASSERT(
-                value in [backend.value for backend in LLMBackendType],
-                f"Unsupported backend type: {value}, only {list([value.value for value in LLMBackendType])} are supported.",
+                value.upper() in LLMBackendType.__members__,
+                f"Unsupported backend type: {value}, "
+                f"only {list(LLMBackendType.__members__)} are supported.",
             )
-            verified_operators[op_key] = LLMBackendType(value)
+            verified_operators[op_key] = LLMBackendType[value.upper()]
     return verified_operators
+
+
+def parse_multi_instance_config(value: Optional[dict]) -> Optional[MultiInstanceArgs]:
+    if value is None:
+        return None
+    PACE_LLM_ASSERT(
+        isinstance(value, dict), "multi_instance must be an object or null."
+    )
+    required = {"total_cores", "num_instances"}
+    missing = required - value.keys()
+    PACE_LLM_ASSERT(
+        not missing,
+        f"multi_instance is missing required fields: {sorted(missing)}",
+    )
+    for field_name in required:
+        PACE_LLM_ASSERT(
+            isinstance(value[field_name], int)
+            and not isinstance(value[field_name], bool),
+            f"multi_instance.{field_name} must be an integer.",
+        )
+    for field_name in ("numa_corebind", "numa_membind"):
+        PACE_LLM_ASSERT(
+            value.get(field_name) is None or isinstance(value[field_name], str),
+            f"multi_instance.{field_name} must be a string or null.",
+        )
+    args = MultiInstanceArgs(
+        total_cores=value["total_cores"],
+        num_instances=value["num_instances"],
+        numa_corebind=value.get("numa_corebind"),
+        numa_membind=value.get("numa_membind"),
+    )
+    PACE_LLM_ASSERT(args.total_cores >= 1, "total_cores must be positive.")
+    PACE_LLM_ASSERT(args.num_instances >= 1, "num_instances must be positive.")
+    PACE_LLM_ASSERT(
+        args.num_instances <= args.total_cores,
+        "num_instances cannot exceed total_cores.",
+    )
+    return args
 
 
 def verify_args(args) -> dict:
@@ -124,10 +179,12 @@ def verify_args(args) -> dict:
                 f"Unsupported framework: {framework}, only 'hf', 'vllm', 'vllm_zentorch', 'zentorch' and 'pace' are supported.",
             )
 
-    if config["model_args"]["dtype"] == "bf16":
-        config["model_args"]["dtype"] = torch.bfloat16
-    else:
-        config["model_args"]["dtype"] = torch.float32
+    dtype = str(config["model_args"]["dtype"]).lower()
+    PACE_LLM_ASSERT(
+        dtype in DTYPES,
+        f"Unsupported dtype: {config['model_args']['dtype']}, expected one of {list(DTYPES)}.",
+    )
+    config["model_args"]["dtype"] = DTYPES[dtype]
 
     # Only check if pace is one of the frameworks
     if "llm_operators" in config["model_args"] and "pace" in config["frameworks"]:
@@ -172,6 +229,12 @@ def verify_args(args) -> dict:
     )
 
     PACE_LLM_ASSERT(config["num_runs"] >= 1, "num_runs must be a positive integer.")
+    multi_instance = parse_multi_instance_config(config.get("multi_instance"))
+    config["multi_instance"] = multi_instance
+    PACE_LLM_ASSERT(
+        multi_instance is None or not config["system_metrics"],
+        "system_metrics is not supported with multi_instance.",
+    )
     PACE_LLM_ASSERT(
         config["warmup_runs"] >= 0, "warm_up_runs must be a non-negative integer."
     )
@@ -222,7 +285,7 @@ def get_args() -> BenchmarkArgs:
     #         "llm_operators": {                    // PACE specific operator configurations
     #             "Norm": "NATIVE",
     #             "QKVProjection": "TPP",
-    #             "Attention" : "JIT",
+    #             "Attention" : "SLAB",
     #             "OutProjection": "TPP",
     #             "MLP": "TPP",
     #             "LMHead": "NATIVE"
@@ -292,6 +355,7 @@ def get_args() -> BenchmarkArgs:
         output_dir=config["output_dir"],
         token_args=token_args,
         system_metrics=config["system_metrics"],
+        multi_instance=config["multi_instance"],
     )
 
     return benchmark_args

@@ -5,6 +5,7 @@
 // ******************************************************************************
 
 #include "moe.h"
+#include "weight_policy.h"
 
 namespace pace {
 namespace kernels {
@@ -12,37 +13,25 @@ namespace kernels {
 // Routing-agnostic expert engine: histogram-sort + gather + FFN + scatter.
 // Consumes pre-computed routing (topk_ids / routing_w vectors, `topk` columns
 // per token).
-template <typename GateActivationTPP>
+template <typename GateActivationTPP, typename Policy>
 static at::Tensor run_moe_engine(
     at::Tensor& t_output,
     const at::Tensor& t_hidden,
-    const c10::optional<at::Tensor>& t_wt_gate,
-    const at::Tensor& t_wt_up,
-    const at::Tensor& t_wt_down,
-    const c10::optional<at::Tensor>& t_gate_bias,
-    const c10::optional<at::Tensor>& t_up_bias,
-    const c10::optional<at::Tensor>& t_down_bias,
+    Policy& weights,
     int64_t num_experts,
     int64_t topk,
     std::vector<int64_t>& topk_ids,
     std::vector<float>& routing_w) {
-  bool gated = t_wt_gate.has_value() && t_wt_gate.value().numel() > 0;
+  bool gated = weights.gated();
 
   int64_t num_tokens = t_hidden.size(0);
   int64_t C = t_hidden.size(1);
 
-  // Extract dims from 6D weights: [E, Nk, Nc, 32, Hk, 2]
-  auto wt_gu_sizes = (gated ? t_wt_gate.value() : t_wt_up).sizes();
-  long Nk = wt_gu_sizes[1];
-  long Nc = wt_gu_sizes[2];
+  const auto& shape = weights.shape();
+  long Nk = shape.Nk, Nc = shape.Nc, Hk = shape.Hk;
+  long Nk_d = shape.Nk_d, Nc_d = shape.Nc_d, Hk_d = shape.Hk_d;
   long Hc = C / Nc;
-  long Hk = wt_gu_sizes[4];
   long N = Nk * Hk;
-
-  auto wt_d_sizes = t_wt_down.sizes();
-  long Nk_d = wt_d_sizes[1];
-  long Nc_d = wt_d_sizes[2];
-  long Hk_d = wt_d_sizes[4];
   long K_out = Nk_d * Hk_d;
   long Hc_d = N / Nc_d;
 
@@ -114,26 +103,14 @@ static at::Tensor run_moe_engine(
   auto* output_ptr = t_output.data_ptr<DataType>();
   auto* tile_buf_ptr = t_tile_buf.data_ptr<DataType>();
 
-  bool with_gate_bias = gated && has_bias(t_gate_bias);
-  bool with_up_bias = has_bias(t_up_bias);
-  bool with_down_bias = has_bias(t_down_bias);
-
-  // VLA pointers for 6D weights
-  auto wt_up_vla = GetVLAPtr<DataType>(t_wt_up, {Nk, Nc, Hc * Hk});
-  auto wt_down_vla = GetVLAPtr<DataType>(t_wt_down, {Nk_d, Nc_d, Hc_d * Hk_d});
-
-  auto dummy_6d = at::empty({1, Nk, Nc, 32, Hk, 2}, t_hidden.options());
-  auto wt_gate_t = gated ? t_wt_gate.value() : dummy_6d;
-  auto wt_gate_vla = GetVLAPtr<DataType>(wt_gate_t, {Nk, Nc, Hc * Hk});
-
-  auto dummy_bias_gu = at::empty({1, N}, t_hidden.options());
-  auto dummy_bias_d = at::empty({1, K_out}, t_hidden.options());
-  auto gb_t = with_gate_bias ? t_gate_bias.value() : dummy_bias_gu;
-  auto ub_t = with_up_bias ? t_up_bias.value() : dummy_bias_gu;
-  auto db_t = with_down_bias ? t_down_bias.value() : dummy_bias_d;
-  auto gbias = GetVLAPtr<DataType>(gb_t, {Nk, Hk});
-  auto ubias = GetVLAPtr<DataType>(ub_t, {Nk, Hk});
-  auto dbias = GetVLAPtr<DataType>(db_t, {Nk_d, Hk_d});
+  // FLAT vs SEQ by tiles-per-thread-per-expert. SEQ (one expert at a time, 4*E
+  // barriers) only wins once an expert has enough tiles to fill the cores and
+  // amortize barriers via L3 weight reuse; else FLAT wins. _tpte divides by nt,
+  // so the fixed per-format threshold auto-scales with core count: SEQ engages
+  // only at very large per-expert token counts (big prefill on many cores).
+  int _nt = omp_get_max_threads();
+  int _tpte = (int)(((max_count + BSb - 1) / BSb) * Nk + _nt - 1) / _nt;
+  bool use_flat = (_tpte < Policy::flat_threshold());
 
   // Pre-compute TPPs (JIT outside OMP)
   std::vector<MoEMLPTPPs*> expert_tpps(num_experts, nullptr);
@@ -187,26 +164,8 @@ static at::Tensor run_moe_engine(
       output_ptr,
       tile_buf_ptr,
       tile_elems,
-      wt_gate_vla,
-      wt_up_vla,
-      wt_down_vla,
-      gbias,
-      ubias,
-      dbias,
-      with_gate_bias,
-      with_up_bias,
-      with_down_bias,
   };
-
-  // FLAT vs SEQ by tiles-per-thread-per-expert. SEQ (one expert at a time, 4*E
-  // barriers) only wins once an expert has enough tiles to fill the cores and
-  // amortize barriers via L3 weight reuse; else FLAT wins. _tpte divides by nt,
-  // so this fixed threshold auto-scales with core count: SEQ engages only at
-  // very large per-expert token counts (big prefill on many cores).
-  static int FLAT_THRESH = env2int("PACE_MOE_FLAT_THRESHOLD", 16);
-  int _nt = omp_get_max_threads();
-  int _tpte = (int)(((max_count + BSb - 1) / BSb) * Nk + _nt - 1) / _nt;
-  bool use_flat = (_tpte < FLAT_THRESH);
+  weights.prepare_execution(ctx, use_flat, max_threads, t_hidden.options());
 
   if (use_flat) {
     // Flat path: compact 1D buffers sized to total_assignments (exact), indexed
@@ -217,7 +176,7 @@ static at::Tensor run_moe_engine(
     ctx.perm_ptr = t_perm_flat.data_ptr<DataType>();
     ctx.inter_base = t_inter_flat.data_ptr<DataType>();
     ctx.out_e_base = t_out_flat.data_ptr<DataType>();
-    run_flat_tiles<GateActivationTPP>(ctx);
+    run_flat_tiles<GateActivationTPP>(ctx, weights);
   } else {
     t_perm_input = at::empty({max_count, C}, t_hidden.options());
     t_inter = at::empty({max_count, N}, t_hidden.options());
@@ -225,7 +184,7 @@ static at::Tensor run_moe_engine(
     ctx.perm_ptr = t_perm_input.data_ptr<DataType>();
     ctx.inter_base = t_inter.data_ptr<DataType>();
     ctx.out_e_base = t_expert_out.data_ptr<DataType>();
-    run_expert_seq<GateActivationTPP>(ctx);
+    run_expert_seq<GateActivationTPP>(ctx, weights);
   }
 
   return t_output;
@@ -233,18 +192,13 @@ static at::Tensor run_moe_engine(
 
 // Engine kernel: routing-agnostic. Routing is provided as topk_ids/topk_weights
 // (any scheme, any shared-expert handling already encoded in the arrays).
-template <typename GateActivationTPP>
+template <typename GateActivationTPP, typename Policy>
 static at::Tensor moe_engine_kernel(
     at::Tensor& t_output,
     const at::Tensor& t_hidden,
     const at::Tensor& t_topk_ids,
     const at::Tensor& t_topk_weights,
-    const c10::optional<at::Tensor>& t_wt_gate,
-    const at::Tensor& t_wt_up,
-    const at::Tensor& t_wt_down,
-    const c10::optional<at::Tensor>& t_gate_bias,
-    const c10::optional<at::Tensor>& t_up_bias,
-    const c10::optional<at::Tensor>& t_down_bias,
+    Policy& weights,
     int64_t num_experts) {
   int64_t num_tokens = t_topk_ids.size(0);
   int64_t topk = t_topk_ids.size(1);
@@ -258,46 +212,21 @@ static at::Tensor moe_engine_kernel(
   std::vector<float> routing_w(wts_ptr, wts_ptr + total);
 
   return run_moe_engine<GateActivationTPP>(
-      t_output,
-      t_hidden,
-      t_wt_gate,
-      t_wt_up,
-      t_wt_down,
-      t_gate_bias,
-      t_up_bias,
-      t_down_bias,
-      num_experts,
-      topk,
-      topk_ids,
-      routing_w);
+      t_output, t_hidden, weights, num_experts, topk, topk_ids, routing_w);
 }
 
+template <typename Policy>
 at::Tensor moe_engine_dispatch(
     at::Tensor& t_output,
     const at::Tensor& t_hidden,
     const at::Tensor& t_topk_ids,
     const at::Tensor& t_topk_weights,
-    const c10::optional<at::Tensor>& t_wt_gate,
-    const at::Tensor& t_wt_up,
-    const at::Tensor& t_wt_down,
-    const c10::optional<at::Tensor>& t_gate_bias,
-    const c10::optional<at::Tensor>& t_up_bias,
-    const c10::optional<at::Tensor>& t_down_bias,
+    Policy& weights,
     const std::string& activation,
     int64_t num_experts) {
 #define CALL_ENGINE(ActType)         \
   return moe_engine_kernel<ActType>( \
-      t_output,                      \
-      t_hidden,                      \
-      t_topk_ids,                    \
-      t_topk_weights,                \
-      t_wt_gate,                     \
-      t_wt_up,                       \
-      t_wt_down,                     \
-      t_gate_bias,                   \
-      t_up_bias,                     \
-      t_down_bias,                   \
-      num_experts)
+      t_output, t_hidden, t_topk_ids, t_topk_weights, weights, num_experts)
 
   if (activation == "silu") {
     CALL_ENGINE(SiLUFwdTPP<float>);
@@ -316,6 +245,20 @@ at::Tensor moe_engine_dispatch(
   }
 #undef CALL_ENGINE
 }
+
+#define INSTANTIATE_DISPATCH(Policy)       \
+  template at::Tensor moe_engine_dispatch( \
+      at::Tensor&,                         \
+      const at::Tensor&,                   \
+      const at::Tensor&,                   \
+      const at::Tensor&,                   \
+      Policy&,                             \
+      const std::string&,                  \
+      int64_t);
+
+INSTANTIATE_DISPATCH(BF16WeightPolicy)
+INSTANTIATE_DISPATCH(MXFP4WeightPolicy)
+#undef INSTANTIATE_DISPATCH
 
 } // namespace kernels
 } // namespace pace

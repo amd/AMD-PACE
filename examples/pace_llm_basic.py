@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -74,17 +74,20 @@ def run_pace_llm():
 
     opconfig = OperatorConfig(
         **{
-            LLMOperatorType.Norm: LLMBackendType.NATIVE,
+            LLMOperatorType.Norm: LLMBackendType.AVX512,
             LLMOperatorType.QKVProjection: LLMBackendType.TPP,
-            LLMOperatorType.Attention: AttentionBackendType.JIT,
+            LLMOperatorType.Attention: AttentionBackendType.SLAB,
             LLMOperatorType.OutProjection: LLMBackendType.TPP,
             LLMOperatorType.MLP: LLMBackendType.TPP,
-            LLMOperatorType.LMHead: LLMBackendType.NATIVE,
+            LLMOperatorType.LMHead: LLMBackendType.TPP,
         }
     )
 
     pace_model = LLMModel(
-        model_name, dtype=torch_dtype, kv_cache_type=KVCacheType.BMC, opconfig=opconfig
+        model_name,
+        dtype=torch_dtype,
+        kv_cache_type=KVCacheType.SLAB_POOL,
+        opconfig=opconfig,
     )
 
     gen_kwargs = {

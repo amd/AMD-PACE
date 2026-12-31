@@ -12,7 +12,7 @@ The `test_engine.py` script is a comprehensive testing tool that helps users:
 
 ### `test_get_models()`
 - Validates server accessibility
-- Lists available models
+- Lists the loaded model (empty before `/config_server`)
 - Checks model metadata
 
 ### `test_config_server()`

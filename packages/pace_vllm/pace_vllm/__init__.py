@@ -27,7 +27,7 @@ except Exception:  # pragma: no cover
 
 # Extend this hard-coded range only after end-to-end verification because
 # pace-vllm integrates with vLLM's internal APIs.
-_PACE_VLLM_SUPPORTED_VLLM_RANGE = ">=0.28.0,<=0.30.0"
+_PACE_VLLM_SUPPORTED_VLLM_RANGE = "==0.34.0"
 
 
 # Module-level logger. Re-initialised by `_init_logging()` on first
@@ -46,10 +46,9 @@ def _init_logging() -> None:
     vllm_logger = logging.getLogger("vllm")
     pace_logger = logging.getLogger("pace_vllm")
     pace_logger.setLevel(logging.getLevelName(VLLM_LOGGING_LEVEL))
-    if vllm_logger.handlers and not pace_logger.handlers:
-        for handler in vllm_logger.handlers:
-            pace_logger.addHandler(handler)
-        pace_logger.propagate = False
+    if not pace_logger.handlers:
+        pace_logger.parent = vllm_logger
+        pace_logger.propagate = True
     logger = init_logger("pace_vllm")
 
 
@@ -118,6 +117,24 @@ def _pace_ops_already_registered() -> bool:
         return False
 
 
+def _pace_native_load_lock():
+    """Same lock ``pace`` uses around ``torch.ops.load_library``.
+
+    See ``pace._pace_native_load_lock``. Duplicated so this package can start
+    without ``amd-pace`` installed.
+    """
+    import sys
+    import threading
+    import types
+
+    mod = sys.modules.get("_pace_native_load")
+    if mod is None:
+        mod = types.ModuleType("_pace_native_load")
+        mod.lock = threading.Lock()
+        mod = sys.modules.setdefault("_pace_native_load", mod)
+    return mod.lock
+
+
 def _load_pace_native() -> None:
     """Load the bundled pace C++ library + fake-op snapshot exactly once.
 
@@ -134,34 +151,38 @@ def _load_pace_native() -> None:
 
     import torch
 
-    if not _pace_ops_already_registered():
-        lib_path = Path(__file__).resolve().parent / "lib" / "libpace_cpp.so"
-        torch.ops.load_library(str(lib_path))
-        from . import _fakes_snapshot  # noqa: F401
+    with _pace_native_load_lock():
+        if _ops_loaded:
+            return
+        if not _pace_ops_already_registered():
+            lib_path = Path(__file__).resolve().parent / "lib" / "libpace_cpp.so"
+            torch.ops.load_library(str(lib_path))
+            from . import _fakes_snapshot  # noqa: F401
 
+            logger.info(
+                "pace-vllm: loaded bundled libpace_cpp.so via torch.ops.load_library."
+            )
+        else:
+            logger.info(
+                "pace-vllm: pace ops already registered; skipping load_library "
+                "and _fakes_snapshot import."
+            )
+
+        if not hasattr(torch.ops.pace, "rmsnorm"):
+            raise RuntimeError(
+                "pace-vllm: torch.ops.pace.rmsnorm missing after libpace_cpp.so load"
+            )
+        if not hasattr(torch.classes.pace, "SlabPool"):
+            raise RuntimeError(
+                "pace-vllm: torch.classes.pace.SlabPool missing after "
+                "libpace_cpp.so load"
+            )
         logger.info(
-            "pace-vllm: loaded bundled libpace_cpp.so via torch.ops.load_library."
-        )
-    else:
-        logger.info(
-            "pace-vllm: pace ops already registered; skipping load_library "
-            "and _fakes_snapshot import."
+            "pace-vllm: native surfaces live (torch.ops.pace.rmsnorm, "
+            "torch.classes.pace.SlabPool)."
         )
 
-    if not hasattr(torch.ops.pace, "rmsnorm"):
-        raise RuntimeError(
-            "pace-vllm: torch.ops.pace.rmsnorm missing after libpace_cpp.so load"
-        )
-    if not hasattr(torch.classes.pace, "SlabPool"):
-        raise RuntimeError(
-            "pace-vllm: torch.classes.pace.SlabPool missing after libpace_cpp.so load"
-        )
-    logger.info(
-        "pace-vllm: native surfaces live (torch.ops.pace.rmsnorm, "
-        "torch.classes.pace.SlabPool)."
-    )
-
-    _ops_loaded = True
+        _ops_loaded = True
 
 
 def register() -> "str | None":

@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -97,8 +97,8 @@ class TestPardSpeculativeDecoder(TestCase):
     def test_create_draft_kv_cache_paged(self):
         kv_cache = self.decoder.create_draft_kv_cache(128, KVCacheType.PAGED)
         self.assertIsNotNone(kv_cache)
-        self.assertEqual(kv_cache.cache_type, KVCacheType.PAGED)
-        self.assertEqual(kv_cache.num_layers, 4)
+        self.assertEqual(kv_cache.kv_cache_manager.cache_type, KVCacheType.PAGED)
+        self.assertEqual(kv_cache.kv_cache_manager.num_layers, 4)
 
     def test_speculate_with_paged_cache(self):
         kv_cache = self.decoder.create_draft_kv_cache(128, KVCacheType.PAGED)
@@ -242,6 +242,7 @@ class TestCreateSpeculativeDecoder(TestCase):
             model_name_or_path="/mock/draft",
             pard_token=99999,
             num_speculative_tokens=8,
+            pard2_mode="independent",
         )
         decoder = create_speculative_decoder(config, dtype=torch.bfloat16)
         self.assertIsInstance(decoder, PardSpeculativeDecoder)

@@ -15,10 +15,16 @@ from torch.testing._internal.common_utils import TestCase
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
+    AutoModelForMultimodalLM,
     FineGrainedFP8Config,
     Gemma4TextConfig,
+    Llama4ForCausalLM,
+    Llama4TextConfig,
     LlamaConfig,
     Mistral3Config,
+    Qwen2AudioConfig,
+    VoxtralConfig,
 )
 
 from pace.llm.step.loading import (
@@ -26,6 +32,7 @@ from pace.llm.step.loading import (
     count_parameters,
     is_multimodal,
     load_model,
+    model_class,
     move_to_device,
     on_device,
 )
@@ -43,6 +50,46 @@ class TestConfigHelpers(TestCase):
 
     def test_a_multimodal_config_is_recognised(self):
         self.assertTrue(is_multimodal(Mistral3Config()))
+
+    def test_each_kind_of_checkpoint_loads_through_a_class_that_accepts_it(self):
+        for config, expected in (
+            (tiny_llama(), AutoModelForCausalLM),
+            (Mistral3Config(), AutoModelForImageTextToText),
+            (VoxtralConfig(), AutoModelForMultimodalLM),
+            (Qwen2AudioConfig(), AutoModelForMultimodalLM),
+        ):
+            with self.subTest(model=config.model_type):
+                self.assertIs(model_class(config), expected)
+
+
+@suppress_logging_cls()
+class TestChunkedAttention(TestCase):
+
+    @torch.no_grad()
+    def test_a_missing_chunk_size_becomes_one_chunk_over_the_context(self):
+        # As in Llama Guard 4: every layer is a RoPE layer, which Llama 4 labels chunked, and no chunk size is set.
+        config = Llama4TextConfig(
+            hidden_size=64,
+            intermediate_size=128,
+            intermediate_size_mlp=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            vocab_size=256,
+            max_position_embeddings=512,
+            num_local_experts=0,
+            moe_layers=[],
+            interleave_moe_layer_step=0,
+            no_rope_layers=[1, 1],
+            attention_chunk_size=None,
+        )
+        with tempfile.TemporaryDirectory() as root:
+            Llama4ForCausalLM(config).save_pretrained(root)
+            model = load_model(root, torch.float32)
+        self.assertEqual(model.config.attention_chunk_size, 512)
+        logits = model(input_ids=torch.tensor([[1, 2, 3, 4]])).logits
+        self.assertEqual(logits.shape, (1, 4, 256))
 
 
 @suppress_logging_cls()

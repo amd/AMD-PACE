@@ -15,7 +15,11 @@ default and compare via cosine similarity).
 
 from __future__ import annotations
 
+import json
+import os
+from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Optional, Union
 
 import torch
@@ -34,6 +38,56 @@ class PoolingType(str, Enum):
         if isinstance(value, PoolingType):
             return value
         return PoolingType(str(value).lower())
+
+
+@dataclass(frozen=True)
+class EncodeConfig:
+    """Checkpoint encode defaults (pooling + L2), like ``SamplingConfig`` for decode.
+
+    Loaded from Sentence-Transformers files under a local model directory via
+    ``from_pretrained``. Missing files keep ``CLS`` + ``normalize=True``.
+    """
+
+    pooling: PoolingType = PoolingType.CLS
+    normalize: bool = True
+
+    @classmethod
+    def from_pretrained(cls, model_dir: Union[str, os.PathLike]) -> "EncodeConfig":
+        root = Path(model_dir)
+        pooling = PoolingType.CLS
+        normalize = True
+        pool_rel = "1_Pooling"
+        modules_path = root / "modules.json"
+        if modules_path.is_file():
+            with open(modules_path, encoding="utf-8") as handle:
+                modules = json.load(handle)
+            if isinstance(modules, list):
+                for module in modules:
+                    if not isinstance(module, dict):
+                        continue
+                    type_s = str(module.get("type", "")).lower()
+                    path_s = str(module.get("path", "")).strip()
+                    if "pooling" in type_s and path_s:
+                        pool_rel = path_s
+                        break
+                normalize = any(
+                    "normalize" in str(module.get("type", "")).lower()
+                    or "normalize" in str(module.get("path", "")).lower()
+                    for module in modules
+                    if isinstance(module, dict)
+                )
+
+        pool_path = root / pool_rel / "config.json"
+        if pool_path.is_file():
+            with open(pool_path, encoding="utf-8") as handle:
+                pool_cfg = json.load(handle)
+            if pool_cfg.get("pooling_mode_cls_token"):
+                pooling = PoolingType.CLS
+            elif pool_cfg.get("pooling_mode_lasttoken"):
+                pooling = PoolingType.LAST
+            elif pool_cfg.get("pooling_mode_mean_tokens"):
+                pooling = PoolingType.MEAN
+        return cls(pooling=pooling, normalize=normalize)
 
 
 def pool(

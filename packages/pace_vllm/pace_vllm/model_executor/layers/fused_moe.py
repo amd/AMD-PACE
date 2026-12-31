@@ -17,10 +17,7 @@ from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
     UnquantizedFusedMoEMethod,
 )
 
-try:
-    from vllm.model_executor.layers.fused_moe.router.cpu_router import select_experts
-except ImportError:  # vLLM 0.28
-    from vllm.model_executor.layers.fused_moe.experts.cpu_moe import select_experts
+from vllm.model_executor.layers.fused_moe.router.cpu_router import select_experts
 
 from pace_vllm.model_executor.layers.utils import tpp_prepack_moe
 
@@ -33,7 +30,9 @@ _PACE_SOFTMAX_ROUTER = "pace::moe_route_softmax"
 # Values: auto, pace (validated signatures only), or upstream.
 _ROUTER_OVERRIDE = os.environ.get("PACE_VLLM_ROUTER", "auto").lower()
 
-_VLLM_TO_PACE_ACTIVATION = {"swigluoai": "gptoss_glu"}
+# The TPP kernel has one GELU (see `_GELU_ALIASES` in pace/ops/backends/tpp.py),
+# so vLLM's tanh-approximation name routes to it.
+_VLLM_TO_PACE_ACTIVATION = {"swigluoai": "gptoss_glu", "gelu_tanh": "gelu"}
 
 # The C++ kernel hardcodes vLLM's CPU defaults; layer overrides are rejected.
 _GPTOSS_ALPHA = 1.702

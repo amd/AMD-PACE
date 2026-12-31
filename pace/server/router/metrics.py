@@ -26,23 +26,26 @@ from pace.server.router.utils import (
     generation_tokens_counter,
     requests_total_counter,
     update_cache_gauges,
+    engine_request_url,
+    engine_session,
 )
 from pace.utils.logging import PACE_INFO, PACE_WARNING
 
+_CACHE_STATS_TIMEOUT = aiohttp.ClientTimeout(total=5)
 
-async def fetch_cache_stats(
-    session: aiohttp.ClientSession, engine_url: str
-) -> Dict[str, object]:
+
+async def fetch_cache_stats(engine_url: str) -> Dict[str, object]:
     """GET an engine's ``/cache_stats`` and return its ``cache_stats`` payload.
 
     Raises on any non-200 so callers can log/degrade as they see fit. Shared by
     the periodic metrics loop and the ``/v1/server_metrics`` handler.
     """
-    url = f"{engine_url.rstrip('/')}/cache_stats"
-    async with session.get(url) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"cache_stats returned HTTP {resp.status}")
-        payload = await resp.json()
+    url = engine_request_url(engine_url, "/cache_stats")
+    async with engine_session(engine_url, timeout=_CACHE_STATS_TIMEOUT) as session:
+        async with session.get(url) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"cache_stats returned HTTP {resp.status}")
+            payload = await resp.json()
     return payload.get("cache_stats", {})
 
 
@@ -105,16 +108,14 @@ def aggregate_cache_stats(per_engine: List[Dict[str, object]]) -> Dict[str, obje
     return agg
 
 
-async def fetch_aggregated_cache_stats(
-    session: aiohttp.ClientSession, engine_urls: List[str]
-) -> Dict[str, object]:
+async def fetch_aggregated_cache_stats(engine_urls: List[str]) -> Dict[str, object]:
     """Fetch ``/cache_stats`` from every engine and return the merged view.
 
     Engines that fail to respond are logged and skipped so one bad instance
     can't blank out the whole server's metrics.
     """
     results = await asyncio.gather(
-        *(fetch_cache_stats(session, url) for url in engine_urls),
+        *(fetch_cache_stats(url) for url in engine_urls),
         return_exceptions=True,
     )
     stats: List[Dict[str, object]] = []
@@ -217,19 +218,14 @@ class SchedulerMetrics:
         Prometheus scrapes ``/metrics`` on its own schedule, so gauges must be
         refreshed out-of-band rather than on request. Failures degrade silently.
         """
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=5)
-        ) as session:
-            while is_running_fn():
-                try:
-                    await asyncio.sleep(15)
-                    update_cache_gauges(
-                        await fetch_aggregated_cache_stats(session, engine_urls)
-                    )
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    PACE_WARNING(f"Error in cache metrics loop: {str(e)}")
+        while is_running_fn():
+            try:
+                await asyncio.sleep(15)
+                update_cache_gauges(await fetch_aggregated_cache_stats(engine_urls))
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                PACE_WARNING(f"Error in cache metrics loop: {str(e)}")
 
     async def server_metrics_loop(self, is_running_fn, get_queue_size_fn):
         """Periodically compute server session metrics based on completed requests."""

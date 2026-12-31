@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -13,10 +13,64 @@ from hypothesis import strategies as st
 from torch.testing._internal.common_utils import TestCase
 
 from pace.llm import SamplingConfig
-from pace.llm.configs import SamplingMode, PardSpecDecodeConfig, OperatorConfig
-from pace.llm.ops import LLMOperatorType
-from pace.ops.enum import BackendType
+from pace.llm.configs import (
+    SamplingMode,
+    PardSpecDecodeConfig,
+    OperatorConfig,
+    DEFAULT_LLM_BACKENDS,
+)
+from pace.llm.ops import LLMOperatorType, BackendType
+from pace.llm.attention import AttentionBackendType
 from pace.utils.logging import suppress_logging_cls
+
+
+@suppress_logging_cls()
+class TestOperatorConfigDefaults(TestCase):
+    """The default backend mix is defined once and applied to unset operators."""
+
+    _LINEAR_OPS = (
+        LLMOperatorType.QKVProjection,
+        LLMOperatorType.OutProjection,
+        LLMOperatorType.MLP,
+        LLMOperatorType.LMHead,
+    )
+
+    def test_default_llm_backends_values(self):
+        self.assertEqual(DEFAULT_LLM_BACKENDS[LLMOperatorType.Norm], BackendType.AVX512)
+        self.assertEqual(DEFAULT_LLM_BACKENDS[LLMOperatorType.RoPE], BackendType.AVX512)
+        self.assertEqual(
+            DEFAULT_LLM_BACKENDS[LLMOperatorType.Attention],
+            AttentionBackendType.SLAB,
+        )
+        self.assertEqual(
+            DEFAULT_LLM_BACKENDS[LLMOperatorType.GatedDeltaNet], BackendType.NATIVE
+        )
+        for op in self._LINEAR_OPS:
+            self.assertEqual(DEFAULT_LLM_BACKENDS[op], BackendType.TPP)
+
+    def test_empty_config_resolves_to_defaults(self):
+        """A bare OperatorConfig (offline default path) -> best path."""
+        cfg = OperatorConfig().finalize()
+        self.assertEqual(cfg.norm, BackendType.AVX512)
+        self.assertEqual(cfg.rope, BackendType.AVX512)
+        self.assertEqual(cfg.qkv_projection, BackendType.TPP)
+        self.assertEqual(cfg.out_projection, BackendType.TPP)
+        self.assertEqual(cfg.mlp, BackendType.TPP)
+        self.assertEqual(cfg.lm_head, BackendType.TPP)
+        self.assertEqual(cfg.attention, AttentionBackendType.SLAB)
+        self.assertEqual(cfg.gated_deltanet, BackendType.NATIVE)
+
+    def test_finalize_uses_default_llm_backends_as_source(self):
+        cfg = OperatorConfig().finalize()
+        self.assertEqual(cfg.norm, DEFAULT_LLM_BACKENDS[LLMOperatorType.Norm])
+        self.assertEqual(cfg.mlp, DEFAULT_LLM_BACKENDS[LLMOperatorType.MLP])
+        self.assertEqual(cfg.attention, DEFAULT_LLM_BACKENDS[LLMOperatorType.Attention])
+
+    def test_partial_config_fills_only_unset(self):
+        cfg = OperatorConfig(**{LLMOperatorType.Norm: BackendType.NATIVE}).finalize()
+        self.assertEqual(cfg.norm, BackendType.NATIVE)  # explicit kept
+        self.assertEqual(cfg.qkv_projection, BackendType.TPP)  # default filled
+        self.assertEqual(cfg.attention, AttentionBackendType.SLAB)  # default filled
 
 
 @suppress_logging_cls()
@@ -159,6 +213,17 @@ class TestSamplingConfig(TestCase):
         config1.merge_from(SamplingConfig(seed=7, eos_token_id=[1]))
         self.assertEqual(config1.sampling_seed, 7)
 
+    def test_invalid_seed(self):
+        for seed in (-1, 2**64):
+            with self.subTest(seed=seed):
+                config = SamplingConfig(seed=seed, eos_token_id=[1])
+                with self.assertRaisesRegex(
+                    AssertionError,
+                    r"seed should be between 0 and 2\*\*64 - 1",
+                ):
+                    config.verify_max_new_tokens()
+                    config.finalize()
+
     def test_finalize(self):
         sampling_config = SamplingConfig(
             temperature=0.0,
@@ -273,6 +338,10 @@ class TestPardSpecDecodeConfig(TestCase):
     def test_default_num_speculative_tokens(self):
         config = PardSpecDecodeConfig(model_name_or_path="test-model")
         self.assertEqual(config.num_speculative_tokens, 12)
+
+    def test_default_pard2_mode(self):
+        config = PardSpecDecodeConfig(model_name_or_path="test-model")
+        self.assertEqual(config.pard2_mode, "auto")
 
 
 @suppress_logging_cls()

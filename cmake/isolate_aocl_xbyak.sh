@@ -1,6 +1,16 @@
 #!/bin/sh
-# AOCL-DLP 5.3 and oneDNN bundle incompatible Xbyak symbols. Isolate AOCL's
-# copy while retaining its static JIT registrars.
+# ******************************************************************************
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
+# All rights reserved.
+# Portions of this file consist of AI-generated content
+# ******************************************************************************
+
+# Privatize AOCL's bundled Xbyak: oneDNN also ships Xbyak into libpace_cpp.so;
+# colliding weak symbols make AOCL's JIT call the wrong copy and SIGSEGV on
+# bf16/fp16 GEMM. Partial-link also keeps AOCL static JIT registrars without
+# --whole-archive. aocl_* C API symbols are left alone.
+#
+# args: <ld> <objcopy> <nm> <aocl_static_lib> <out_object> <work_dir>
 set -e
 LD="$1"
 OBJCOPY="$2"

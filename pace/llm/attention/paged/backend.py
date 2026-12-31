@@ -172,8 +172,8 @@ class PagedAttentionBackend(AttentionBackend):
 
         s_aux = self.sinks
         if s_aux is not None:
-            if s_aux.dtype != torch.bfloat16:
-                s_aux = s_aux.to(torch.bfloat16)
+            if s_aux.dtype != Q.dtype:
+                s_aux = s_aux.to(Q.dtype)
             remainder = s_aux.numel() % 16
             if remainder != 0:
                 s_aux = torch.nn.functional.pad(s_aux, (0, 16 - remainder))

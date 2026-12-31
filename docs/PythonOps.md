@@ -8,7 +8,7 @@ The Python operator framework within AMD PACE is designed to provide a modular, 
 
 1.  Separation of Concerns: Clearly separate the operator's public interface (Frontend) from its computational logic (Backend). This allows for multiple backend implementations for a single operator.
 2.  Extensibility: Easily add new operators or new backend implementations for existing operators without modifying core framework code.
-3.  Flexibility: Allow users to select specific backends (e.g., native PyTorch, JIT, or more) based on availability, performance needs, or hardware capabilities.
+3.  Flexibility: Allow users to select specific backends (e.g., native PyTorch, oneDNN, AVX512, TPP, or more) based on availability, performance needs, or hardware capabilities.
 4.  Type Safety: Utilize Enums for operator types, backend types, and data types to improve code clarity and reduce errors.
 5.  Dynamic Registration: Backends register themselves with a central registry, making them discoverable by operators at runtime.
 
@@ -27,7 +27,7 @@ The framework is built around several key components:
 
 2.  **`BackendBase` ([`pace.ops.base.BackendBase`](../pace/ops/base.py))**:
     *   An abstract base class for all backend implementations.
-    *   It defines the interface that concrete backends (e.g., a native PyTorch backend for Linear, a JIT backend for Linear) must implement.
+    *   It defines the interface that concrete backends (e.g., a native PyTorch backend for Linear, a oneDNN backend for Linear) must implement.
     *   Key methods include:
         *   `execute`: The core method where the actual computation of the operator is performed.
         *   `create_extra_params` (optional): Allows backends to prepare or transform specific parameters.
@@ -36,7 +36,7 @@ The framework is built around several key components:
 3.  **Enums ([`pace.ops.enum`](../pace/ops/enum.py))**:
     *   `OperatorType`: Defines all supported operator types (e.g., `LINEAR`, `MHA`, `RMSNORM`). Each concrete operator class corresponds to one of these types.
     *   `FusedOperatorType`: Defines fused operator types (e.g., `FUSEDLINEARRELU`, `FUSEDLINEARSILU`), which are optimized combinations of multiple operations.
-    *   `BackendType`: Defines the different kinds of backend implementations available (e.g., `NATIVE`, `JIT`).
+    *   `BackendType`: Defines the different kinds of backend implementations available (e.g., `NATIVE`, `ONEDNN`, `AVX512`, `TPP`).
     *   `DataType`: Defines the supported data types for operations (e.g., `FLOAT32`, `BFLOAT16`).
     *   `FALLBACK_BACKEND`: A list specifying the order of backend types to try if the initially requested backend is not available for a given operator and data type. This provides a graceful degradation mechanism.
 
@@ -53,7 +53,7 @@ The framework is built around several key components:
     *   It retrieves its `operator_type` (e.g., `OperatorType.LINEAR`).
     *   It calls `backend_registry.get(OperatorType.LINEAR, BackendType.NATIVE, DataType.FLOAT32)`.
     *   The registry looks up this combination. If found, it instantiates the corresponding backend class (e.g., `NativeLinear`).
-    *   If not found, it iterates through `FALLBACK_BACKEND` (e.g., trying `BackendType.JIT` next if `NATIVE` was the primary and failed).
+    *   If not found, it iterates through `FALLBACK_BACKEND` in order: `AVX512`, `TPP`, `ONEDNN`, `AOCLDLP`, then the guaranteed `NATIVE` backend.
     *   Logging messages ([`PACE_LLM_DEBUG`](../pace/utils/logging.py)) indicate the backend selection process. If no backend is found after trying fallbacks, an assertion ([`PACE_LLM_ASSERT`](../pace/utils/logging.py)) is raised.
     *   The instantiated backend is stored in the operator instance (e.g., `self.backend`).
 
@@ -76,7 +76,7 @@ See [`pace/ops/enum.py`](../pace/ops/enum.py) for the full list of `FusedOperato
 
 ## Backend Fallback
 
-When the requested `BackendType` is not registered for a given `(OperatorType, DataType)`, the `BackendRegistry` walks the `FALLBACK_BACKEND` list (defined in [`pace/ops/enum.py`](../pace/ops/enum.py)) in order — `NATIVE` first, then `JIT`, `TPP`, `IMBPS`, `AOCLDLP` — until it finds a registered implementation. If none is found, an assertion is raised.
+When the requested `BackendType` is not registered for a given `(OperatorType, DataType)`, the `BackendRegistry` walks the `FALLBACK_BACKEND` list (defined in [`pace/ops/enum.py`](../pace/ops/enum.py)) in order — `AVX512`, `TPP`, `ONEDNN`, `AOCLDLP`, `NATIVE` — until it finds a registered implementation. If none is found, an assertion is raised.
 
 This fallback only applies to standard `OperatorType` ops. `FusedOperatorType` ops do not fall back through this list — they simply get `None` and use their composed implementation.
 

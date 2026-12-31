@@ -38,6 +38,8 @@ inline memory::data_type dtype_to_onednn(at::ScalarType atensor_type) {
       return dt::s32;
     case at::kBFloat16:
       return dt::bf16;
+    case at::kHalf:
+      return dt::f16;
     case at::kFloat:
       return dt::f32;
     default:
@@ -62,6 +64,10 @@ inline memory::data_type dtype_to_onednn() {
     return dt::s32;
   else if constexpr (std::is_same<T, float>::value)
     return dt::f32;
+  else if constexpr (std::is_same<T, at::BFloat16>::value)
+    return dt::bf16;
+  else if constexpr (std::is_same<T, at::Half>::value)
+    return dt::f16;
   else
     return dt::undef;
 }

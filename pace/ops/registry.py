@@ -1,11 +1,14 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
 from collections import defaultdict
-from typing import Type, Dict, Tuple, List, Union
+from functools import lru_cache
+from typing import Type, Dict, Tuple, List, Union, Optional
+
+import torch
 
 from pace.utils.logging import PACE_ASSERT, PACE_DEBUG
 from pace.ops.enum import (
@@ -15,6 +18,14 @@ from pace.ops.enum import (
     DataType,
     FALLBACK_BACKEND,
 )
+
+
+@lru_cache(maxsize=1)
+def _fp16_simd_supported() -> bool:
+    try:
+        return bool(torch.ops.pace.cpu_has_avx512fp16())
+    except (AttributeError, RuntimeError):
+        return False
 
 
 class BackendRegistry:
@@ -46,6 +57,21 @@ class BackendRegistry:
 
         return decorator
 
+    def _require_fp16_isa(
+        self,
+        operator: Union[OperatorType, FusedOperatorType],
+        backend: Optional[BackendType],
+    ) -> None:
+        """All FLOAT16 backends need AVX512_FP16; fail loudly otherwise."""
+        if _fp16_simd_supported():
+            return
+        backend_s = "default" if backend is None else str(backend)
+        PACE_ASSERT(
+            False,
+            f"{operator} backend {backend_s} with FLOAT16 requires AVX512_FP16, "
+            "which is not supported on this CPU",
+        )
+
     def get_available_backends(
         self, operator: Union[OperatorType, FusedOperatorType]
     ) -> List[Tuple[BackendType, DataType]]:
@@ -56,12 +82,17 @@ class BackendRegistry:
             return []
 
         op_backends = self._registry[operator]
-        return list(op_backends.keys())
+        fp16_ok = _fp16_simd_supported()
+        return [
+            (backend, dtype)
+            for (backend, dtype) in op_backends.keys()
+            if dtype != DataType.FLOAT16 or fp16_ok
+        ]
 
     def get(
         self,
         operator: Union[OperatorType, FusedOperatorType],
-        backend: BackendType,
+        backend: Optional[BackendType],
         dtype: DataType,
     ):
         PACE_DEBUG(f"Getting backend for {operator}, {backend}, {dtype}")
@@ -72,6 +103,9 @@ class BackendRegistry:
                 f"Operator {operator} not registered, this operator might be a new one, or one without a backend"
             )
             return None
+
+        if dtype == DataType.FLOAT16:
+            self._require_fp16_isa(operator, backend)
 
         op_backends = self._registry.get(operator, {})
         key = (backend, dtype)

@@ -211,12 +211,34 @@ class QwenModel(nn.Module):
         input_ids: torch.LongTensor,
         positions: torch.LongTensor,
         kv_cache: Union[KVCacheManager, List[KVCacheManager]],
+        selected_hidden_layers=None,
+        embedding_residual: torch.Tensor = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ):
 
         input_shape = input_ids.shape
 
         hidden_states = self.embed_tokens(input_ids)
+        if embedding_residual is not None:
+            if embedding_residual.shape != hidden_states.shape:
+                raise ValueError(
+                    "embedding_residual must match token embedding shape, got "
+                    f"{embedding_residual.shape} and {hidden_states.shape}"
+                )
+            hidden_states = hidden_states + embedding_residual
+
+        requested_layers = None
+        captured_states = {}
+        if selected_hidden_layers is not None:
+            num_states = len(self.layers) + 1
+            requested_layers = [
+                layer if layer >= 0 else num_states + layer
+                for layer in selected_hidden_layers
+            ]
+            if any(layer < 0 or layer >= num_states for layer in requested_layers):
+                raise ValueError(
+                    f"selected_hidden_layers must index {num_states} hidden states"
+                )
 
         is_kv_cache_list = isinstance(kv_cache, list)
 
@@ -232,6 +254,8 @@ class QwenModel(nn.Module):
         residual = torch.zeros_like(hidden_states)
 
         for idx, decoder_layer in enumerate(self.layers):
+            if requested_layers is not None and idx in requested_layers:
+                captured_states[idx] = hidden_states + residual
             if is_kv_cache_list:
                 layer_kv_caches = [
                     kv_cache_mgr.cache_objects[idx] for kv_cache_mgr in kv_cache
@@ -255,10 +279,21 @@ class QwenModel(nn.Module):
                 )
 
         hidden_states = self.norm(hidden_states + residual)
+        if requested_layers is not None:
+            final_index = len(self.layers)
+            if final_index in requested_layers:
+                captured_states[final_index] = hidden_states
+            selected_states = torch.cat(
+                [captured_states[layer] for layer in requested_layers], dim=-1
+            )
+            return hidden_states, selected_states
         return hidden_states
 
 
 class QwenForCausalLM(BaseModelForCausalLM):
+
+    supports_selected_hidden_states = True
+    supports_embedding_residual = True
 
     rename_layers = {
         "up_proj": "up_proj.linear",
@@ -347,9 +382,12 @@ class QwenForCausalLM(BaseModelForCausalLM):
         **kwargs,
     ) -> ModelOutput:
         model_output = self.model(input_ids, positions, kv_cache, **kwargs)
+        selected_hidden_states = None
+        if isinstance(model_output, tuple):
+            model_output, selected_hidden_states = model_output
         logits = self.lm_head(model_output)
 
-        return ModelOutput(logits=logits)
+        return ModelOutput(logits=logits, selected_hidden_states=selected_hidden_states)
 
 
 # Aliases so the model registry can map each HF architecture to its class

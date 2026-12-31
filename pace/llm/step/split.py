@@ -6,16 +6,31 @@
 
 import time
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from tqdm import tqdm
 
-from pace.llm.step.budget import CHANNEL_ALIGNMENT
-from pace.llm.step.hf_modules import find_gated_mlps
-from pace.llm.step.residual import ResidualFFN
+from pace.llm.step.budget import CHANNEL_ALIGNMENT, ChannelSplit
+from pace.llm.step.hf_modules import PlainFFN, find_ffn_blocks, unfused
+from pace.llm.step.residual import ChannelWeights, ResidualFFN
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_INFO
+
+
+def _divide(
+    tensor: torch.Tensor, keep: int, dim: int, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    The leading `keep` channels of a weight or bias on `device`, and the rest on the host.
+
+    Both parts are copies, since a slice keeps the whole tensor alive. A part on the host reaches the device through a clone, as in `move_to_device`.
+    """
+    kept = tensor.narrow(dim, 0, keep).clone(memory_format=torch.contiguous_format)
+    rest = tensor.narrow(dim, keep, tensor.shape[dim] - keep)
+    return kept.to(device), rest.to(
+        "cpu", copy=True, memory_format=torch.contiguous_format
+    )
 
 
 class PinnedBuffer:
@@ -80,7 +95,7 @@ class SplitFFN(nn.Module):
     ):
         """
         Args:
-            block: A dense gate/up/down FFN, weights still on CPU.
+            block: A dense FFN with `up_proj` and `down_proj`, and `gate_proj` if gated, weights still on CPU.
             gpu_channels: Channels to keep on the GPU. Must be a prefix.
             state: Shared draft/verify mode.
             device: GPU device for the prefix.
@@ -99,65 +114,90 @@ class SplitFFN(nn.Module):
         self.device = device
         self.total_channels = total
 
-        residual_weights = self._trim_to(gpu_channels)
+        residual = self._trim_to(gpu_channels)
         self.residual = ResidualFFN(
-            *residual_weights, activation=activation, backend=residual_backend
+            residual.gate,
+            residual.up,
+            residual.down,
+            activation=activation,
+            backend=residual_backend,
+            gate_bias=residual.gate_bias,
+            up_bias=residual.up_bias,
         )
         self._copy_done = torch.cuda.Event() if device.type == "cuda" else None
 
-    def _trim_to(self, gpu_channels: int):
+    def _trim_to(self, gpu_channels: int) -> ChannelWeights:
         """
         Split the block's weights, moving the prefix to the device and returning the residual.
+
+        The down bias stays whole with the prefix, since it is added once to the FFN's output.
 
         Args:
             gpu_channels: Number of leading intermediate channels kept on the device.
 
         Returns:
-            tuple: Residual gate, up and down weights on the host, with None for a projection the block does not have.
+            ChannelWeights: The residual on the host, with None for a projection or bias the block does not have.
         """
-        for name in ("gate_proj", "up_proj", "down_proj"):
-            projection = getattr(self.block, name, None)
-            PACE_LLM_ASSERT(
-                projection is None or projection.bias is None,
-                f"{name} has a bias, which STeP's channel split does not handle yet",
-            )
+        residual = self._keep_leading(gpu_channels)
+        down = self.block.down_proj
+        if down.bias is not None:
+            down.bias.data = down.bias.data.clone().to(self.device)
+        return residual
 
-        residual = []
+    def _keep_leading(self, channels: int) -> ChannelWeights:
+        """
+        Keep the leading channels on the device and return the rest, on the host.
+
+        Args:
+            channels: How many to keep.
+
+        Returns:
+            ChannelWeights: The gate and up rows, down columns and biases of the rest, with None for a projection or bias the block does not have.
+        """
+        rows, biases = [], []
         for name in ("gate_proj", "up_proj"):
             projection = getattr(self.block, name, None)
-            if projection is None:
-                residual.append(None)
-                continue
-            weight = projection.weight.data
-            # A slice would keep the whole weight alive, so both parts are copied. The prefix goes through a host clone, as in `move_to_device`.
-            residual.append(weight[gpu_channels:].clone())
-            projection.weight.data = weight[:gpu_channels].clone().to(self.device)
-            projection.out_features = gpu_channels
+            rest, bias = None, None
+            if projection is not None:
+                projection.weight.data, rest = _divide(
+                    projection.weight.data, channels, 0, self.device
+                )
+                projection.out_features = channels
+                if projection.bias is not None:
+                    projection.bias.data, bias = _divide(
+                        projection.bias.data, channels, 0, self.device
+                    )
+            rows.append(rest)
+            biases.append(bias)
 
         down = self.block.down_proj
-        weight = down.weight.data
-        residual.append(weight[:, gpu_channels:].contiguous())
-        down.weight.data = weight[:, :gpu_channels].contiguous().to(self.device)
-        down.in_features = gpu_channels
-
-        return tuple(residual)
+        down.weight.data, columns = _divide(down.weight.data, channels, 1, self.device)
+        down.in_features = channels
+        return ChannelWeights(rows[0], rows[1], columns, biases[0], biases[1])
 
     @property
     def gpu_channels(self) -> int:
         return self.block.up_proj.out_features
 
+    @property
+    def projections(self) -> int:
+        """Weight vectors per channel: up and down, and gate in a gated FFN."""
+        return 3 if getattr(self.block, "gate_proj", None) is not None else 2
+
     def forward(self, hidden: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         if not self.state.verify or self.residual.channels == 0:
             return self.block(hidden, *args, **kwargs)
         if self.gpu_channels == 0:
-            return self.residual.forward(hidden.cpu()).to(self.device)
+            output = self.residual.forward(hidden.cpu()).to(self.device)
+            bias = self.block.down_proj.bias
+            return output if bias is None else output + bias
         return self._forward_coexecuted(hidden, *args, **kwargs)
 
-    def _residual_of(self, staged):
+    def _residual_of(self, staged, out):
         if not self.state.collect_timings:
-            return self.residual.forward(staged)
+            return self.residual.forward(staged, out)
         start = time.perf_counter()
-        result = self.residual.forward(staged)
+        result = self.residual.forward(staged, out)
         self.state.residual_seconds += time.perf_counter() - start
         return result
 
@@ -180,9 +220,8 @@ class SplitFFN(nn.Module):
         prefix = self.block(hidden, *args, **kwargs)
 
         self._copy_done.synchronize()
-        residual = self._residual_of(staged)
-        returning = self.state.result_staging.view(residual.shape, residual.dtype)
-        returning.copy_(residual)
+        returning = self.state.result_staging.view(hidden.shape, self.residual.dtype)
+        self._residual_of(staged, returning)
         return prefix + returning.to(self.device, non_blocking=True)
 
     def evict(self, channels: int) -> int:
@@ -208,26 +247,7 @@ class SplitFFN(nn.Module):
         if channels <= 0:
             return 0
 
-        keep = self.gpu_channels - channels
-        moved = []
-        for name in ("gate_proj", "up_proj"):
-            projection = getattr(self.block, name, None)
-            if projection is None:
-                moved.append(None)
-                continue
-            weight = projection.weight.data
-            moved.append(weight[keep:].to("cpu"))
-            # Cloned rather than sliced: a row slice is a view, and the evicted rows' GPU memory would never be freed.
-            projection.weight.data = weight[:keep].clone()
-            projection.out_features = keep
-
-        down = self.block.down_proj
-        weight = down.weight.data
-        moved.append(weight[:, keep:].to("cpu").contiguous())
-        down.weight.data = weight[:, :keep].contiguous()
-        down.in_features = keep
-
-        self.residual.absorb(moved[0], moved[1], moved[2])
+        self.residual.absorb(*self._keep_leading(self.gpu_channels - channels))
         return channels
 
     def restore(self, channels: int) -> int:
@@ -252,8 +272,11 @@ class SplitFFN(nn.Module):
         if channels == 0:
             return 0
 
-        gate, up, down = self.residual.release(channels)
-        for name, rows in (("gate_proj", gate), ("up_proj", up)):
+        released = self.residual.release(channels)
+        for name, rows, bias in (
+            ("gate_proj", released.gate, released.gate_bias),
+            ("up_proj", released.up, released.up_bias),
+        ):
             projection = getattr(self.block, name, None)
             if projection is None:
                 continue
@@ -261,10 +284,14 @@ class SplitFFN(nn.Module):
                 [projection.weight.data, rows.to(self.device)], dim=0
             )
             projection.out_features = projection.weight.shape[0]
+            if bias is not None:
+                projection.bias.data = torch.cat(
+                    [projection.bias.data, bias.to(self.device)]
+                )
 
         down_proj = self.block.down_proj
         down_proj.weight.data = torch.cat(
-            [down_proj.weight.data, down.to(self.device)], dim=1
+            [down_proj.weight.data, released.down.to(self.device)], dim=1
         )
         down_proj.in_features = down_proj.weight.shape[1]
         return channels
@@ -272,7 +299,7 @@ class SplitFFN(nn.Module):
 
 def install_split(
     model: nn.Module,
-    gpu_channels: int,
+    split: ChannelSplit,
     device: torch.device,
     activation: str,
     residual_backend: str = "auto",
@@ -285,7 +312,7 @@ def install_split(
 
     Args:
         model: Causal LM with weights on CPU.
-        gpu_channels: Channels to keep on the GPU, per block.
+        split: The channel split. A block wider than the split's width keeps the same share of its channels.
         device: GPU device.
         activation: Activation name from the model config.
         residual_backend: Passed to ResidualFFN.
@@ -294,22 +321,39 @@ def install_split(
     Returns:
         tuple: (SplitState, list of SplitFFN) for mode switching and eviction.
     """
-    blocks = find_gated_mlps(model)
-    PACE_LLM_ASSERT(len(blocks) > 0, "found no dense gate/up/down FFN blocks to split")
+    blocks = find_ffn_blocks(model)
+    PACE_LLM_ASSERT(len(blocks) > 0, "found no dense FFN blocks to split")
 
     state = SplitState(verify=True)
     splits: List[SplitFFN] = []
     for name, block in tqdm(
         blocks, desc="Splitting FFN blocks", unit="block", disable=disable_tqdm
     ):
-        parent = model.get_submodule(name.rsplit(".", 1)[0]) if "." in name else model
-        split = SplitFFN(
-            block, gpu_channels, state, device, activation, residual_backend
+        block = unfused(block)
+        split_block = SplitFFN(
+            block,
+            split.channels_for(block.down_proj.in_features),
+            state,
+            device,
+            activation,
+            residual_backend,
         )
-        setattr(parent, name.rsplit(".", 1)[-1], split)
-        splits.append(split)
+        if isinstance(block, PlainFFN) and block.inline:
+            # The decoder layer computes fc2(activation_fn(fc1(x))) itself, so the whole split FFN takes fc1's place.
+            layer = model.get_submodule(name)
+            layer.fc1, layer.activation_fn, layer.fc2 = (
+                split_block,
+                nn.Identity(),
+                nn.Identity(),
+            )
+        else:
+            parent = (
+                model.get_submodule(name.rsplit(".", 1)[0]) if "." in name else model
+            )
+            setattr(parent, name.rsplit(".", 1)[-1], split_block)
+        splits.append(split_block)
 
     PACE_LLM_INFO(
-        f"split {len(splits)} FFN blocks: {gpu_channels} channels on {device}, {splits[0].residual.describe()} per block"
+        f"split {len(splits)} FFN blocks, the first with {splits[0].gpu_channels} channels on {device} and {splits[0].residual.describe()}"
     )
     return state, splits

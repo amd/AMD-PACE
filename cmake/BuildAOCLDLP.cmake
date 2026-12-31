@@ -4,7 +4,7 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 set(AOCLDLP_PROJECT libaocl-dlp)
-set(AOCLDLP_VERSION 5.3)
+set(AOCLDLP_VERSION 6.0.0)
 include(ExternalProject)
 
 set(AOCLDLP_PROJ_DIR

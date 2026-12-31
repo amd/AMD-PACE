@@ -154,11 +154,10 @@ void inline_topk_softmax(
 // VLA type aliases
 using WtVLA3 =
     decltype(GetVLAPtr<DataType>(std::declval<at::Tensor&>(), {1L, 1L, 1L}));
-using BiasVLA2 =
-    decltype(GetVLAPtr<DataType>(std::declval<at::Tensor&>(), {1L, 1L}));
 
-// MoEKernelContext — groups all parameters shared between run_moe_engine,
-// run_expert_seq, and run_flat_tiles into a single struct.
+// MoEKernelContext — groups the parameters shared between run_moe_engine,
+// run_expert_seq, and run_flat_tiles that do not depend on the weight format.
+// The weights and biases themselves are a WeightPolicy (weight_policy.h).
 struct MoEKernelContext {
   // Shape / config (set once from weight dims)
   bool gated;
@@ -188,22 +187,21 @@ struct MoEKernelContext {
   DataType* output_ptr;
   DataType* tile_buf_ptr;
   long tile_elems;
-
-  // Weight VLAs
-  WtVLA3 wt_gate_vla, wt_up_vla, wt_down_vla;
-  BiasVLA2 gbias, ubias, dbias;
-  bool with_gate_bias, with_up_bias, with_down_bias;
 };
+
+static inline long moe_block_rows(MoEKernelContext& ctx, int64_t e, long s1) {
+  return std::min(ctx.BSb, (long)(*ctx.expert_counts)[e] - s1);
+}
 
 // run_expert_seq — expert-sequential, 4*E barriers (prefill)
 // Defined in per_expert.cpp
-template <typename GateActivationTPP>
-void run_expert_seq(MoEKernelContext& ctx);
+template <typename GateActivationTPP, typename Policy>
+void run_expert_seq(MoEKernelContext& ctx, Policy& weights);
 
 // run_flat_tiles — inter-expert parallelism, 3 barriers total (decode).
 // Defined in inter_expert.cpp
-template <typename GateActivationTPP>
-void run_flat_tiles(MoEKernelContext& ctx);
+template <typename GateActivationTPP, typename Policy>
+void run_flat_tiles(MoEKernelContext& ctx, Policy& weights);
 
 // Phase-1 tile macros — used in per_expert.cpp and inter_expert.cpp
 // Defined here so they're visible across all kernel files.
@@ -226,83 +224,46 @@ void run_flat_tiles(MoEKernelContext& ctx);
   } while (0)
 
 // Complete Phase-1 for one (e, nk, s1) tile: project → activate → copy to
-// inter. ctx = MoEKernelContext& providing all weight VLAs, bias flags, and
-// dims. inter_base must be a local DataType* pointing to this expert's
+// inter. ctx = MoEKernelContext& providing dims; weights = the
+// WeightPolicy. inter_base must be a local DataType* pointing to this expert's
 // intermediate buf.
-#define MOE_P1_TILE(e, nk, s1, is_rem, tile_a, tile_b, tpps, in_s1, ctx)  \
+#define MOE_P1_TILE(                                                      \
+    e, nk, s1, is_rem, tile_a, tile_b, tpps, in_s1, ctx, weights, tid)    \
   do {                                                                    \
     auto& _act = MoEActSelector<GateActivationTPP>::get(tpps, is_rem);    \
     auto& _cp = (is_rem) ? tpps.cpy_rem : tpps.cpy;                       \
     if constexpr (std::is_same_v<GateActivationTPP, GptOssGLUTag>) {      \
-      MOE_PROJECT(                                                        \
-          tile_a,                                                         \
-          ctx.wt_gate_vla[e][nk][0],                                      \
-          ctx.with_gate_bias ? ctx.gbias[e][nk] : nullptr,                \
-          ctx.with_gate_bias,                                             \
-          is_rem,                                                         \
-          tpps,                                                           \
-          in_s1,                                                          \
-          ctx);                                                           \
-      MOE_PROJECT(                                                        \
-          tile_b,                                                         \
-          ctx.wt_up_vla[e][nk][0],                                        \
-          ctx.with_up_bias ? ctx.ubias[e][nk] : nullptr,                  \
-          ctx.with_up_bias,                                               \
-          is_rem,                                                         \
-          tpps,                                                           \
-          in_s1,                                                          \
-          ctx);                                                           \
+      weights.project_gu(                                                 \
+          ctx, tpps, true, e, nk, s1, is_rem, in_s1, tile_a, tid);        \
+      weights.project_gu(                                                 \
+          ctx, tpps, false, e, nk, s1, is_rem, in_s1, tile_b, tid);       \
       long _rows = (is_rem) ? ((*ctx.expert_counts)[e] - (s1)) : ctx.BSb; \
       gptoss_glu_activation(tile_a, tile_b, _rows, ctx.Hk, ctx.Hk);       \
     } else if (ctx.gated) {                                               \
-      MOE_PROJECT(                                                        \
-          tile_a,                                                         \
-          ctx.wt_gate_vla[e][nk][0],                                      \
-          ctx.with_gate_bias ? ctx.gbias[e][nk] : nullptr,                \
-          ctx.with_gate_bias,                                             \
-          is_rem,                                                         \
-          tpps,                                                           \
-          in_s1,                                                          \
-          ctx);                                                           \
-      MOE_PROJECT(                                                        \
-          tile_b,                                                         \
-          ctx.wt_up_vla[e][nk][0],                                        \
-          ctx.with_up_bias ? ctx.ubias[e][nk] : nullptr,                  \
-          ctx.with_up_bias,                                               \
-          is_rem,                                                         \
-          tpps,                                                           \
-          in_s1,                                                          \
-          ctx);                                                           \
+      weights.project_gu(                                                 \
+          ctx, tpps, true, e, nk, s1, is_rem, in_s1, tile_a, tid);        \
+      weights.project_gu(                                                 \
+          ctx, tpps, false, e, nk, s1, is_rem, in_s1, tile_b, tid);       \
       moe_apply_act(_act, tile_a, tile_a);                                \
       auto& _m = (is_rem) ? tpps.mul_rem : tpps.mul;                      \
       _m(tile_b, tile_a, tile_a);                                         \
     } else {                                                              \
-      MOE_PROJECT(                                                        \
-          tile_a,                                                         \
-          ctx.wt_up_vla[e][nk][0],                                        \
-          ctx.with_up_bias ? ctx.ubias[e][nk] : nullptr,                  \
-          ctx.with_up_bias,                                               \
-          is_rem,                                                         \
-          tpps,                                                           \
-          in_s1,                                                          \
-          ctx);                                                           \
+      weights.project_gu(                                                 \
+          ctx, tpps, false, e, nk, s1, is_rem, in_s1, tile_a, tid);       \
       moe_apply_act(_act, tile_a, tile_a);                                \
     }                                                                     \
     _cp(tile_a, inter_base + (s1) * ctx.N + (nk) * ctx.Hk);               \
   } while (0)
 
-// Engine dispatcher (routing-agnostic) — defined in expert_dispatch.cpp
+// Engine dispatcher (routing-agnostic) — defined in expert_dispatch.cpp for
+// BF16WeightPolicy and MXFP4WeightPolicy.
+template <typename Policy>
 at::Tensor moe_engine_dispatch(
     at::Tensor& t_output,
     const at::Tensor& t_hidden,
     const at::Tensor& t_topk_ids,
     const at::Tensor& t_topk_weights,
-    const c10::optional<at::Tensor>& t_wt_gate,
-    const at::Tensor& t_wt_up,
-    const at::Tensor& t_wt_down,
-    const c10::optional<at::Tensor>& t_gate_bias,
-    const c10::optional<at::Tensor>& t_up_bias,
-    const c10::optional<at::Tensor>& t_down_bias,
+    Policy& weights,
     const std::string& activation,
     int64_t num_experts);
 

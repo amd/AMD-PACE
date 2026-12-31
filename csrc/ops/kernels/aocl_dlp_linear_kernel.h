@@ -10,20 +10,17 @@
 #include <cstdlib>
 #include "aocl_dlp.h"
 
-// Post-operation types for fused operations
 enum class PostOpType { NONE = 0, RELU, GELU, SILU, MUL };
 
-// Configuration structure for matmul operations
 struct MatmulConfig {
-  float alpha; // Scalar for A*B (default: 1.0f)
-  float beta; // Scalar for C (default: 0.0f)
-  char order; // Row-major 'R' or Column-major 'C' (default: 'R')
-  char transa; // Transpose A: 'N' or 'T' (default: 'N')
-  char transb; // Transpose B: 'N' or 'T' (default: 'N')
-  char mem_format_a; // Memory format for A: 'N' or 'R' (default: 'N')
-  char mem_format_b; // Memory format for B: 'N' or 'R' (default: 'N')
+  float alpha;
+  float beta;
+  char order;
+  char transa;
+  char transb;
+  char mem_format_a;
+  char mem_format_b;
 
-  // Default constructor with standard values
   MatmulConfig()
       : alpha(1.0f),
         beta(0.0f),
@@ -34,42 +31,38 @@ struct MatmulConfig {
         mem_format_b('N') {}
 };
 
-// Generalized matmul with optional bias and post-ops
-void aocl_dlp_matmul_bf16(
-    const bfloat16* A, // pointer to M x K BFloat16
-    const bfloat16* B, // pointer to K x N BFloat16
-    bfloat16* C, // pointer to M x N BFloat16 (output)
+// Templated over AOCL element type (bfloat16 / float16). Defined in
+// aocl_dlp_linear_kernel.cpp with explicit instantiations for those types.
+template <typename T>
+void aocl_dlp_matmul(
+    const T* A,
+    const T* B,
+    T* C,
     unsigned int M,
     unsigned int K,
     unsigned int N,
-    const bfloat16* bias = nullptr, // optional bias vector (size N)
-    PostOpType post_op = PostOpType::NONE, // post-operation type
-    const bfloat16* mul_input = nullptr, // optional input for MUL post-op
-    const MatmulConfig* config = nullptr // optional configuration
-);
+    const T* bias = nullptr,
+    PostOpType post_op = PostOpType::NONE,
+    const T* mul_input = nullptr,
+    const MatmulConfig* config = nullptr);
 
-// Returns the required buffer size in bytes for aocl_dlp_reshape_bf16 output.
-// Call this first to allocate memory, then pass the buffer to
-// aocl_dlp_reshape_bf16.
-size_t aocl_dlp_reshape_bf16_buf_size(
+template <typename T>
+size_t aocl_dlp_reshape_buf_size(
     char order,
     char trans,
     char matrix_type,
     unsigned int M,
     unsigned int N);
 
-// Reshape/reorder with parameterized settings. output must point to a buffer
-// of at least aocl_dlp_reshape_bf16_buf_size(order, trans, matrix_type, M, N)
-// bytes.
-void aocl_dlp_reshape_bf16(
-    bfloat16* output,
-    bfloat16* input,
+template <typename T>
+void aocl_dlp_reshape(
+    T* output,
+    T* input,
     char trans,
     unsigned int M,
     unsigned int N,
     int ld,
-    char order = 'R', // Row-major 'R' or Column-major 'C' (default: 'R')
-    char matrix_type = 'B' // Matrix type: 'A' or 'B' (default: 'B')
-);
+    char order = 'R',
+    char matrix_type = 'B');
 
 #endif

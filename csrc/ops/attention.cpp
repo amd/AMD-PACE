@@ -47,16 +47,19 @@ at::Tensor multi_head_attention(
       input_V.sizes());
 
   TORCH_CHECK(
-      dtype_supported(input_Q.scalar_type(), {at::kFloat, at::kBFloat16}),
-      "pace::MHA attention only support the dtypes Float and BF16 types for input Query");
+      dtype_supported(
+          input_Q.scalar_type(), {at::kFloat, at::kBFloat16, at::kHalf}),
+      "pace::MHA attention only support the dtypes Float, BF16 and Half types for input Query");
 
   TORCH_CHECK(
-      dtype_supported(input_K.scalar_type(), {at::kFloat, at::kBFloat16}),
-      "pace::MHA attention only support the dtypes Float and BF16 types for input Key");
+      dtype_supported(
+          input_K.scalar_type(), {at::kFloat, at::kBFloat16, at::kHalf}),
+      "pace::MHA attention only support the dtypes Float, BF16 and Half types for input Key");
 
   TORCH_CHECK(
-      dtype_supported(input_V.scalar_type(), {at::kFloat, at::kBFloat16}),
-      "pace::MHA attention only support the dtypes Float and BF16 types for input Value");
+      dtype_supported(
+          input_V.scalar_type(), {at::kFloat, at::kBFloat16, at::kHalf}),
+      "pace::MHA attention only support the dtypes Float, BF16 and Half types for input Value");
 
   if (input_mask.has_value()) {
     TORCH_CHECK(
@@ -66,8 +69,9 @@ at::Tensor multi_head_attention(
 
     TORCH_CHECK(
         dtype_supported(
-            input_mask.value().scalar_type(), {at::kFloat, at::kBFloat16}),
-        "pace::MHA attention only support the dtypes Float and BF16 types for input Attention mask");
+            input_mask.value().scalar_type(),
+            {at::kFloat, at::kBFloat16, at::kHalf}),
+        "pace::MHA attention only support the dtypes Float, BF16 and Half types for input Attention mask");
   }
 
   // By default KQ = 0
@@ -85,8 +89,13 @@ at::Tensor multi_head_attention(
   // Create output tensor memory
   at::Tensor output = at::empty(input_Q.sizes(), input_Q.scalar_type());
 
+  c10::optional<at::Tensor> mask = c10::nullopt;
+  if (input_mask.has_value()) {
+    mask = input_mask->to(input_Q.scalar_type());
+  }
+
   kernels::multi_head_attention_kernel(
-      output, input_Q, input_K, input_V, KQ, input_mask);
+      output, input_Q, input_K, input_V, KQ, mask);
 
   return output; // B,N,S,H Format
 }
@@ -125,16 +134,19 @@ at::Tensor grouped_query_attention(
       "pace::GQA requires that the number of Q heads be divisible by the number of KV heads");
 
   TORCH_CHECK(
-      dtype_supported(input_Q.scalar_type(), {at::kFloat, at::kBFloat16}),
-      "pace::GQA attention supports only the dtypes Float and BF16 types for input Query");
+      dtype_supported(
+          input_Q.scalar_type(), {at::kFloat, at::kBFloat16, at::kHalf}),
+      "pace::GQA attention supports only the dtypes Float, BF16 and Half types for input Query");
 
   TORCH_CHECK(
-      dtype_supported(input_K.scalar_type(), {at::kFloat, at::kBFloat16}),
-      "pace::GQA attention supports only the dtypes Float and BF16 types for input Key");
+      dtype_supported(
+          input_K.scalar_type(), {at::kFloat, at::kBFloat16, at::kHalf}),
+      "pace::GQA attention supports only the dtypes Float, BF16 and Half types for input Key");
 
   TORCH_CHECK(
-      dtype_supported(input_V.scalar_type(), {at::kFloat, at::kBFloat16}),
-      "pace::GQA attention supports only the dtypes Float and BF16 types for input Value");
+      dtype_supported(
+          input_V.scalar_type(), {at::kFloat, at::kBFloat16, at::kHalf}),
+      "pace::GQA attention supports only the dtypes Float, BF16 and Half types for input Value");
 
   if (input_mask.has_value()) {
     TORCH_CHECK(
@@ -144,15 +156,21 @@ at::Tensor grouped_query_attention(
 
     TORCH_CHECK(
         dtype_supported(
-            input_mask.value().scalar_type(), {at::kFloat, at::kBFloat16}),
-        "pace::GQA attention supports only the dtypes Float and BF16 types for input Attention mask");
+            input_mask.value().scalar_type(),
+            {at::kFloat, at::kBFloat16, at::kHalf}),
+        "pace::GQA attention supports only the dtypes Float, BF16 and Half types for input Attention mask");
   }
 
   // Create output tensor memory
   at::Tensor output = at::empty_like(input_Q);
 
+  c10::optional<at::Tensor> mask = c10::nullopt;
+  if (input_mask.has_value()) {
+    mask = input_mask->to(input_Q.scalar_type());
+  }
+
   kernels::grouped_query_attention_kernel(
-      output, input_Q, input_K, input_V, input_mask);
+      output, input_Q, input_K, input_V, mask);
 
   return output; // B,N,S,H Format
 }
@@ -176,12 +194,11 @@ at::Tensor multi_head_attention_list(
     at::Tensor input_Q = list_Q[i].contiguous();
     at::Tensor input_K = list_K[i].contiguous();
     at::Tensor input_V = list_V[i].contiguous();
-    at::Tensor input_mask = list_mask[i].contiguous();
+    at::Tensor input_mask = list_mask[i].contiguous().to(input_Q.scalar_type());
 
     // Get the output slice
     at::Tensor output = output_tensor.slice(0, i, i + 1);
 
-    // Prepare inputs for attention function
     c10::optional<at::Tensor> mask_optional = c10::make_optional(input_mask);
 
     // By default KQ = 0
@@ -213,12 +230,11 @@ at::Tensor grouped_query_attention_list(
     at::Tensor input_Q = list_Q[i].contiguous();
     at::Tensor input_K = list_K[i].contiguous();
     at::Tensor input_V = list_V[i].contiguous();
-    at::Tensor input_mask = list_mask[i].contiguous();
+    at::Tensor input_mask = list_mask[i].contiguous().to(input_Q.scalar_type());
     c10::optional<at::Tensor> mask_optional = c10::make_optional(input_mask);
     at::Tensor output = output_tensor.slice(0, i, i + 1);
-    // Call the kernel directly with the pre-allocated output slice
     kernels::grouped_query_attention_kernel(
-        output, input_Q, input_K, input_V, input_mask);
+        output, input_Q, input_K, input_V, mask_optional);
   }
 
   return output_tensor;

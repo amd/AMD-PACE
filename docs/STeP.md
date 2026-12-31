@@ -8,7 +8,7 @@ The work presented here has been accepted to **NeurIPS 2026**:
 
 ## Method
 
-A gated FFN computes `down(act(gate(x)) * up(x))`, a sum over intermediate channels. The sum is partitioned: the first `k` channels are held on the GPU and the remainder on the CPU. Adding the two partial results reconstructs the original FFN.
+A gated FFN computes `down(act(gate(x)) * up(x))`, and a plain one `down(act(up(x)))`. Either is a sum over intermediate channels. The sum is partitioned: the first `k` channels are held on the GPU and the remainder on the CPU. Adding the two partial results reconstructs the original FFN.
 
 The partition yields two models from one set of weights:
 
@@ -32,17 +32,29 @@ Accepted tokens are the full model's tokens. Splitting the FFN changes the order
 
 ### Supported models
 
-STeP loads checkpoints through transformers, from a hub id or a local path, so it is not limited to the architectures PACE's native backend implements. It supports:
+STeP loads checkpoints through transformers, from a hub id or a local path, so it is not limited to the architectures PACE's native backend implements. It runs decoder-only models with dense FFNs:
 
-- Dense gated FFNs (`gate_proj`, `up_proj`, `down_proj`) with a SiLU (SwiGLU) or GELU (GeGLU) activation. Mixture-of-experts models are not supported.
-- Multimodal checkpoints, with the vision tower left unchanged.
-- FP8 checkpoints, which are dequantized as they load. Other quantized checkpoints are not supported.
+- Gated FFNs (`gate_proj`, `up_proj`, `down_proj`) with a SiLU (SwiGLU) or GELU (GeGLU) activation, including the fused `gate_up_proj` of Phi-3 and Phi-4.
+- Plain FFNs with biases, as in Phi-1, Phi-2, OPT, Galactica and XGLM.
+- FFNs whose width differs between layers, as in Gemma 4 E2B.
+- Full, sliding-window and chunked attention, and models that mix them, such as Gemma 2 to 4 and dense Llama 4 models like Llama Guard 4.
+- Multimodal checkpoints, with the vision or audio tower left unchanged, such as Llama 3.2 Vision, Gemma 3 and 4, Qwen2-Audio and Voxtral.
+- FP8 checkpoints, which are dequantized as they load.
+
+A model STeP cannot split, such as a mixture-of-experts, recurrent or encoder-decoder model, or a checkpoint quantized in anything but FP8, is refused with the reason before any weights load. Gemma 2 and 3 are also refused in float16, which their activations overflow; run them in bfloat16 or float32.
 
 STeP runs one request at a time. A batch, or a second request while one is running, is refused.
 
 ## Install
 
-STeP needs a GPU-enabled version of PyTorch installed first, as described under [GPU](../README.md#gpu), and the `gpu` extra.
+STeP needs a GPU-enabled version of PyTorch installed first, as described in the [Installation guide](Installation.md), and the `gpu` extra.
+
+Voxtral's tokenizer also needs `mistral-common`. On Python 3.12 its numpy pin conflicts with PACE's, so install it without its dependencies and add the ones it imports:
+
+```bash
+pip install --no-deps mistral-common
+pip install tiktoken jsonschema pillow regex pydantic-extra-types pycountry
+```
 
 ## Usage
 
@@ -112,7 +124,7 @@ print(output.speculative_stats.describe())
 
 A streamer receives each round in one `put`: the accepted draft tokens, then the bonus token. [pace_step.py](../examples/pace_step.py) prints accepted draft tokens in green and bonus tokens in grey.
 
-`output.speculative_stats` is a `StepStats` with tokens per step, accepted and proposed draft tokens, decode throughput, prefill time, plain rounds and evictions. With `collect_timings` it also splits decode time between drafting, verification and the CPU residual. The first request in a process includes kernel warm-up in its prefill time.
+`output.speculative_stats` is a `StepStats` with tokens per step, accepted and proposed draft tokens, decode throughput, prefill time, plain rounds, evictions, and the prompt tokens reused from the previous request. With `collect_timings` it also splits decode time between drafting, verification and the CPU residual. The first request in a process includes kernel warm-up in its prefill time.
 
 [pace_step.py](../examples/pace_step.py) exposes the split, tree, speculation and sampling settings on the command line:
 
@@ -134,6 +146,8 @@ STeP runs under the default `iterative` scheduler, which serves one request at a
 
 `--op_config` has no effect on STeP. Leave `--kv_cache_type` at its default. `--kv_cache_memory_gb` is refused, since STeP sizes its own caches from `vram_budget_gb` and `max_seq_length`.
 
+The server reports STeP's [prefix caching](#prefix-caching) statistics as it does the native backend's, in the engine's `/cache_stats` and the router's `/v1/server_metrics` and Prometheus `/metrics`.
+
 ## Calibration
 
 Calibration decides which channels go to the GPU, using the ModHiFi saliency criterion. The saliency of channel `i` is
@@ -142,9 +156,9 @@ Calibration decides which channels go to the GPU, using the ModHiFi saliency cri
 score[i] = ‖W_down[:, i]‖² · E[Φ_i²]
 ```
 
-where `Φ` is the gated intermediate activation, averaged over a calibration corpus. Channels are reordered by descending saliency.
+where `Φ` is the intermediate activation, `act(gate(x)) * up(x)` or `act(up(x))`, averaged over a calibration corpus. Channels are reordered by descending saliency.
 
-Scoring runs one decoder layer at a time. A first pass runs each batch through the model with its decoder layers replaced by stand-ins, recording the first layer's hidden states and the masks and position embeddings the model builds for every layer, which differ between layers in models that mix attention types. Each layer then moves to the GPU in turn, runs every batch from the previous layer's output and has its channels scored. The reordered checkpoint is written one shard at a time, each shard's FFN weights permuted as it is saved.
+Scoring runs one decoder layer at a time. A first pass runs each batch through the model with its decoder layers replaced by stand-ins, recording the first layer's hidden states and the masks and position embeddings the model builds for every layer, which differ between layers in models that mix attention types. Each layer then moves to the GPU in turn, runs every batch from the previous layer's output and has its channels scored. A layer that text never runs, such as the cross-attention layers of Llama 3.2 Vision, keeps its channel order. The reordered checkpoint is written one shard at a time, each shard's FFN weights permuted as it is saved.
 
 Reordering channels does not change what the model computes, so a calibrated checkpoint is an ordinary safetensors checkpoint that works anywhere its source does.
 
@@ -160,7 +174,7 @@ STeP also runs on an uncalibrated checkpoint, but fewer draft tokens are accepte
 r = (budget - fixed) / ffn
 ```
 
-`fixed` is what stays on the GPU whatever the split: attention, embeddings, norms, a KV cache for `max_seq_length` tokens, the activations of a prefill that long, and the matrix multiply libraries' scratch space. `ffn` is the FFN's weights with its share of those activations. A derived split therefore runs sequences up to `max_seq_length` without moving any channels. With speculation on, the KV cache term includes a second cache for the draft.
+`fixed` is what stays on the GPU whatever the split: attention, embeddings, norms, a KV cache for `max_seq_length` tokens, the activations of a prefill that long, and the matrix multiply libraries' scratch space. `ffn` is the FFN's weights with its share of those activations. A derived split therefore runs sequences up to `max_seq_length` without moving any channels. With speculation on, the KV cache term includes a second cache for the draft, sized for `draft_kv_window` tokens when a window is set.
 
 The budget is the memory free on the device at startup minus 1 GiB, or `vram_budget_gb` if that is smaller.
 
@@ -174,7 +188,10 @@ resident   attention 2.50 GiB, embedding 1.96 GiB, norm 0.000 GiB, kv cache 1.00
 fixed cost 5.87 GiB, full model 16.70 GiB
 split      8064/14336 channels on GPU (r=0.5625, requested 0.5663), 6272 on CPU, aligned for the packed CPU kernel
 residual aligned for the fast CPU kernel: True
+context    up to 22897 tokens, with every FFN channel on the CPU
 ```
+
+The `context` line is the longest sequence the budget can hold, which is reached once every FFN channel has moved to the CPU. Treat it as the upper limit for the context length you serve.
 
 The host holds the CPU residual, `1 - r` of the FFN weights, plus a few GiB, and needs no more while loading a bf16 checkpoint. A checkpoint in FP8 or another dtype is converted on the host as it loads, which needs memory for the whole model.
 
@@ -188,13 +205,15 @@ A sequence longer than `max_seq_length`, or an explicit `draft_ratio` above what
 
 Evicted channels stay on the CPU for the rest of the request and, by default, for later requests as well. `reset_between_requests=True` returns them to the GPU at the start of every request. The backend's `reset()` does the same on demand.
 
+STeP turns on the PyTorch allocator's expandable segments for the whole process at startup, unless `PYTORCH_ALLOC_CONF`, `PYTORCH_CUDA_ALLOC_CONF` or `PYTORCH_HIP_ALLOC_CONF` is set or the allocator was configured in code.
+
 ## Speculation control
 
 At low ratios the draft may be too weak for speculation to pay off. `speculation` controls whether STeP drafts:
 
 - `"on"` always speculates.
 - `"off"` decodes one token per full-model forward, which is plain tensor parallelism across the GPU and the CPU.
-- `"auto"` speculates until a full window of rounds averages fewer than `min_tokens_per_step` tokens, then stops for the rest of the request.
+- `"auto"` speculates until a full window of rounds averages fewer than `min_tokens_per_step` tokens, then stops for the rest of the request. While the whole FFN is on the GPU it does not draft at all, since the draft would be the full model.
 
 Each round commits at least the bonus token, so tokens per step is never below 1.0.
 
@@ -202,9 +221,19 @@ Once `"auto"` stops speculating, it stays off for later requests too, until `res
 
 ### Bounding draft cost at long context
 
-`draft_kv_window` caps how much context the draft attends to, so drafting cost stops growing with sequence length. `draft_kv_sink` always keeps that many leading tokens.
+`draft_kv_window` caps how much context the draft attends to, so drafting cost stops growing with sequence length. `draft_kv_sink` always keeps that many leading tokens. Models with chunked attention can't use it.
 
 The window is off by default. At moderate lengths drafting time is mostly FFN work rather than attention, so a window lowers acceptance without saving time. Enable it only if profiling shows draft attention dominating step time.
+
+## Prefix caching
+
+When a request ends, STeP keeps its KV caches. If the next prompt starts with the same tokens, that request reuses them up to the shared prefix and prefills only the rest, so each turn of a chat or agent prefills only what it adds.
+
+STeP holds one request's caches at a time, within the memory the split was planned with. A prompt that shares nothing with them frees them, and so does a `reset()` that returns evicted channels to the GPU. With a rotary scaling that depends on the sequence length, `longrope` as in Phi-3.5 and Phi-4-mini or `dynamic`, caches are reused only within the model's original context.
+
+Reused keys and values come from the earlier request's forwards, so they can differ from a fresh prefill's by rounding, and greedy output in bfloat16 can then differ where two tokens' logits tie.
+
+Prefix caching is on by default. `PACE_PREFIX_CACHE=0` turns it off, as it does for the native backend.
 
 ## Sampling
 
@@ -220,9 +249,9 @@ Each layer runs its GPU prefix and its CPU residual concurrently. The residual u
 
 `residual_backend` selects the implementation:
 
-- `"pace"` uses PACE's fused FFN kernel, `libxsmm_fused_mlp`, and requires bf16.
+- `"pace"` uses PACE's fused FFN kernel, `libxsmm_fused_mlp`, and requires bf16 or fp16.
 - `"torch"` uses plain torch operations.
-- `"auto"` uses the PACE kernel when it can, and torch when the dtype is not bf16 or the activation has no kernel.
+- `"auto"` uses the PACE kernel when it can, and torch when the dtype is not bf16/fp16 or the activation has no kernel.
 
 The choice affects speed only, not output.
 
@@ -292,7 +321,8 @@ Calibration, run once per checkpoint:
 
 | file | contents |
 |---|---|
-| `hf_modules.py` | `find_gated_mlps`, which locates the text decoder's gated FFN blocks for calibration and the split. |
+| `hf_modules.py` | `find_ffn_blocks`, which locates the text decoder's FFN blocks, gated, fused or plain, for calibration and the split, and refuses mixture-of-experts blocks. |
+| `support.py` | The refusals made before weights load: `check_supported` from the config alone, `check_dtype` for float16, and `check_tokenizer` for a tokenizer larger than the model's embedding. |
 | `saliency.py` | `SaliencyAccumulator`, the ModHiFi criterion, accumulating per-channel scores over calibration data. |
 | `calibrate.py` | `calibrate`, `layerwise_saliency`, `save_reordered`. HuggingFace checkpoint in, permuted HuggingFace checkpoint out, scored one decoder layer at a time and written one shard at a time. |
 
@@ -306,7 +336,9 @@ Runtime:
 | `loading.py` | Checkpoint loading: multimodal unwrapping, FP8 dequantization, parameter counts from a config alone, and moving memory-mapped weights to the GPU without duplicating them on the host. |
 | `split.py` | `SplitFFN`, the per-layer partition. Owns the transfers, the co-execution, and eviction and restore. |
 | `residual.py` | `ResidualFFN`, the CPU-resident channels on `libxsmm_fused_mlp`, with weight packing and fallbacks. |
-| `tree.py` | `DraftTree`, `TreeDrafter`, `TreeVerifier`, the tree attention masks and KV cache compaction. |
+| `tree.py` | `DraftTree`, `TreeDrafter`, `TreeVerifier`, the tree attention masks with sliding windows and chunks, and KV cache compaction. |
+| `prefix.py` | `PrefixCache`, the finished request's KV caches kept for a next request with the same prefix, and the statistics the server reports. |
+| `attention.py` | `grouped_attention`, which the text decoder uses instead of SDPA for draft and verify forwards of a few tokens over a long cache. |
 
 Shared with the rest of PACE:
 

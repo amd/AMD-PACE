@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -45,14 +45,14 @@ class MergedMLP(OperatorBase):
             bias=bias,
             activation=activation if not gate else "mul",
             dtype=dtype,
-            backend_impl=backend_impl if self.backend is None else None,
+            backend_impl=(backend_impl if self.backend is None else BackendType.NATIVE),
         )
         self.down_proj = Linear(
             in_features=out_features,
             out_features=in_features,
             bias=bias,
             dtype=dtype,
-            backend_impl=backend_impl if self.backend is None else None,
+            backend_impl=(backend_impl if self.backend is None else BackendType.NATIVE),
         )
         if self.gate:
             self.gate_proj = _get_fused_linear(
@@ -61,7 +61,9 @@ class MergedMLP(OperatorBase):
                 bias=bias,
                 activation=activation,
                 dtype=dtype,
-                backend_impl=backend_impl if self.backend is None else None,
+                backend_impl=(
+                    backend_impl if self.backend is None else BackendType.NATIVE
+                ),
             )
         else:
             self.gate_proj = None

@@ -9,7 +9,7 @@
 Covers BERT (bge family) and ModernBERT (mmBERT family) embedders and
 sequence classifiers, plus the bidirectional (non-causal) attention path and
 pooling. The fp32 checks run against the NATIVE attention backend so they are
-pure-PyTorch and do not require AVX512/JIT kernels; a separate bf16 class
+pure-PyTorch and do not require AVX512 kernels; a separate bf16 class
 covers the dtype ``pace-vllm`` actually serves, which is also the only dtype
 that reaches the fused ``pace::fused_rope_apply`` kernel.
 
@@ -19,6 +19,7 @@ asserting that the attention path it claims to check is load-bearing. See
 :func:`_rescale_weight_matrices` for why.
 """
 
+import copy
 import os
 import unittest
 from unittest import mock
@@ -170,25 +171,33 @@ class _ParityAssertions:
         with torch.inference_mode():
             return model(input_ids=ids, attention_mask=am).last_hidden_state
 
-    def assert_bf16_parity(self, got, ref, attention_mask=None, label="output"):
+    def assert_bf16_parity(
+        self, got, ref, attention_mask=None, label="output", budget=None
+    ):
+        """``budget`` is ``(mean cosine, min cosine, relative diff)`` bounds."""
+        mean_bound, min_bound, rel_bound = budget or (
+            _BF16_MEAN_COS,
+            _BF16_MIN_COS,
+            _BF16_REL_DIFF,
+        )
         mean_cos, min_cos, rel = _parity_stats(got, ref, attention_mask)
         self.assertGreater(
             mean_cos,
-            _BF16_MEAN_COS,
+            mean_bound,
             f"{label}: mean per-token cosine {mean_cos:.6f} below "
-            f"{_BF16_MEAN_COS} -- worse than bf16 rounding explains",
+            f"{mean_bound} -- worse than bf16 rounding explains",
         )
         self.assertGreater(
             min_cos,
-            _BF16_MIN_COS,
+            min_bound,
             f"{label}: worst per-token cosine {min_cos:.6f} below "
-            f"{_BF16_MIN_COS} -- some token is substantially wrong",
+            f"{min_bound} -- some token is substantially wrong",
         )
         self.assertLess(
             rel,
-            _BF16_REL_DIFF,
+            rel_bound,
             f"{label}: max-abs-diff is {rel:.4f} of the reference scale, "
-            f"above {_BF16_REL_DIFF}",
+            f"above {rel_bound}",
         )
         return mean_cos, min_cos, rel
 
@@ -1248,6 +1257,334 @@ class TestModernBertBfloat16Parity(TestModernBertParity):
                 ):
                     self.assert_bf16_parity(
                         self._encode(broken, ids, am), ref, am, label=label
+                    )
+
+
+def _fused_encoder_supported() -> bool:
+    try:
+        return bool(torch.ops.pace.cpu_has_avx512bf16())
+    except (AttributeError, RuntimeError):
+        return False
+
+
+@unittest.skipUnless(
+    _modernbert_available(), "transformers ModernBert not available in this env"
+)
+@unittest.skipUnless(_fused_encoder_supported(), "CPU lacks AVX512_BF16")
+class TestModernBertFusedStack(unittest.TestCase, _ParityAssertions):
+    """The fused C++ encoder stack that serves bf16 ModernBERT.
+
+    The parity classes above build with NATIVE attention, which keeps the
+    model on the per-module path. These tests build with the encoder defaults
+    production uses, so ``preprocess_weights`` hands every layer to
+    ``torch.classes.pace.ModernBertEncoderStack``. Sizes are the smallest the
+    stack's 32x64 weight tiles accept; head_dim matches mmBERT's 64.
+
+    Every parity check is against HF fp32. At hidden 128 the shared
+    ``_BF16_*`` budgets are tighter than bf16 allows: HF's own bf16 forward
+    measures mean cosine 0.9973 and worst token 0.946 here. The budgets below
+    were measured over 4 weight seeds; worst fused values are quoted. The
+    mutations in :meth:`test_criterion_detects_fused_attention_bugs` land at
+    mean cosine <= 0.973, so the gap is ~25x in ``1 - cosine`` even for the
+    subtlest one.
+    """
+
+    SEQ = 70  # not a multiple of the 16-row padding or 32-key blocks
+    WINDOW = 16
+    HIDDEN_BUDGET = (0.998, 0.98, 0.15)  # worst 0.99892, 0.99117, 0.097
+    # Token logits are 5-wide, so a single token's cosine is noisier.
+    LOGITS_BUDGET = (0.997, 0.9, 0.15)  # worst 0.99830, 0.95576, 0.070
+
+    def _config(self, num_labels=None, **overrides):
+        from transformers import ModernBertConfig
+
+        kwargs = dict(
+            vocab_size=300,
+            hidden_size=128,
+            num_hidden_layers=4,
+            num_attention_heads=2,
+            intermediate_size=192,
+            max_position_embeddings=256,
+            global_attn_every_n_layers=2,
+            local_attention=self.WINDOW,
+            global_rope_theta=160000.0,
+            local_rope_theta=10000.0,
+            hidden_activation="gelu",
+            norm_bias=False,
+            attention_bias=False,
+            mlp_bias=False,
+            pad_token_id=0,
+            bos_token_id=1,
+            eos_token_id=2,
+            cls_token_id=1,
+            sep_token_id=2,
+        )
+        if num_labels is not None:
+            kwargs["num_labels"] = num_labels
+            kwargs["classifier_pooling"] = "mean"
+        kwargs.update(overrides)
+        return ModernBertConfig(**kwargs)
+
+    def _models(self, pace_cls, hf_cls, seed=0, fused=True, **overrides):
+        from pace.llm.embedding import finalize_encoder_opconfig
+
+        cfg = self._config(**overrides)
+        torch.manual_seed(seed)
+        hf = hf_cls(cfg).eval()
+        _rescale_weight_matrices(hf, seed=seed + 1)
+        hf16 = copy.deepcopy(hf).to(torch.bfloat16)
+        env = {"PACE_FUSED_ENCODER": "1"} if fused else {"PACE_FUSED_ENCODER": "0"}
+        with mock.patch.dict(os.environ, env):
+            with set_default_torch_dtype(torch.bfloat16):
+                with no_init_weights():
+                    pace = pace_cls(cfg, finalize_encoder_opconfig(None)).eval()
+            _copy_weights(pace, hf16)
+        return hf, hf16, pace
+
+    def _inputs(self, lengths=(SEQ, SEQ - 23)):
+        torch.manual_seed(0)
+        seq = max(lengths)
+        ids = torch.randint(3, 300, (len(lengths), seq))
+        am = torch.zeros(len(lengths), seq, dtype=torch.long)
+        for row, length in enumerate(lengths):
+            am[row, :length] = 1
+            ids[row, length:] = 0
+        return ids, am
+
+    @staticmethod
+    def _encoder(model):
+        return getattr(model, "model", model)
+
+    def _hf_model_cls(self):
+        from transformers.models.modernbert.modeling_modernbert import ModernBertModel
+
+        return ModernBertModel
+
+    def test_fused_stack_is_used(self):
+        from pace.llm.models.modernbert import ModernBertModel
+
+        _, _, pace = self._models(ModernBertModel, self._hf_model_cls())
+        self.assertIsNotNone(pace._fused_stack)
+        # The per-layer copies are released once the stack owns the weights.
+        self.assertEqual(pace.layers[0].attn.Wqkv.weight.numel(), 0)
+
+    def test_env_switch_keeps_the_module_path(self):
+        from pace.llm.models.modernbert import ModernBertModel
+
+        _, _, pace = self._models(ModernBertModel, self._hf_model_cls(), fused=False)
+        self.assertIsNone(pace._fused_stack)
+
+    def test_aocldlp_stays_on_the_module_path(self):
+        from pace.llm.embedding import finalize_encoder_opconfig
+        from pace.llm.models.modernbert import ModernBertModel
+        from pace.llm.ops import BackendType
+
+        op = OperatorConfig()
+        for key in (
+            LLMOperatorType.QKVProjection,
+            LLMOperatorType.OutProjection,
+            LLMOperatorType.MLP,
+        ):
+            op[key] = BackendType.AOCLDLP
+        pace = ModernBertModel(self._config(), finalize_encoder_opconfig(op)).eval()
+        self.assertEqual(
+            pace._fused_stack_blocker(),
+            "AOCLDLP-preprocessed weights use an incompatible layout",
+        )
+        pace.build_fused_stack()
+        self.assertIsNone(pace._fused_stack)
+
+    def test_local_attention_one_stays_on_the_module_path(self):
+        from pace.llm.models.modernbert import ModernBertModel
+
+        hf32, _, pace = self._models(
+            ModernBertModel, self._hf_model_cls(), local_attention=1
+        )
+        self.assertIsNone(pace._fused_stack)
+        ids, am = self._inputs((32, 17))
+        self.assert_bf16_parity(
+            self._encode(pace, ids, am),
+            self._encode(hf32, ids, am),
+            am,
+            budget=self.HIDDEN_BUDGET,
+        )
+
+    def test_matches_hf_fp32(self):
+        from pace.llm.models.modernbert import ModernBertModel
+
+        ids, am = self._inputs()
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                hf32, _, pace = self._models(
+                    ModernBertModel, self._hf_model_cls(), seed=seed
+                )
+                got = self._encode(pace, ids, am)
+                self.assertEqual(got.dtype, torch.bfloat16)
+                self.assert_bf16_parity(
+                    got, self._encode(hf32, ids, am), am, budget=self.HIDDEN_BUDGET
+                )
+
+    def test_no_less_accurate_than_other_bf16_paths(self):
+        """Against fp32, the stack must not lose to HF bf16 or unfused PACE.
+
+        It keeps the residual stream in fp32 and accumulates every reduction
+        in fp32, so it has no structural reason to be worse. Measured, its
+        max-abs error is 0.3x-1.04x of either path's over 3 seeds.
+        """
+        from pace.llm.models.modernbert import ModernBertModel
+
+        ids, am = self._inputs()
+        keep = am.bool()
+        for seed in (0, 1, 2):
+            hf32, hf16, fused = self._models(
+                ModernBertModel, self._hf_model_cls(), seed=seed
+            )
+            _, _, unfused = self._models(
+                ModernBertModel, self._hf_model_cls(), seed=seed, fused=False
+            )
+            ref = self._encode(hf32, ids, am).float()
+
+            def error(model):
+                return (self._encode(model, ids, am).float() - ref)[keep].abs().max()
+
+            fused_err = error(fused)
+            for name, other in (("HF bf16", hf16), ("unfused PACE", unfused)):
+                with self.subTest(seed=seed, baseline=name):
+                    other_err = error(other)
+                    ratio = (fused_err / other_err.clamp(min=1e-9)).item()
+                    self.assertLess(
+                        ratio,
+                        1.5,
+                        f"fused bf16 deviates from fp32 {ratio:.2f}x more than "
+                        f"{name} (fused {fused_err.item():.3e} vs "
+                        f"{other_err.item():.3e})",
+                    )
+
+    def test_padded_batch_matches_single_sequences(self):
+        from pace.llm.models.modernbert import ModernBertModel
+
+        _, _, pace = self._models(ModernBertModel, self._hf_model_cls())
+        lengths = (self.SEQ, 1, 33, self.SEQ - 23)
+        ids, am = self._inputs(lengths)
+        batched = self._encode(pace, ids, am)
+        for row, length in enumerate(lengths):
+            single = self._encode(
+                pace, ids[row : row + 1, :length], am[row : row + 1, :length]
+            )
+            torch.testing.assert_close(
+                batched[row : row + 1, :length], single, rtol=0, atol=0
+            )
+
+    def test_missing_mask_means_all_ones(self):
+        from pace.llm.models.modernbert import ModernBertModel
+
+        _, _, pace = self._models(ModernBertModel, self._hf_model_cls())
+        ids, _ = self._inputs((self.SEQ,))
+        torch.testing.assert_close(
+            self._encode(pace, ids, None),
+            self._encode(pace, ids, torch.ones_like(ids)),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_rejects_out_of_range_token_ids(self):
+        from pace.llm.models.modernbert import ModernBertModel
+
+        _, _, pace = self._models(ModernBertModel, self._hf_model_cls())
+        ids, am = self._inputs((8,))
+        ids[0, 3] = 300
+        with self.assertRaises(RuntimeError):
+            self._encode(pace, ids, am)
+
+    def test_classifier_heads_match_hf(self):
+        from transformers.models.modernbert.modeling_modernbert import (
+            ModernBertForSequenceClassification as HFSeq,
+            ModernBertForTokenClassification as HFTok,
+        )
+
+        from pace.llm.models.modernbert import (
+            ModernBertForSequenceClassification,
+            ModernBertForTokenClassification,
+        )
+
+        ids, am = self._inputs()
+        for pace_cls, hf_cls in (
+            (ModernBertForSequenceClassification, HFSeq),
+            (ModernBertForTokenClassification, HFTok),
+        ):
+            with self.subTest(head=pace_cls.__name__):
+                hf32, _, pace = self._models(pace_cls, hf_cls, num_labels=5)
+                self.assertIsNotNone(pace.model._fused_stack)
+                with torch.inference_mode():
+                    ref = hf32(input_ids=ids, attention_mask=am).logits
+                    got = pace(input_ids=ids, attention_mask=am).logits
+                mask = am if got.dim() == 3 else None
+                self.assert_bf16_parity(
+                    got,
+                    ref,
+                    mask,
+                    label=f"{pace_cls.__name__} logits",
+                    budget=self.LOGITS_BUDGET,
+                )
+
+    def test_sequence_longer_than_the_softmax_chunk(self):
+        """Online softmax rescales its running max and sum on the next 512-key chunk."""
+        from pace.llm.models.modernbert import ModernBertModel
+
+        # Past one 512-key chunk, and not a multiple of the 16-row pad.
+        # seq 513 over 4 seeds: worst 0.99847, 0.93824, 0.216. A wrong
+        # local window lands near 0.73, 0.17, 1.02.
+        seq = 513
+        budget = (0.995, 0.90, 0.40)
+        ids, am = self._inputs((seq, seq - 40))
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                hf32, _, pace = self._models(
+                    ModernBertModel,
+                    self._hf_model_cls(),
+                    seed=seed,
+                    max_position_embeddings=seq,
+                )
+                self.assertIsNotNone(pace._fused_stack)
+                self.assert_bf16_parity(
+                    self._encode(pace, ids, am),
+                    self._encode(hf32, ids, am),
+                    am,
+                    budget=budget,
+                )
+
+    def test_criterion_detects_fused_attention_bugs(self):
+        """A wrong RoPE table or window in the stack must fail the parity check."""
+        from pace.llm.models.modernbert import ModernBertModel
+
+        ids, am = self._inputs()
+        hf32, _, pace = self._models(ModernBertModel, self._hf_model_cls())
+        ref = self._encode(hf32, ids, am)
+        self.assert_bf16_parity(
+            self._encode(pace, ids, am), ref, am, budget=self.HIDDEN_BUDGET
+        )
+        mutations = {
+            "global rope base /16": dict(global_rope_theta=160000.0 / 16),
+            "local layers on the global rope base": dict(local_rope_theta=160000.0),
+            f"local window {self.WINDOW} -> {4 * self.SEQ}": dict(
+                local_attention=4 * self.SEQ
+            ),
+        }
+        for label, overrides in mutations.items():
+            with self.subTest(mutation=label):
+                _, _, broken = self._models(
+                    ModernBertModel, self._hf_model_cls(), **overrides
+                )
+                self.assertIsNotNone(broken._fused_stack)
+                with self.assertRaises(
+                    AssertionError, msg=f"parity did not catch {label}"
+                ):
+                    self.assert_bf16_parity(
+                        self._encode(broken, ids, am),
+                        ref,
+                        am,
+                        label=label,
+                        budget=self.HIDDEN_BUDGET,
                     )
 
 

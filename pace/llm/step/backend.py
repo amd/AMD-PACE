@@ -9,7 +9,7 @@ import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 import torch
 from tqdm import tqdm
@@ -30,6 +30,12 @@ from pace.llm.generation.validation import validate_model_inputs
 from pace.llm.models.hf_utils import resolve_model_path
 from pace.llm.models.model_utils import get_tokenizer
 from pace.llm.outputs import GeneratorOutput, SpeculativeStats
+from pace.llm.sampler import BatchSamplingConfig, Sampler
+from pace.llm.step.attention import (
+    grouped_attention_bytes,
+    masked_prefill,
+    use_grouped_attention,
+)
 from pace.llm.step.budget import (
     CHANNEL_ALIGNMENT,
     GIB,
@@ -37,14 +43,27 @@ from pace.llm.step.budget import (
     available_vram_bytes,
     device_workspace_bytes,
     kv_bytes_per_token,
+    masked_attention_bytes,
     plan_split,
     prefill_activation_bytes,
+    prefill_piece,
+    use_expandable_segments,
 )
 from pace.llm.step.hf_modules import find_decoder_layers
 from pace.llm.step.loading import activation_of, load_model, move_to_device
+from pace.llm.step.prefix import PrefixCache, interchangeable_length
 from pace.llm.step.split import install_split
-from pace.llm.step.tree import AttentionWindows, TreeDrafter, TreeVerifier
+from pace.llm.step.support import check_dtype, check_tokenizer, supported_config
+from pace.llm.step.tree import (
+    AttentionWindows,
+    TreeDrafter,
+    TreeVerifier,
+    draft_prefill_plan,
+    gather_cache,
+    round_queries,
+)
 from pace.utils.device import describe_device, require_gpu
+from pace.utils.dtype import runtime_dtype
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_INFO, PACE_LLM_WARNING
 
 # Sampling settings applied against each candidate's own history, with the values that switch them off.
@@ -76,6 +95,7 @@ class StepStats(SpeculativeStats):
         residual_seconds: Time in the CPU FFN, when timings are collected.
         evictions: Times channels were moved to the CPU under memory pressure.
         speculation_stopped_at: Token index where the auto policy stopped speculating, or None if it never did.
+        cached_prompt_tokens: Prompt tokens whose keys and values came from the previous request, so were not prefilled.
     """
 
     total_speculated_tokens: int = 0
@@ -93,6 +113,7 @@ class StepStats(SpeculativeStats):
     residual_seconds: float = 0.0
     evictions: int = 0
     speculation_stopped_at: Optional[int] = None
+    cached_prompt_tokens: int = 0
 
     @property
     def draft_ms_per_step(self) -> float:
@@ -141,6 +162,8 @@ class StepStats(SpeculativeStats):
             detail += f", speculation stopped at token {self.speculation_stopped_at}"
         if self.evictions:
             detail += f", {self.evictions} evictions"
+        if self.cached_prompt_tokens:
+            detail += f", {self.cached_prompt_tokens} prompt tokens reused"
         if self.draft_seconds or self.verify_seconds:
             detail += (
                 f"; draft {self.draft_ms_per_step:.0f} ms/step, "
@@ -196,7 +219,7 @@ class StepGenerationBackend(GenerationBackend):
         config,
         model_name_or_path,
         tokenizer_name_or_path=None,
-        dtype: torch.dtype = torch.bfloat16,
+        dtype: Union[torch.dtype, str] = torch.bfloat16,
         disable_tqdm: bool = False,
     ):
         """
@@ -204,10 +227,12 @@ class StepGenerationBackend(GenerationBackend):
             config: A `StepGenerationBackendConfig`.
             model_name_or_path: HF hub id or local directory, calibrated or not.
             tokenizer_name_or_path: Tokenizer to use instead of the checkpoint's.
-            dtype: Runtime dtype.
+            dtype: Runtime dtype. "auto" runs in bfloat16 with dense weights.
             disable_tqdm: Hide the progress bars for loading, splitting and moving the model.
         """
+        dtype = runtime_dtype(dtype)
         require_gpu("STeP")
+        use_expandable_segments()
         config.check_residual_backend(dtype)
         self.config = config
         self.dtype = dtype
@@ -219,6 +244,16 @@ class StepGenerationBackend(GenerationBackend):
         if disable_tqdm:
             hf_logging.disable_progress_bar()
 
+        # A hub id's config and tokenizer are enough to refuse it, before its weights download.
+        source_config = supported_config(os.fspath(model_name_or_path))
+        check_dtype(source_config, dtype)
+        PACE_LLM_ASSERT(
+            config.draft_kv_window is None
+            or not AttentionWindows.of(source_config).chunked,
+            "draft_kv_window does not support chunked attention: the window packs the draft cache's entries together, which moves them across chunk boundaries. Leave draft_kv_window unset for this model.",
+        )
+        self._tokenizer = get_tokenizer(model_name_or_path, tokenizer_name_or_path)
+        check_tokenizer(self._tokenizer, source_config)
         model_path = resolve_model_path(model_name_or_path, native_only=False)
         tokenizer_path = (
             resolve_model_path(tokenizer_name_or_path, native_only=False)
@@ -229,7 +264,6 @@ class StepGenerationBackend(GenerationBackend):
         self._model_path = os.fspath(model_path)
 
         PACE_LLM_INFO(describe_device())
-        self._tokenizer = get_tokenizer(model_path, tokenizer_path)
         self._base_sampling_config = SamplingConfig()
         generation_config = os.path.join(self._model_path, GENERATION_CONFIG_NAME)
         if os.path.exists(generation_config):
@@ -239,6 +273,13 @@ class StepGenerationBackend(GenerationBackend):
 
         model = load_model(self._model_path, dtype).eval()
         self.parameters = sum(p.numel() for p in model.parameters())
+        self._grouped = use_grouped_attention(model)
+        if self._grouped:
+            PACE_LLM_INFO(
+                "draft and verify forwards over long caches use grouped attention"
+            )
+        self._masked_prefill = masked_prefill(model.config, self._grouped, dtype)
+        self._interchangeable = interchangeable_length(model.config)
         self.plan = self._plan_split(model.config)
         self.split = self.plan.split
         PACE_LLM_INFO(f"channel split: {self.split.describe()}")
@@ -250,17 +291,21 @@ class StepGenerationBackend(GenerationBackend):
             f"tree_width {config.tree_width} exceeds the vocabulary of {text_config.vocab_size} tokens",
         )
         attention_windows = AttentionWindows.of(model.config)
+        self._narrows = attention_windows.narrows
         self.split_state, self.blocks = install_split(
             model,
-            self.split.gpu_channels,
+            self.split,
             self.device,
             activation_of(text_config),
             residual_backend=config.residual_backend,
             disable_tqdm=disable_tqdm,
         )
         itemsize = torch.empty((), dtype=dtype).element_size()
-        # Each channel is a gate_proj row, an up_proj row and a down_proj column in every block.
-        self._channel_bytes = 3 * text_config.hidden_size * itemsize * len(self.blocks)
+        # Each channel is an up_proj row and a down_proj column in every block, and a gate_proj row in a gated one.
+        self._block_channel_bytes = [
+            text_config.hidden_size * itemsize * block.projections
+            for block in self.blocks
+        ]
         self._kv_bytes_per_token = kv_bytes_per_token(model.config, dtype)
         _, layers = find_decoder_layers(model)
         for layer in tqdm(
@@ -285,6 +330,7 @@ class StepGenerationBackend(GenerationBackend):
         self.speculation_abandoned = False
         self._active: Optional[str] = None
         self._warnings_given: Set[str] = set()
+        self._prefix_cache = PrefixCache(max_positions=self._interchangeable)
 
     @property
     def model(self):
@@ -302,19 +348,32 @@ class StepGenerationBackend(GenerationBackend):
     def supports_packing(self) -> bool:
         return False
 
+    @property
+    def cache_backend(self) -> PrefixCache:
+        """The prefix cache, whose statistics the server reports."""
+        return self._prefix_cache
+
+    def _split(self) -> Tuple[int, ...]:
+        return tuple(block.gpu_channels for block in self.blocks)
+
     def reset(self) -> None:
         """
         Return evicted channels to the GPU and let `speculation="auto"` reconsider.
 
-        Only valid between requests, since restoring channels changes the split under a running one.
+        Only valid between requests, since restoring channels changes the split under a running one. The caches kept for prefix reuse are freed first if any channels come back, since eviction made room for them.
         """
         PACE_LLM_ASSERT(
             self._active is None,
             f"cannot reset STeP while request {self._active} is running",
         )
-        restored = [
-            block.restore(self.split.gpu_channels - block.gpu_channels)
+        missing = [
+            self.split.channels_for(block.total_channels) - block.gpu_channels
             for block in self.blocks
+        ]
+        if any(missing):
+            self._prefix_cache.clear()
+        restored = [
+            block.restore(channels) for block, channels in zip(self.blocks, missing)
         ]
         if restored[0]:
             PACE_LLM_INFO(
@@ -341,6 +400,14 @@ class StepGenerationBackend(GenerationBackend):
             align=self.config.uses_pace_kernels(self.dtype),
             parameter_count=self.parameters,
             workspace=device_workspace_bytes(self.device, self.dtype),
+            draft_kv_window=self.config.draft_kv_window,
+            masked_prefill=self._masked_prefill,
+            whole_prefill_beyond=self._interchangeable,
+            decode_queries=(
+                self._round_queries(self.config.speculation != "off")
+                if self._grouped
+                else ()
+            ),
         )
         PACE_LLM_INFO(
             f"planned against a {budget / GIB:.1f} GiB budget: {plan.memory.describe(plan.split.ratio)}"
@@ -439,14 +506,28 @@ class StepGenerationBackend(GenerationBackend):
         if self.config.reset_between_requests:
             self.reset()
 
-        speculating = (
-            self.config.speculation != "off" and not self.speculation_abandoned
+        speculating = self.config.speculation == "on" or (
+            self.config.speculation == "auto"
+            and not self.speculation_abandoned
+            and self._residual_on_cpu()
         )
+        verify_cache, verify_seen, draft_cache, draft_seen, draft_cached = (
+            self._prefix_cache.take(state.input_ids[0].tolist(), self._split())
+        )
+        if not speculating:
+            draft_cache, draft_seen, draft_cached = None, 0, 0
         state.backend_state = StepRequestState(
-            verify_cache=DynamicCache(),
-            draft_cache=DynamicCache() if speculating else None,
+            verify_cache=verify_cache if verify_cache is not None else DynamicCache(),
+            draft_cache=(
+                (draft_cache if draft_cache is not None else DynamicCache())
+                if speculating
+                else None
+            ),
             recent=deque(maxlen=self.config.speculation_window),
             speculating=speculating,
+            verify_seen=verify_seen,
+            draft_cached=draft_cached,
+            draft_seen=draft_seen,
         )
         self._active = state.request_id
 
@@ -478,18 +559,78 @@ class StepGenerationBackend(GenerationBackend):
             PACE_LLM_WARNING(
                 f"a {state.prompt_length}-token prompt is longer than the {self.config.max_seq_length} tokens the split was planned for, so channels may move to the CPU to make room. Raise max_seq_length to plan for prompts this long."
             )
-        # max_seq_length does not cap the prompt, and its caches are built in one pass, so check for room first.
-        caches = 2 if request.speculating else 1
+        # Prefix reuse leaves each cache holding the start of the prompt already.
+        verify_new = state.prompt_length - request.verify_seen
+        draft_keep, draft_run = (
+            draft_prefill_plan(
+                request.draft_seen,
+                request.draft_cached,
+                state.prompt_length,
+                self.config.draft_kv_window,
+                self.config.draft_kv_sink,
+            )
+            if request.speculating
+            else (None, [])
+        )
+        stats.cached_prompt_tokens = request.verify_seen
+        piece = prefill_piece(
+            state.prompt_length, self._masked_prefill, self._interchangeable
+        )
+        verify_piece, draft_piece = min(verify_new, piece), min(len(draft_run), piece)
+        draft_held = len(draft_keep) if draft_keep is not None else request.draft_cached
+        # A forward that follows cached positions builds a mask over all of its keys. So does every forward through windowed or chunked layers.
+        mask_bytes = 0
+        if self._masked_prefill:
+            mask_bytes = max(
+                (
+                    masked_attention_bytes(
+                        self._model.config,
+                        self.dtype,
+                        verify_piece,
+                        state.prompt_length,
+                    )
+                    if request.verify_seen or verify_new > piece or self._narrows
+                    else 0
+                ),
+                (
+                    masked_attention_bytes(
+                        self._model.config,
+                        self.dtype,
+                        draft_piece,
+                        draft_held + len(draft_run),
+                    )
+                    if draft_held or len(draft_run) > piece or self._narrows
+                    else 0
+                ),
+            )
+        # The last forward of each prefill can be small enough to use grouped attention, over the whole cache.
+        attention_bytes = 0
+        if self._grouped:
+            attention_bytes = max(
+                grouped_attention_bytes(
+                    self._model.config, tokens - (tokens - 1) // piece * piece, keys
+                )
+                for tokens, keys in (
+                    (verify_new, state.prompt_length),
+                    (len(draft_run), draft_held + len(draft_run)),
+                )
+                if tokens
+            )
+        forward_tokens = max(verify_piece, draft_piece)
+        # max_seq_length does not cap the prompt, so check for room before its caches are built.
         self._maybe_evict(
             state,
             state.prompt_length,
-            cache_bytes=state.prompt_length * caches * self._kv_bytes_per_token,
+            cache_bytes=(verify_new + len(draft_run)) * self._kv_bytes_per_token,
             transient_bytes=prefill_activation_bytes(
                 self._model.config,
                 self.dtype,
-                state.prompt_length,
-                self.blocks[0].gpu_channels,
-            ),
+                forward_tokens,
+                max(block.gpu_channels for block in self.blocks),
+            )
+            + mask_bytes
+            + attention_bytes,
+            forward_tokens=forward_tokens,
         )
         self.split_state.collect_timings = self.config.collect_timings
         self.split_state.reset_timings()
@@ -497,24 +638,30 @@ class StepGenerationBackend(GenerationBackend):
         input_ids = state.input_ids.to(self.device)
         start = time.perf_counter()
         self.split_state.verify = True
-        # Only the last position is sampled, and full-prompt logits would cost vocab-sized rows per prompt token.
-        outputs = self._model(
-            input_ids=input_ids,
-            past_key_values=request.verify_cache,
-            use_cache=True,
-            logits_to_keep=1,
+        for first in range(request.verify_seen, state.prompt_length, piece):
+            # Only the last position is sampled, and full-prompt logits would cost vocab-sized rows per prompt token.
+            outputs = self._model(
+                input_ids=input_ids[:, first : first + piece],
+                past_key_values=request.verify_cache,
+                use_cache=True,
+                logits_to_keep=1,
+            )
+        logits = outputs.logits[:, -1, :].float()
+        batch_config = BatchSamplingConfig.from_requests(
+            [state.sampler], [state.input_ids], logits.device
         )
-        sampled = state.sampler.sample(
-            state.input_ids, outputs.logits[:, -1, :].float()
+        sampled_outputs, valid = Sampler.sample(
+            logits,
+            batch_config,
         )
+        if not valid[0]:
+            raise ValueError("invalid logits contain NaN")
+        sampled = sampled_outputs[0]
 
         if request.speculating:
             self.split_state.verify = False
-            self._model(
-                input_ids=input_ids,
-                past_key_values=request.draft_cache,
-                use_cache=True,
-                logits_to_keep=1,
+            request.draft_cached = self._prefill_draft(
+                request, input_ids, draft_keep, draft_run, piece
             )
         torch.cuda.synchronize()
         stats.prefill_seconds = time.perf_counter() - start
@@ -522,8 +669,8 @@ class StepGenerationBackend(GenerationBackend):
         self.split_state.reset_timings()
 
         request.verify_seen = state.prompt_length
-        request.draft_cached = state.prompt_length
         request.draft_seen = state.prompt_length
+        self._make_room_for_a_round(state)
         return self._proposal(
             state,
             sampled.next_tokens.reshape(-1).tolist(),
@@ -531,6 +678,34 @@ class StepGenerationBackend(GenerationBackend):
             probs=sampled.probs,
             logprobs=sampled.logprobs,
         )
+
+    def _prefill_draft(
+        self,
+        request: StepRequestState,
+        input_ids: torch.Tensor,
+        keep: Optional[List[int]],
+        run: List[int],
+        piece: int,
+    ) -> int:
+        """Fill the draft cache with the positions `draft_prefill_plan` chose, `piece` at a time, returning the entries it then holds."""
+        cached = request.draft_cached
+        if keep is not None:
+            gather_cache(request.draft_cache, keep)
+            cached = len(keep)
+        for offset in range(0, len(run), piece):
+            positions = torch.tensor(run[offset : offset + piece], device=self.device)
+            self._model(
+                input_ids=input_ids.index_select(1, positions),
+                past_key_values=request.draft_cache,
+                use_cache=True,
+                position_ids=positions.unsqueeze(0),
+                cache_position=torch.arange(
+                    cached, cached + len(positions), device=self.device
+                ),
+                logits_to_keep=1,
+            )
+            cached += len(positions)
+        return cached
 
     def _decode(
         self, states: Sequence[GenerationState]
@@ -592,7 +767,6 @@ class StepGenerationBackend(GenerationBackend):
             )
             if not request.speculating:
                 request.draft_cache = None
-                torch.cuda.empty_cache()
         else:
             pending = committed_ids[request.verify_seen :].tolist()
             sampled = self._plain_step(pending, state)
@@ -605,7 +779,7 @@ class StepGenerationBackend(GenerationBackend):
 
         stats.decode_seconds = time.perf_counter() - request.decode_started
         stats.residual_seconds = self.split_state.residual_seconds
-        self._maybe_evict(state, request.verify_seen)
+        self._make_room_for_a_round(state)
         return self._proposal(
             state,
             committed,
@@ -673,6 +847,18 @@ class StepGenerationBackend(GenerationBackend):
         stats.mean_accepted_tokens = (
             stats.total_speculated_tokens / rounds if rounds else 0.0
         )
+        if reason != TerminationReason.ERROR and request.verify_cache is not None:
+            self._prefix_cache.keep(
+                state.input_ids[0, : request.verify_seen].tolist(),
+                request.verify_cache,
+                # Draft entries made before an eviction came from a wider draft than the split it would be kept under.
+                request.draft_cache if not stats.evictions else None,
+                request.draft_seen,
+                self._split(),
+                positions=state.token_count + self.config.tree_depth,
+                draft_entries=request.draft_cached,
+                draft_sink=self.config.draft_kv_sink,
+            )
         request.verify_cache = None
         request.draft_cache = None
         if self._active == state.request_id:
@@ -683,12 +869,36 @@ class StepGenerationBackend(GenerationBackend):
         output.speculative_stats = states[0].backend_state.stats
         return output
 
+    def _round_queries(self, speculating: bool) -> List[int]:
+        """Number of tokens in each forward of a decode round. A plain step is a single forward of one token."""
+        if not speculating:
+            return [1]
+        return round_queries(
+            self.config.tree_width, self.config.tree_depth, self.config.tree_mode
+        )
+
+    def _make_room_for_a_round(self, state: GenerationState) -> None:
+        """Evict if needed so the next decode round fits, including the workspace grouped attention needs for its forwards."""
+        request = state.backend_state
+        queries = self._round_queries(request.speculating)
+        positions = request.verify_seen + max(queries)
+        workspace = (
+            max(
+                grouped_attention_bytes(self._model.config, count, positions)
+                for count in queries
+            )
+            if self._grouped
+            else 0
+        )
+        self._maybe_evict(state, request.verify_seen, transient_bytes=workspace)
+
     def _maybe_evict(
         self,
         state: GenerationState,
         tokens: int,
         cache_bytes: int = 0,
         transient_bytes: int = 0,
+        forward_tokens: int = 0,
     ) -> None:
         """
         Move channels to the CPU when the next step would take VRAM use past the budget.
@@ -702,8 +912,12 @@ class StepGenerationBackend(GenerationBackend):
             tokens: Tokens in the KV cache once the step is taken.
             cache_bytes: KV cache the step builds, counted as already in use.
             transient_bytes: Activations the step needs while it runs.
+            forward_tokens: Tokens a prefill's forward computes, whose activations shrink with each channel moved.
         """
-        budget = self.plan.budget_bytes
+        # Memory outside PyTorch's allocator, such as library workspaces, can grow after planning, so the budget is also capped at what the device has free.
+        budget = min(
+            self.plan.budget_bytes, available_vram_bytes(self.config.gpu_index)
+        )
         allocated = torch.cuda.memory_allocated(self.config.gpu_index)
         used = allocated + cache_bytes + transient_bytes
         if used <= budget:
@@ -714,41 +928,55 @@ class StepGenerationBackend(GenerationBackend):
             self.config.max_seq_length,
             min(state.prompt_length + state.sampling_config.max_new_tokens, 2 * tokens),
         )
-        caches = 2 if request.speculating else 1
-        growth = max(0, longest - tokens) * caches * self._kv_bytes_per_token
-        excess = allocated + cache_bytes - budget
-        # Whole aligned blocks, since `evict` rounds a partial move down.
-        block_bytes = self._channel_bytes * CHANNEL_ALIGNMENT
-        # During a prefill each block moved also takes its share of the activations with it.
-        block_activations = (
-            prefill_activation_bytes(
-                self._model.config, self.dtype, tokens, CHANNEL_ALIGNMENT
+        growth_tokens = max(0, longest - tokens)
+        if request.speculating:
+            window = self.config.draft_kv_window
+            growth_tokens += (
+                growth_tokens
+                if window is None
+                else max(0, min(longest, window) - min(tokens, window))
             )
-            - prefill_activation_bytes(self._model.config, self.dtype, tokens, 0)
-            if transient_bytes
-            else 0
-        )
-        blocks = max(
-            -(-(excess + transient_bytes) // (block_bytes + block_activations)),
-            -(-(excess + growth) // block_bytes),
-        )
+        growth = growth_tokens * self._kv_bytes_per_token
+        excess = allocated + cache_bytes - budget
+        held = [block.gpu_channels for block in self.blocks]
+        # Each aligned block moved from the widest prefix also frees its share of a prefill's activations.
+        block_activations = prefill_activation_bytes(
+            self._model.config, self.dtype, forward_tokens, CHANNEL_ALIGNMENT
+        ) - prefill_activation_bytes(self._model.config, self.dtype, forward_tokens, 0)
+
+        def covers(blocks: int) -> bool:
+            # `evict` moves whole aligned blocks, and no more than a block holds, so prefixes of unequal widths free unequal amounts.
+            channels = blocks * CHANNEL_ALIGNMENT
+            weights = sum(
+                min(channels, channels_held) * size
+                for channels_held, size in zip(held, self._block_channel_bytes)
+            )
+            widest = -(-min(channels, max(held)) // CHANNEL_ALIGNMENT)
+            return (
+                weights >= excess + growth
+                and weights + widest * block_activations >= excess + transient_bytes
+            )
+
+        # Asking every block for its whole prefix moves everything there is.
+        most = -(-max(held) // CHANNEL_ALIGNMENT)
+        blocks = next((count for count in range(1, most) if covers(count)), most)
         moved = [block.evict(blocks * CHANNEL_ALIGNMENT) for block in self.blocks]
         where = f"at {used / GIB:.1f} GiB of a {budget / GIB:.1f} GiB budget"
         if cache_bytes:
             where += (
                 f", counting {cache_bytes / GIB:.2f} GiB of prompt cache not yet built"
             )
-        if moved[0] == 0:
+        if not any(moved):
             if "eviction" not in self._warnings_given:
                 self._warnings_given.add("eviction")
                 PACE_LLM_WARNING(
                     f"no FFN channels are left to move {where}, so VRAM use will go past the budget. Lower max_new_tokens or max_seq_length, or raise vram_budget_gb."
                 )
             return
+        # No empty_cache() here: the KV cache is about to grow into the freed memory, and on ROCm memory returned to the driver cannot be mapped again right away.
         request.stats.evictions += 1
-        torch.cuda.empty_cache()
         PACE_LLM_INFO(
-            f"evicted {moved[0]} channels per block {where}, leaving room for {longest} tokens; {self.blocks[0].gpu_channels} remain on GPU, residual now {self.blocks[0].residual.describe()}"
+            f"evicted {max(moved)} channels per block {where}, leaving room for {longest} tokens; {self.blocks[0].gpu_channels} remain on GPU, residual now {self.blocks[0].residual.describe()}"
         )
 
     def _mark(self) -> Optional[float]:
@@ -782,7 +1010,32 @@ class StepGenerationBackend(GenerationBackend):
             use_cache=True,
             logits_to_keep=1,
         )
-        return state.sampler.sample(state.input_ids, outputs.logits[:, -1, :].float())
+        logits = outputs.logits[:, -1, :].float()
+        batch_config = BatchSamplingConfig.from_requests(
+            [state.sampler], [state.input_ids], logits.device
+        )
+        sampled_outputs, valid = Sampler.sample(
+            logits,
+            batch_config,
+        )
+        if not valid[0]:
+            raise ValueError("invalid logits contain NaN")
+        return sampled_outputs[0]
+
+    def _residual_on_cpu(self) -> bool:
+        """
+        Whether any FFN channels are on the CPU, which `speculation="auto"` needs before it drafts.
+
+        With the whole FFN on the GPU the draft is the full model: every draft token is accepted, so the yield test never stops it, yet each costs a full forward. Eviction can move channels to the CPU, so this is checked per request.
+        """
+        if any(block.gpu_channels < block.total_channels for block in self.blocks):
+            return True
+        if "whole FFN on the GPU" not in self._warnings_given:
+            self._warnings_given.add("whole FFN on the GPU")
+            PACE_LLM_INFO(
+                'the whole FFN is on the GPU, so the draft would be the full model; decoding without speculation. speculation="on" drafts anyway.'
+            )
+        return False
 
     def _still_worth_it(self, recent, stats: StepStats, produced: int) -> bool:
         """

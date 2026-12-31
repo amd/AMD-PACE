@@ -20,11 +20,11 @@ at::Tensor rmsnorm(const at::Tensor& x, const at::Tensor& weight, double eps);
  *
  * Computes: output = (weight * RMSNorm(x)) * SiLU(gate)
  *
- * @param input  [..., D] bf16
- * @param gate   same shape as input, bf16
- * @param weight [D]      bf16
+ * @param input  [..., D] bf16 or fp16
+ * @param gate   same shape/dtype as input
+ * @param weight [D]      same dtype as input
  * @param eps    float
- * @return       same shape as input, bf16
+ * @return       same shape/dtype as input
  */
 at::Tensor rmsnorm_gated(
     const at::Tensor& input,

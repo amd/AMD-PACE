@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -12,7 +12,15 @@ import psutil
 import torch
 from transformers.generation.streamers import BaseStreamer
 
-from datastructs import GeneratorOutputAggregator, Metrics, SystemMetrics
+from datastructs import (
+    BenchmarkArgs,
+    BenchmarkResults,
+    CompletedBatch,
+    GeneratorOutputAggregator,
+    InstanceBenchmarkMetrics,
+    Metrics,
+    SystemMetrics,
+)
 from utils import PACE_LLM_ASSERT, PACE_LLM_INFO, PACE_LLM_WARNING
 
 
@@ -145,6 +153,69 @@ def calculate_metrics(
     )
 
 
+def _metrics_for_batches(
+    batches: List[CompletedBatch],
+    batch_size: int,
+    token_args,
+) -> Metrics:
+    aggregator = GeneratorOutputAggregator(token_args)
+    for batch in batches:
+        aggregator.append(batch.output)
+    metrics = calculate_metrics(batch_size, aggregator, len(batches))
+    wall_time = (
+        max(item.end_ns for item in batches) - min(item.start_ns for item in batches)
+    ) / 1e9
+    PACE_LLM_ASSERT(wall_time > 0, "Timed multi-instance window must be positive.")
+    metrics.total_tps = metrics.total_tokens / wall_time
+    metrics.output_tps = metrics.total_gen_tokens / wall_time
+    metrics.wall_time = wall_time
+    return metrics
+
+
+def aggregate_instance_results(
+    framework: str,
+    args: BenchmarkArgs,
+    completed: List[CompletedBatch],
+) -> BenchmarkResults:
+    config = args.multi_instance
+    PACE_LLM_ASSERT(config is not None, "multi_instance configuration is required.")
+    completed.sort(key=lambda item: item.batch_id)
+    expected_batches = args.num_runs * config.num_instances
+    PACE_LLM_ASSERT(
+        len(completed) == expected_batches,
+        f"Expected {expected_batches} completed batches, got {len(completed)}.",
+    )
+    metrics = _metrics_for_batches(
+        completed, args.generation_args.batch_size, args.token_args
+    )
+    instance_metrics = []
+    for instance_id in range(config.num_instances):
+        batches = [item for item in completed if item.instance_id == instance_id]
+        instance_metrics.append(
+            InstanceBenchmarkMetrics(
+                instance_id=instance_id,
+                num_batches=len(batches),
+                metrics=(
+                    _metrics_for_batches(
+                        batches, args.generation_args.batch_size, args.token_args
+                    )
+                    if batches
+                    else None
+                ),
+            )
+        )
+    return BenchmarkResults(
+        framework=framework,
+        model_args=args.model_args,
+        generation_args=args.generation_args,
+        num_runs=args.num_runs,
+        warmup_runs=args.warmup_runs,
+        metrics=metrics,
+        num_instances=config.num_instances,
+        instance_metrics=instance_metrics,
+    )
+
+
 class SystemMonitor:
     """
     Captures real-time CPU and RAM usage in a background thread.
@@ -245,5 +316,5 @@ class SystemMonitor:
             interval=self.interval,
             cpu_usage=self.cpu_data_history,
             ram_usage=self.ram_data_history,
-            peak_ram_usage=max(self.ram_data_history),
+            peak_ram_usage=max(self.ram_data_history, default=0.0),
         )

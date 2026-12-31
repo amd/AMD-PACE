@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -11,13 +11,14 @@ from typing import Optional
 
 import tqdm
 import torch
-from transformers import PreTrainedTokenizer, BatchEncoding
+from transformers import AutoTokenizer, PreTrainedTokenizer, BatchEncoding
 
+from datastructs import GenerationArgs, ModelArgs
 from utils import PACE_LLM_ASSERT, PACE_LLM_INFO
 
 GSM8K_DATASET = "openai/gsm8k"
 GSM8K_CONFIG = "main"
-GSM8K_REVISION = "2c868b8af0ba15693ce607396871eb07802efab1"
+GSM8K_REVISION = "e53f048856ff4f594e959d75785d2c2d37b678ee"
 
 
 class BenchMarkDataGenerator(Generator):
@@ -58,10 +59,6 @@ class BenchMarkDataGenerator(Generator):
             not deterministic or use_real_data,
             "deterministic data selection requires use_real_data=True.",
         )
-        PACE_LLM_ASSERT(
-            self.use_fixed_input_length or batch_size == 1,
-            "Unpadded benchmark inputs require batch_size=1.",
-        )
         if not use_real_data:
             PACE_LLM_ASSERT(
                 input_tokens is not None,
@@ -93,7 +90,9 @@ class BenchMarkDataGenerator(Generator):
         PACE_LLM_INFO(
             f"Generating random input of {input_tokens} tokens for {batch_size} samples"
         )
-        vocab_ids = list(tokenizer.get_vocab().values())
+        # Sorted: get_vocab() order is randomized per process, so a fixed seed
+        # would otherwise still give different prompts on every run.
+        vocab_ids = sorted(tokenizer.get_vocab().values())
         input_ids = torch.tensor(
             [random.choices(vocab_ids, k=input_tokens) for _ in range(batch_size)]
         )
@@ -123,7 +122,7 @@ class BenchMarkDataGenerator(Generator):
         input_description = (
             f"{input_tokens} fixed tokens"
             if self.use_fixed_input_length
-            else "unpadded token lengths"
+            else "natural token lengths (padded only to the longest in each batch)"
         )
         PACE_LLM_INFO(
             f"Generating real data input with {input_description} for "
@@ -173,7 +172,7 @@ class BenchMarkDataGenerator(Generator):
             else:
                 input_encoded = tokenizer(
                     data_val,
-                    padding=False,
+                    padding=True,
                     truncation=False,
                     return_tensors="pt",
                 )
@@ -199,3 +198,28 @@ class BenchMarkDataGenerator(Generator):
 
     def throw(self, typ, val=None, tb=None):
         pass  # Never raise an exception
+
+
+def load_benchmark_tokenizer(model_args: ModelArgs):
+    tokenizer = AutoTokenizer.from_pretrained(model_args.model_name)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    return tokenizer
+
+
+def create_data_generator(
+    tokenizer,
+    generation_args: GenerationArgs,
+    *,
+    max_iter: int,
+    use_real_data: bool,
+    deterministic: bool,
+) -> BenchMarkDataGenerator:
+    return BenchMarkDataGenerator(
+        tokenizer,
+        generation_args.input_tokens,
+        generation_args.batch_size,
+        max_iter=max_iter,
+        use_real_data=use_real_data,
+        deterministic=deterministic,
+    )

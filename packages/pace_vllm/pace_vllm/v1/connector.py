@@ -106,6 +106,10 @@ def _has_mamba_groups(kv_cache_config: "KVCacheConfig") -> bool:
 class PaceSlabConnector(KVConnectorBase_V1, SupportsHMA):
     """Logical scheduler cache backed by worker-local slab blocks."""
 
+    @property
+    def requires_kv_delivery(self) -> bool:
+        return False
+
     def __init__(
         self,
         vllm_config: "VllmConfig",
@@ -168,7 +172,7 @@ class PaceSlabConnector(KVConnectorBase_V1, SupportsHMA):
             self._total_inserts = 0
             self._total_evictions = 0
 
-    def register_kv_cache(self, kv_cache: "PaceKVCache") -> None:
+    def register_pace_kv_cache(self, kv_cache: "PaceKVCache") -> None:
         if self.role != KVConnectorRole.WORKER:
             raise RuntimeError(
                 "PaceKVCache can only be registered on worker connector."
@@ -188,7 +192,7 @@ class PaceSlabConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[int | None, bool]:
         if (
             self.role != KVConnectorRole.SCHEDULER
-            or request.skip_reading_prefix_cache
+            or request.skip_reading_external_kv
             or not request.block_hashes
         ):
             return 0, False

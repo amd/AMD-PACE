@@ -3,9 +3,9 @@
     "model_name": "unsloth/llama-2-7b",
     "dtype": "bf16",
     "llm_operators": {
-      "Norm": "JIT",
+      "Norm": "AVX512",
       "QKVProjection": "TPP",
-      "Attention": "JIT",
+      "Attention": "ONEDNN",
       "OutProjection": "TPP",
       "MLP": "TPP",
       "LMHead": "TPP"

@@ -49,8 +49,9 @@ from typing import Union, Dict, Any, Tuple, Optional, List, Callable
 import torch
 
 from pace.ops.base import OperatorBase
-from pace.ops.enum import OperatorType, BackendType
-from pace.utils.logging import PACE_ASSERT
+from pace.ops.enum import OperatorType, BackendType, DataType
+from pace.ops.registry import backend_registry
+from pace.utils.logging import PACE_ASSERT, PACE_DEBUG
 
 
 def _rotate_neox(x: torch.Tensor) -> torch.Tensor:
@@ -391,13 +392,11 @@ class RotaryEmbedding(OperatorBase):
         rope_theta: int,
         partial_rotary_factor: float = 1.0,
         dtype: Optional[torch.dtype] = None,
-        backend_impl: Optional[BackendType] = None,  # unused for RoPE
+        backend_impl: Optional[BackendType] = None,
         **rope_kwargs,
     ):
 
-        super().__init__(
-            backend_impl=backend_impl, dtype=dtype
-        )  # Do not use backend_impl
+        super().__init__(backend_impl=backend_impl, dtype=dtype)
 
         self.rope_scaling = rope_scaling
         if rope_scaling is not None:  # Compatibility with old configs
@@ -519,6 +518,46 @@ class RotaryEmbedding(OperatorBase):
 
         self.register_buffer("cos_cache", cache[0], persistent=False)
         self.register_buffer("sin_cache", cache[1], persistent=False)
+        self._fallback_warned = False
+        self._fused_backends: Dict[torch.dtype, Optional[Any]] = {}
+
+    def _fused_backend_for(self, dtype: torch.dtype):
+        if dtype in self._fused_backends:
+            return self._fused_backends[dtype]
+        cls = backend_registry.get(
+            self.operator_type, self.backend_impl, DataType.from_torch(dtype)
+        )
+        backend = cls() if cls is not None else None
+        self._fused_backends[dtype] = backend
+        return backend
+
+    def _resolve_fused_backend(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        unsqueeze_dim: int,
+        is_neox_style: bool,
+    ):
+        if not is_neox_style or self.rope_type == "longrope":
+            return None
+        seq_dim = 2 if unsqueeze_dim == 1 else 1
+        if not (
+            key.dtype == query.dtype
+            and cos.dtype == query.dtype
+            and sin.dtype == query.dtype
+            and query.dim() == 4
+            and key.dim() == 4
+            and unsqueeze_dim in (1, 2)
+            and cos.dim() == 3
+            and cos.shape == sin.shape
+            and cos.shape[0] == query.shape[0] == key.shape[0]
+            and cos.shape[1] == query.shape[seq_dim] == key.shape[seq_dim]
+            and query.shape[3] == key.shape[3] == 2 * cos.shape[2]
+        ):
+            return None
+        return self._fused_backend_for(query.dtype)
 
     def forward(
         self,
@@ -639,23 +678,19 @@ class RotaryEmbedding(OperatorBase):
         """
         query = query.contiguous()
         key = key.contiguous()
-        if (
-            is_neox_style
-            and self.rope_type != "longrope"
-            and query.dtype == torch.bfloat16
-            and key.dtype == torch.bfloat16
-            and cos.dtype == torch.bfloat16
-            and sin.dtype == torch.bfloat16
-            and query.dim() == 4
-            and key.dim() == 4
-            and unsqueeze_dim in (1, 2)
-        ):
-            try:
-                return torch.ops.pace.fused_rope_apply(
-                    query, key, cos, sin, unsqueeze_dim
-                )
-            except Exception:
-                pass
+        fused = self._resolve_fused_backend(
+            query, key, cos, sin, unsqueeze_dim, is_neox_style
+        )
+        if fused is not None:
+            return fused.execute(query, key, cos, sin, unsqueeze_dim)
+
+        if not self._fallback_warned:
+            PACE_DEBUG(
+                "RoPE AVX512 fused kernel unsupported for this variant "
+                f"(rope_type={self.rope_type}, is_neox_style={is_neox_style}, "
+                f"dtype={query.dtype}); using PyTorch path."
+            )
+            self._fallback_warned = True
 
         query = self.apply_rotary_to(query, cos, sin, unsqueeze_dim, is_neox_style)
         key = self.apply_rotary_to(key, cos, sin, unsqueeze_dim, is_neox_style)

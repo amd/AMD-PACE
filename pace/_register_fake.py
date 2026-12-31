@@ -9,6 +9,10 @@ from typing import Optional
 import torch
 from torch.library import register_fake
 
+# Must match csrc/ops/kernels/custom_linear_kernel.h CUSTOM_LINEAR_NR.
+_CUSTOM_LINEAR_NR = 64
+
+
 # Adding support for fake ops to be used in compile
 # https://docs.google.com/document/d/1_W62p8WJOQQUzPsJYa7s701JXt0qf2OfLub2sbkHOaU/edit?tab=t.0#heading=h.ahugy69p2jmz
 
@@ -82,6 +86,60 @@ def _fake_aocl_dlp_linear_mul(
 @register_fake("pace::aocl_dlp_reshape_weights")
 def _fake_aocl_dlp_reshape_weights(weight: torch.Tensor):
     return torch.empty_like(weight)
+
+
+def _fake_prepacked_out(input: torch.Tensor, out_features: int):
+    out_shape = list(input.size())
+    out_shape[-1] = out_features
+    return torch.empty(out_shape, dtype=input.dtype, device=input.device)
+
+
+@register_fake("pace::custom_pack_weight")
+def _fake_custom_pack_weight(weight: torch.Tensor):
+    empty0 = torch.empty(0, dtype=weight.dtype, device=weight.device)
+    if not torch.ops.pace.cpu_has_avx512fp16():
+        return empty0
+    if weight.dim() != 2:
+        return empty0
+    # Keep SymInts so dynamic-shape tracing records the NR packing guards
+    # instead of assuming a packed [N, K] when N % 64 != 0.
+    n = weight.size(0)
+    k = weight.size(1)
+    if n <= 0 or k <= 0 or n % _CUSTOM_LINEAR_NR != 0:
+        return empty0
+    return torch.empty(
+        (n, k),
+        dtype=weight.dtype,
+        device=weight.device,
+        memory_format=torch.contiguous_format,
+    )
+
+
+@register_fake("pace::custom_linear")
+def _fake_custom_linear(
+    input: torch.Tensor,
+    packed_weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+):
+    return _fake_prepacked_out(input, packed_weight.size(0))
+
+
+@register_fake("pace::custom_fused_mlp")
+def _fake_custom_fused_mlp(
+    input: torch.Tensor,
+    gate_packed: torch.Tensor,
+    up_packed: torch.Tensor,
+    down_packed: torch.Tensor,
+    gate_bias: Optional[torch.Tensor] = None,
+    up_bias: Optional[torch.Tensor] = None,
+    down_bias: Optional[torch.Tensor] = None,
+):
+    return _fake_prepacked_out(input, down_packed.size(0))
+
+
+@register_fake("pace::topk_")
+def _fake_topk_(logits: torch.Tensor, rows: torch.Tensor, top_k: torch.Tensor):
+    return logits
 
 
 @register_fake("pace::multi_head_attention")
@@ -267,6 +325,28 @@ def _fake_moe_engine(
     wt_gate: Optional[torch.Tensor],
     wt_up: torch.Tensor,
     wt_down: torch.Tensor,
+    gate_bias: Optional[torch.Tensor],
+    up_bias: Optional[torch.Tensor],
+    down_bias: Optional[torch.Tensor],
+    activation: str,
+    num_experts: int,
+):
+    # Void in-place op (schema `-> ()`): writes into `output`, returns nothing.
+    return None
+
+
+@register_fake("pace::libxsmm_moe_engine_mxfp4")
+def _fake_moe_engine_mxfp4(
+    output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    nib_gate: Optional[torch.Tensor],
+    exp_gate: Optional[torch.Tensor],
+    nib_up: torch.Tensor,
+    exp_up: torch.Tensor,
+    nib_down: torch.Tensor,
+    exp_down: torch.Tensor,
     gate_bias: Optional[torch.Tensor],
     up_bias: Optional[torch.Tensor],
     down_bias: Optional[torch.Tensor],

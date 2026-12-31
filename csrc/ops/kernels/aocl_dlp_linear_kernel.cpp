@@ -6,15 +6,25 @@
 
 #include "aocl_dlp_linear_kernel.h"
 #include <c10/util/Exception.h>
+#include <classic/aocl_fp16_convert.h>
 #include <cstring>
 
-// Helper function to create and configure post-op metadata
+static void check_dlp(const dlp_metadata_t& metadata, const char* api) {
+  TORCH_CHECK(
+      metadata.error_hndl.error_code == DLP_CLSC_SUCCESS,
+      "pace::",
+      api,
+      ": AOCL-DLP failed with error code ",
+      static_cast<int>(metadata.error_hndl.error_code));
+}
+
 static dlp_metadata_t* create_postop_metadata(
     PostOpType post_op,
     unsigned int M,
     unsigned int N,
-    const bfloat16* bias,
-    const bfloat16* mul_input) {
+    const void* bias,
+    const void* mul_input,
+    DLP_TYPE element_type) {
   if (post_op == PostOpType::NONE && bias == nullptr) {
     return nullptr;
   }
@@ -24,19 +34,17 @@ static dlp_metadata_t* create_postop_metadata(
     return nullptr;
   }
 
-  // Initialize metadata structure
   memset(metadata, 0, sizeof(dlp_metadata_t));
 
   md_t seq_length = 0;
-  DLP_POST_OP_TYPE* seq_vector = (DLP_POST_OP_TYPE*)malloc(
-      sizeof(DLP_POST_OP_TYPE) * 2); // Max 2 ops: bias + eltwise
+  DLP_POST_OP_TYPE* seq_vector =
+      (DLP_POST_OP_TYPE*)malloc(sizeof(DLP_POST_OP_TYPE) * 2);
 
   if (seq_vector == nullptr) {
     free(metadata);
     return nullptr;
   }
 
-  // Add bias if provided
   if (bias != nullptr) {
     dlp_post_op_bias* bias_op =
         (dlp_post_op_bias*)malloc(sizeof(dlp_post_op_bias));
@@ -47,15 +55,15 @@ static dlp_metadata_t* create_postop_metadata(
     }
 
     memset(bias_op, 0, sizeof(dlp_post_op_bias));
-    bias_op->bias = (void*)bias;
-    bias_op->stor_type = DLP_BF16;
+    bias_op->bias = const_cast<void*>(bias);
+    bias_op->stor_type = element_type;
     bias_op->sf = nullptr;
+    bias_op->bias_len = N;
 
     metadata->bias = bias_op;
     seq_vector[seq_length++] = BIAS;
   }
 
-  // Add post-operation based on type
   if (post_op != PostOpType::NONE) {
     dlp_post_op_eltwise* eltwise_op =
         (dlp_post_op_eltwise*)malloc(sizeof(dlp_post_op_eltwise));
@@ -94,7 +102,6 @@ static dlp_metadata_t* create_postop_metadata(
         eltwise_op->algo.alpha = (float*)malloc(sizeof(float));
         eltwise_op->algo.beta = (float*)malloc(sizeof(float));
 
-        // Check for allocation failures
         if (eltwise_op->algo.alpha == nullptr ||
             eltwise_op->algo.beta == nullptr) {
           if (eltwise_op->algo.alpha != nullptr)
@@ -119,7 +126,6 @@ static dlp_metadata_t* create_postop_metadata(
 
       case PostOpType::MUL:
         if (mul_input != nullptr) {
-          // Matrix multiplication post-op
           dlp_post_op_matrix_mul* mul_op =
               (dlp_post_op_matrix_mul*)malloc(sizeof(dlp_post_op_matrix_mul));
           if (mul_op == nullptr) {
@@ -132,11 +138,10 @@ static dlp_metadata_t* create_postop_metadata(
           }
 
           memset(mul_op, 0, sizeof(dlp_post_op_matrix_mul));
-          mul_op->matrix = (void*)mul_input;
-          mul_op->ldm = N; // Leading dimension
-          mul_op->stor_type = DLP_BF16;
+          mul_op->matrix = const_cast<void*>(mul_input);
+          mul_op->ldm = N;
+          mul_op->stor_type = element_type;
 
-          // Allocate scale factor structure
           mul_op->sf = (dlp_sf_t*)malloc(sizeof(dlp_sf_t));
           if (mul_op->sf == nullptr) {
             free(mul_op);
@@ -165,7 +170,7 @@ static dlp_metadata_t* create_postop_metadata(
           *((float*)mul_op->sf->scale_factor) = (float)1.0;
 
           metadata->matrix_mul = mul_op;
-          free(eltwise_op); // We don't need eltwise for MUL
+          free(eltwise_op);
           seq_vector[seq_length++] = MATRIX_MUL;
         } else {
           free(eltwise_op);
@@ -184,14 +189,12 @@ static dlp_metadata_t* create_postop_metadata(
   return metadata;
 }
 
-// Helper function to free post-op metadata
 static void free_postop_metadata(dlp_metadata_t* metadata) {
   if (metadata != nullptr) {
     if (metadata->bias != nullptr) {
       free(metadata->bias);
     }
     if (metadata->eltwise != nullptr) {
-      // Free nested pointers in eltwise (e.g., alpha and beta for SILU)
       if (metadata->eltwise->algo.alpha != nullptr) {
         free(metadata->eltwise->algo.alpha);
       }
@@ -201,7 +204,6 @@ static void free_postop_metadata(dlp_metadata_t* metadata) {
       free(metadata->eltwise);
     }
     if (metadata->matrix_mul != nullptr) {
-      // Free nested pointers in matrix_mul (e.g., sf and scale_factor)
       if (metadata->matrix_mul->sf != nullptr) {
         if (metadata->matrix_mul->sf->scale_factor != nullptr) {
           free(metadata->matrix_mul->sf->scale_factor);
@@ -217,118 +219,209 @@ static void free_postop_metadata(dlp_metadata_t* metadata) {
   }
 }
 
-void aocl_dlp_matmul_bf16(
-    const bfloat16* A,
-    const bfloat16* B,
-    bfloat16* C,
+// AOCL bf16 vs fp16 differ in element type, alpha storage, and C API symbols
+// (aocl_gemm_bf16bf16f32obf16 vs aocl_gemm_f16f16f16of16, plus matching
+// reorder).
+template <typename T>
+struct AoclDlpTraits;
+
+template <>
+struct AoclDlpTraits<bfloat16> {
+  static constexpr DLP_TYPE kElementType = DLP_BF16;
+  static constexpr const char* kMatmulName = "aocl_dlp_matmul_bf16";
+  static constexpr const char* kReshapeBufName =
+      "aocl_dlp_reshape_bf16_buf_size";
+  static constexpr const char* kReshapeName = "aocl_dlp_reshape_bf16";
+
+  using Alpha = float;
+  static Alpha to_alpha(float v) {
+    return v;
+  }
+
+  static constexpr auto gemm = aocl_gemm_bf16bf16f32obf16;
+  static constexpr auto reorder_buf_size =
+      aocl_get_reorder_buf_size_bf16bf16f32of32;
+  static constexpr auto reorder = aocl_reorder_bf16bf16f32of32;
+};
+
+template <>
+struct AoclDlpTraits<float16> {
+  static constexpr DLP_TYPE kElementType = DLP_F16;
+  static constexpr const char* kMatmulName = "aocl_dlp_matmul_fp16";
+  static constexpr const char* kReshapeBufName =
+      "aocl_dlp_reshape_fp16_buf_size";
+  static constexpr const char* kReshapeName = "aocl_dlp_reshape_fp16";
+
+  // AOCL float16 is uint16_t bit storage; convert alpha/beta via IEEE helper.
+  using Alpha = float16;
+  static Alpha to_alpha(float v) {
+    return f32_to_fp16(v);
+  }
+
+  static constexpr auto gemm = aocl_gemm_f16f16f16of16;
+  static constexpr auto reorder_buf_size =
+      aocl_get_reorder_buf_size_f16f16f16of16;
+  static constexpr auto reorder = aocl_reorder_f16f16f16of16;
+};
+
+template <typename T>
+void aocl_dlp_matmul(
+    const T* A,
+    const T* B,
+    T* C,
     unsigned int M,
     unsigned int K,
     unsigned int N,
-    const bfloat16* bias,
+    const T* bias,
     PostOpType post_op,
-    const bfloat16* mul_input,
+    const T* mul_input,
     const MatmulConfig* config) {
-  // Use provided config or default values
+  using Traits = AoclDlpTraits<T>;
   MatmulConfig default_config;
   const MatmulConfig& cfg = config ? *config : default_config;
 
-  float alpha = cfg.alpha;
-  float beta = cfg.beta;
-  char order = cfg.order;
-  char transa = cfg.transa;
-  char transb = cfg.transb;
-  char mem_format_a = cfg.mem_format_a;
-  char mem_format_b = cfg.mem_format_b;
-
-  // Calculate leading dimensions based on order and transpose
   md_t lda, ldb, ldc;
-
-  if (order == 'R') { // Row-major
-    lda = (transa == 'N') ? K : M;
-    ldb = (transb == 'N') ? N : K;
+  if (cfg.order == 'R') {
+    lda = (cfg.transa == 'N') ? K : M;
+    ldb = (cfg.transb == 'N') ? N : K;
     ldc = N;
-  } else { // Column-major
-    lda = (transa == 'N') ? M : K;
-    ldb = (transb == 'N') ? K : N;
+  } else {
+    lda = (cfg.transa == 'N') ? M : K;
+    ldb = (cfg.transb == 'N') ? K : N;
     ldc = M;
   }
 
-  // Create metadata for post-ops and bias
-  dlp_metadata_t* postop_metadata =
-      create_postop_metadata(post_op, M, N, bias, mul_input);
+  dlp_metadata_t* postop_metadata = create_postop_metadata(
+      post_op, M, N, bias, mul_input, Traits::kElementType);
   dlp_metadata_t default_metadata{};
   dlp_metadata_t* gemm_metadata =
       postop_metadata != nullptr ? postop_metadata : &default_metadata;
 
-  // Fail fast if bias/post-ops were requested but metadata allocation failed
+  // Fail fast: silent nullptr metadata would skip requested bias/post-ops.
   if (bias != nullptr || post_op != PostOpType::NONE) {
     TORCH_CHECK(
         postop_metadata != nullptr,
-        "pace::aocl_dlp_matmul_bf16: failed to allocate post-op metadata "
+        "pace::",
+        Traits::kMatmulName,
+        ": failed to allocate post-op metadata "
         "(bias or post-op was requested); would produce incorrect output.");
   }
 
-  // Perform the GEMM operation
-  aocl_gemm_bf16bf16f32obf16(
-      order,
-      transa,
-      transb,
+  const typename Traits::Alpha alpha = Traits::to_alpha(cfg.alpha);
+  const typename Traits::Alpha beta = Traits::to_alpha(cfg.beta);
+
+  Traits::gemm(
+      cfg.order,
+      cfg.transa,
+      cfg.transb,
       M,
       N,
       K,
       alpha,
       A,
       lda,
-      mem_format_a,
+      cfg.mem_format_a,
       B,
       ldb,
-      mem_format_b,
+      cfg.mem_format_b,
       beta,
       C,
       ldc,
       gemm_metadata);
 
-  // Cleanup
   const auto error_code = gemm_metadata->error_hndl.error_code;
   free_postop_metadata(postop_metadata);
   TORCH_CHECK(
       error_code == DLP_CLSC_SUCCESS,
-      "pace::aocl_dlp_matmul_bf16: AOCL-DLP GEMM failed with error code ",
+      "pace::",
+      Traits::kMatmulName,
+      ": AOCL-DLP GEMM failed with error code ",
       static_cast<int>(error_code));
 }
 
-size_t aocl_dlp_reshape_bf16_buf_size(
+template <typename T>
+size_t aocl_dlp_reshape_buf_size(
     char order,
     char trans,
     char matrix_type,
     unsigned int M,
     unsigned int N) {
+  using Traits = AoclDlpTraits<T>;
   dlp_metadata_t metadata{};
-  msz_t reorder_buffer_size = aocl_get_reorder_buf_size_bf16bf16f32of32(
-      order, trans, matrix_type, M, N, &metadata);
-  TORCH_CHECK(
-      metadata.error_hndl.error_code == DLP_CLSC_SUCCESS,
-      "pace::aocl_dlp_reshape_bf16_buf_size: AOCL-DLP failed with error code ",
-      static_cast<int>(metadata.error_hndl.error_code));
+  msz_t reorder_buffer_size =
+      Traits::reorder_buf_size(order, trans, matrix_type, M, N, &metadata);
+  check_dlp(metadata, Traits::kReshapeBufName);
   return static_cast<size_t>(reorder_buffer_size);
 }
 
-void aocl_dlp_reshape_bf16(
-    bfloat16* output,
-    bfloat16* input,
+template <typename T>
+void aocl_dlp_reshape(
+    T* output,
+    T* input,
     char trans,
     unsigned int M,
     unsigned int N,
     int ld,
     char order,
     char matrix_type) {
-  // Caller must allocate output with at least aocl_dlp_reshape_bf16_buf_size
-  // bytes
+  using Traits = AoclDlpTraits<T>;
   dlp_metadata_t metadata{};
-  aocl_reorder_bf16bf16f32of32(
+  Traits::reorder(
       order, trans, matrix_type, input, output, M, N, ld, &metadata);
-  TORCH_CHECK(
-      metadata.error_hndl.error_code == DLP_CLSC_SUCCESS,
-      "pace::aocl_dlp_reshape_bf16: AOCL-DLP failed with error code ",
-      static_cast<int>(metadata.error_hndl.error_code));
+  check_dlp(metadata, Traits::kReshapeName);
 }
+
+template void aocl_dlp_matmul<bfloat16>(
+    const bfloat16*,
+    const bfloat16*,
+    bfloat16*,
+    unsigned int,
+    unsigned int,
+    unsigned int,
+    const bfloat16*,
+    PostOpType,
+    const bfloat16*,
+    const MatmulConfig*);
+template void aocl_dlp_matmul<float16>(
+    const float16*,
+    const float16*,
+    float16*,
+    unsigned int,
+    unsigned int,
+    unsigned int,
+    const float16*,
+    PostOpType,
+    const float16*,
+    const MatmulConfig*);
+
+template size_t aocl_dlp_reshape_buf_size<bfloat16>(
+    char,
+    char,
+    char,
+    unsigned int,
+    unsigned int);
+template size_t aocl_dlp_reshape_buf_size<float16>(
+    char,
+    char,
+    char,
+    unsigned int,
+    unsigned int);
+
+template void aocl_dlp_reshape<bfloat16>(
+    bfloat16*,
+    bfloat16*,
+    char,
+    unsigned int,
+    unsigned int,
+    int,
+    char,
+    char);
+template void aocl_dlp_reshape<float16>(
+    float16*,
+    float16*,
+    char,
+    unsigned int,
+    unsigned int,
+    int,
+    char,
+    char);

@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -140,7 +140,7 @@ class TestMHA(TestCase):
 
         with self.assertRaisesRegex(
             RuntimeError,
-            "MHA attention only support the dtypes Float and BF16 types for input",
+            "MHA attention only support the dtypes Float, BF16 and Half types for input",
         ):
 
             input_Q, input_K, input_V, input_mask = prepare_mha_input(

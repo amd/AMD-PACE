@@ -90,3 +90,37 @@ def dequantize_mxfp4(
     )
 
     return out
+
+
+def mxfp4_to_codes(
+    blocks: torch.Tensor,
+    scales: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return per-element MXFP4 codes (FP4 index, raw scale byte) as uint8
+    tensors laid out like the ``dequantize_mxfp4`` output, for MXFP4 experts.
+    """
+    if blocks.dtype != torch.uint8 or scales.dtype != torch.uint8:
+        raise ValueError("MXFP4 blocks/scales must be uint8")
+    # The tile unpack adds the scale into the BF16 exponent, which matches
+    # dequantize_mxfp4 only while every decoded value is a normal BF16.
+    lo, hi = int(scales.min()), int(scales.max())
+    if lo < 2 or hi > 252:
+        raise ValueError(
+            f"MXFP4 scales must be in [2, 252] to keep MXFP4 experts, got [{lo}, {hi}]; "
+            "load with dtype=torch.bfloat16 to dequantize at load instead"
+        )
+
+    *prefix_shape, num_blocks, packed = blocks.shape
+    rows_total = math.prod(prefix_shape) * num_blocks
+
+    blk = blocks.reshape(rows_total, packed)
+    scl_row = scales.reshape(rows_total, 1)
+
+    nib = torch.empty(rows_total, packed * 2, dtype=torch.uint8)
+    nib[:, 0::2] = blk & 0x0F
+    nib[:, 1::2] = blk >> 4
+    scl = scl_row.expand(rows_total, packed * 2).contiguous()
+
+    nib = nib.reshape(*prefix_shape, num_blocks * packed * 2)
+    scl = scl.reshape(*prefix_shape, num_blocks * packed * 2)
+    return nib, scl

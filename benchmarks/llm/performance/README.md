@@ -28,9 +28,9 @@ The benchmarking process is configured using a JSON file. Below is an example co
         "model_name": "meta-llama/Llama-3.1-8B",
         "dtype": "bf16",
         "llm_operators": {
-            "Norm": "NATIVE",
+            "Norm": "AVX512",
             "QKVProjection": "TPP",
-            "Attention" : "JIT",
+            "Attention": "SLAB",
             "OutProjection": "TPP",
             "MLP": "TPP",
             "LMHead": "TPP"
@@ -42,7 +42,7 @@ The benchmarking process is configured using a JSON file. Below is an example co
         "input_tokens": 128,
         "output_tokens": 128,
         "batch_size": 1,
-        "kv_cache_type": "BMC",
+        "kv_cache_type": "SLAB_POOL",
         "do_sample": false,
         "manual_seed": 0
     },
@@ -81,7 +81,7 @@ omit `input_tokens`. GSM8K inputs retain their natural token lengths:
 - `frameworks`: List of frameworks to benchmark (e.g., `"pace"`, `"hf"`, `"vllm"`, `"vllm_zentorch"`, `"zentorch"`).
 - `model_args`: Dictionary of model arguments, including:
     - `model_name`: Name of the model to benchmark (e.g., `"facebook/opt-125m"`).
-    - `dtype`: Data type to use (e.g., `"bf16"`).
+    - `dtype`: Data type to use: `"bf16"`, `"fp16"`, `"fp32"` or `"auto"`. For PACE, `"auto"` runs in bf16 and keeps gpt-oss MXFP4 experts in MXFP4 (see [Model dtype and MXFP4 Weights](../../../docs/PerformanceGuide.md#model-dtype-and-mxfp4-weights)); HF and vLLM receive it unchanged.
     - `llm_operators`: Dictionary specifying operator implementations (e.g., `"Norm": "NATIVE"`).
 - `use_real_data`: Boolean indicating whether to use real data from a dataset.
 - `generation_args`: Dictionary of generation parameters, including:
@@ -99,6 +99,20 @@ omit `input_tokens`. GSM8K inputs retain their natural token lengths:
 - `output_dir`: Directory to save benchmark results. Output files are named using the pattern `{frameworks}_{model}_{dtype}_bs{batch}_it{input}_nt{output}_{timestamp}_results.json`, where `{frameworks}` is the list of frameworks joined by `-` and `{timestamp}` is `YYYYMMDD_HHMMSS` to ensure uniqueness across runs.
 - `token_metrics`: Dictionary specifying token-level metrics to collect (e.g., `time_to_first_token`, `time_per_tokens`).
 - `system_metrics`: Boolean indicating whether to collect system-level metrics.
+- `multi_instance`: `null` for the existing single-instance path. Set an object
+  with `total_cores` and `num_instances` to run independent, NUMA-bound model
+  instances. `numa_corebind` and `numa_membind` accept semicolon-separated per-instance
+  overrides. Without `numa_corebind`, the first `total_cores` CPUs the process
+  is allowed to use (`os.sched_getaffinity`) are split across instances.
+  `system_metrics` must be `false` in this mode.
+
+In multi-instance mode, `batch_size` is the size of every dispatched batch and
+`num_runs` is the number of timed batches each instance runs, so the total is
+`num_runs * num_instances`. An instance is sent its next batch as soon as it
+finishes the previous one. Every instance uses random data for `warmup_runs`;
+timed data comes from one shared injector. Aggregate throughput is total tokens divided by the
+wall-clock window from the first batch start through the last batch completion.
+Each instance loads its own model and cache. `numactl` is required.
 
 NOTE:
 1. Either `verbose` or `output_dir` should be set, otherwise the script will not run.

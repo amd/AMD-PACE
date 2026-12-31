@@ -4,13 +4,18 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
-from dataclasses import dataclass
-from typing import Optional
+import functools
+import os
+from dataclasses import dataclass, field
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 from transformers import PretrainedConfig
 
 from pace.llm.attention.specs import compute_layer_kv_specs, resolve_text_config
+from pace.llm.step.attention import grouped_attention_bytes
+from pace.llm.step.hf_modules import find_ffn_blocks
+from pace.llm.step.loading import meta_model
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_WARNING
 
 GIB = 1024**3
@@ -21,13 +26,19 @@ CHANNEL_ALIGNMENT = 64
 # Kept free under a budget read from the device, for the allocator's slack and for the copy an eviction makes of the channels that stay on the GPU.
 VRAM_RESERVE = GIB
 
+# A prefill is split into forwards of at most this many tokens to bound its activations. The exception is a model whose rotary scaling needs the whole prompt in one forward.
+PREFILL_PIECE_TOKENS = 32768
+# Masked attention builds a boolean mask of queries by keys and converts it in each layer, about five bytes per entry in total. Prefill pieces are sized to keep that under this limit.
+PREFILL_MASK_BYTES = 4 * GIB
+MASK_BYTES_PER_ENTRY = 5
+
 
 @dataclass
 class ModelMemory:
     """
     Per-model memory accounting used to size the GPU channel prefix.
 
-    All figures are bytes at the runtime dtype. The activations are those of a prefill of `max_seq_length` tokens, the largest transient. Their FFN part scales with the GPU share, so `ffn_activations` holds it at the whole FFN's width.
+    All figures are bytes at the runtime dtype. The activations are those of one prefill forward of up to `max_seq_length` tokens, at most PREFILL_PIECE_TOKENS unless the prompt has to run as one forward. Their FFN part scales with the GPU share, so `ffn_activations` holds it at the whole FFN's width.
     """
 
     attention: int
@@ -119,6 +130,21 @@ class ChannelSplit:
         """Whether the residual width is aligned for the packed libxsmm kernel. Alignment of d_model is also required and is not checked here."""
         return self.cpu_channels % CHANNEL_ALIGNMENT == 0
 
+    def channels_for(self, width: int) -> int:
+        """
+        GPU channels for an FFN block of `width` channels, at the same ratio as this split.
+
+        Args:
+            width: The block's channel count.
+
+        Returns:
+            int: Channels the block keeps on the GPU.
+        """
+        if width == self.total_channels:
+            return self.gpu_channels
+        exact = int(self.requested_ratio * width)
+        return align_channels(exact, width) if self.aligned else exact
+
     def describe(self) -> str:
         detail = (
             "aligned for the packed CPU kernel" if self.aligned else "exact, unaligned"
@@ -128,6 +154,53 @@ class ChannelSplit:
             f"(r={self.ratio:.4f}, requested {self.requested_ratio:.4f}), "
             f"{self.cpu_channels} on CPU, {detail}"
         )
+
+
+def ffn_width(text_config) -> int:
+    """
+    Channels in a dense FFN block, as the config gives them.
+
+    Llama 4 keeps the width of its dense FFNs in `intermediate_size_mlp`, its `intermediate_size` being an expert's; OPT and XGLM call it `ffn_dim`. Gemma 4 E2B's later layers are twice as wide, which `ffn_layout` reads from the model itself.
+
+    Args:
+        text_config: A text config, as returned by `resolve_text_config`.
+
+    Returns:
+        int: The FFN width.
+    """
+    width = next(
+        (
+            value
+            for key in ("intermediate_size_mlp", "intermediate_size", "ffn_dim")
+            if (value := getattr(text_config, key, None))
+        ),
+        None,
+    )
+    PACE_LLM_ASSERT(
+        isinstance(width, int),
+        "this model's config lists an FFN width per layer rather than one, which STeP does not support",
+    )
+    return width
+
+
+def ffn_layout(config: PretrainedConfig) -> Tuple[int, List[int]]:
+    """
+    Count the FFN parameters and read each FFN block's width, from the model built on the meta device.
+
+    Building the model covers every FFN STeP splits: gated or not, a fused gate and up projection, biases, and widths that differ between layers.
+
+    Args:
+        config: Checkpoint config, multimodal or not.
+
+    Returns:
+        tuple: (FFN parameter count, width of each FFN block).
+    """
+    blocks = find_ffn_blocks(meta_model(config))
+    PACE_LLM_ASSERT(blocks, "found no dense FFN blocks to split")
+    parameters = sum(
+        parameter.numel() for _, block in blocks for parameter in block.parameters()
+    )
+    return parameters, [block.down_proj.in_features for _, block in blocks]
 
 
 def _model_dims(config: PretrainedConfig):
@@ -140,7 +213,7 @@ def _model_dims(config: PretrainedConfig):
         config: Checkpoint config.
 
     Returns:
-        tuple: Hidden size, FFN width, layer count, attention heads, KV heads, head dimension, vocabulary size, and whether the embeddings are tied.
+        tuple: Hidden size, layer count, attention heads, KV heads, head dimension, vocabulary size, and whether the embeddings are tied.
     """
     text_config = resolve_text_config(config)
     hidden = text_config.hidden_size
@@ -149,7 +222,6 @@ def _model_dims(config: PretrainedConfig):
     head_dim = getattr(text_config, "head_dim", None) or hidden // heads
     return (
         hidden,
-        text_config.intermediate_size,
         text_config.num_hidden_layers,
         heads,
         kv_heads,
@@ -197,7 +269,7 @@ def prefill_activation_bytes(
     Returns:
         int: Bytes.
     """
-    hidden, _, _, heads, _, _, _, _ = _model_dims(config)
+    hidden, _, heads, _, _, _, _ = _model_dims(config)
     attention = max(
         (heads + spec.num_kv_heads) * spec.head_dim
         for spec in compute_layer_kv_specs(config)
@@ -205,6 +277,65 @@ def prefill_activation_bytes(
     itemsize = torch.empty((), dtype=dtype).element_size()
     per_token = 7 * hidden + 3 * attention + 3 * ffn_channels
     return tokens * per_token * itemsize
+
+
+def masked_attention_bytes(
+    config: PretrainedConfig, dtype: torch.dtype, queries: int, keys: int
+) -> int:
+    """
+    Transient bytes of transformers' SDPA attention under a mask: the mask and its conversion, and the keys and values repeated for every query head at the widest attention layer.
+
+    Args:
+        config: Checkpoint config, multimodal or not.
+        dtype: Runtime dtype.
+        queries: Tokens in the forward.
+        keys: Positions they attend over.
+
+    Returns:
+        int: Bytes.
+    """
+    _, _, heads, _, _, _, _ = _model_dims(config)
+    head_dim = max(spec.head_dim for spec in compute_layer_kv_specs(config))
+    itemsize = torch.empty((), dtype=dtype).element_size()
+    return (
+        MASK_BYTES_PER_ENTRY * queries * keys + 2 * heads * keys * head_dim * itemsize
+    )
+
+
+def prefill_piece_tokens(keys: int) -> int:
+    """
+    Tokens per prefill forward for a prompt of `keys` tokens, chosen so the causal mask of a forward stays under PREFILL_MASK_BYTES.
+
+    Args:
+        keys: Prompt length in tokens, which is how many positions the last forward attends over.
+
+    Returns:
+        int: Tokens per forward, at least 512.
+    """
+    by_mask = PREFILL_MASK_BYTES // (MASK_BYTES_PER_ENTRY * max(1, keys))
+    return max(512, min(PREFILL_PIECE_TOKENS, by_mask))
+
+
+def prefill_piece(length: int, masked: bool, whole_beyond: Optional[int] = None) -> int:
+    """
+    Tokens per prefill forward for a prompt of `length` tokens.
+
+    Args:
+        length: Prompt length in tokens.
+        masked: Whether the prefill's forwards build a mask. If so, the mask's size limits the piece.
+        whole_beyond: Prompts longer than this run as a single forward, because the model's rotary frequencies depend on the longest position in a forward. None for a model without that behaviour.
+
+    Returns:
+        int: Tokens per forward.
+    """
+    if whole_beyond is not None and length > whole_beyond:
+        return length
+    return prefill_piece_tokens(length) if masked else PREFILL_PIECE_TOKENS
+
+
+def _widest_forward(length: int, whole_beyond: Optional[int]) -> int:
+    """Largest number of tokens in one prefill forward, over prompts of up to `length` tokens. That is the unmasked piece size, which a masked piece never exceeds, or the whole prompt for a model that has to run it as one forward."""
+    return min(length, prefill_piece(length, False, whole_beyond))
 
 
 def device_workspace_bytes(device: torch.device, dtype: torch.dtype) -> int:
@@ -228,6 +359,26 @@ def device_workspace_bytes(device: torch.device, dtype: torch.dtype) -> int:
     return torch.cuda.memory_allocated(device)
 
 
+def _sequence_bytes(
+    config: PretrainedConfig,
+    max_seq_length: int,
+    dtype: torch.dtype,
+    batch_size: int,
+    kv_caches: int,
+    draft_kv_window: Optional[int],
+    whole_prefill_beyond: Optional[int] = None,
+) -> Tuple[int, int]:
+    """The parts of `model_memory` that grow with the sequence: the KV caches, and a prefill's activations outside the FFN."""
+    draft_entries = min(max_seq_length, draft_kv_window or max_seq_length)
+    kv_cache = (
+        kv_bytes_per_token(config, dtype)
+        * batch_size
+        * (max_seq_length + (kv_caches - 1) * draft_entries)
+    )
+    tokens = batch_size * _widest_forward(max_seq_length, whole_prefill_beyond)
+    return kv_cache, prefill_activation_bytes(config, dtype, tokens, 0)
+
+
 def model_memory(
     config: PretrainedConfig,
     max_seq_length: int,
@@ -235,6 +386,8 @@ def model_memory(
     batch_size: int = 1,
     kv_caches: int = 1,
     workspace: int = 0,
+    draft_kv_window: Optional[int] = None,
+    whole_prefill_beyond: Optional[int] = None,
 ) -> ModelMemory:
     """
     Account for a model's resident bytes, separating FFN from everything else.
@@ -246,6 +399,8 @@ def model_memory(
         batch_size: Concurrent sequences the KV cache must cover.
         kv_caches: Caches to reserve. Speculation keeps a second one for the draft.
         workspace: Bytes already held on the device, from `device_workspace_bytes`.
+        draft_kv_window: Entries the draft's cache is capped at, or None when it grows with the sequence.
+        whole_prefill_beyond: Prompts longer than this prefill as one forward (see `interchangeable_length`), so the activations are sized for the whole prompt.
 
     Returns:
         ModelMemory: Byte counts per component.
@@ -255,7 +410,7 @@ def model_memory(
         f"max_seq_length must be positive, got {max_seq_length}",
     )
     itemsize = torch.empty((), dtype=dtype).element_size()
-    hidden, inter, layers, heads, kv_heads, head_dim, vocab, tied = _model_dims(config)
+    hidden, layers, heads, kv_heads, head_dim, vocab, tied = _model_dims(config)
 
     q_and_o = 2 * hidden * heads * head_dim
     k_and_v = 2 * hidden * kv_heads * head_dim
@@ -263,12 +418,18 @@ def model_memory(
 
     embedding = vocab * hidden * (1 if tied else 2) * itemsize
     norm = (2 * layers + 1) * hidden * itemsize
-    ffn = layers * 3 * hidden * inter * itemsize
-    kv_cache = (
-        kv_bytes_per_token(config, dtype) * batch_size * kv_caches * max_seq_length
+    ffn_parameters, widths = ffn_layout(config)
+    ffn = ffn_parameters * itemsize
+    kv_cache, activations = _sequence_bytes(
+        config,
+        max_seq_length,
+        dtype,
+        batch_size,
+        kv_caches,
+        draft_kv_window,
+        whole_prefill_beyond,
     )
-    tokens = batch_size * max_seq_length
-    activations = prefill_activation_bytes(config, dtype, tokens, 0)
+    tokens = batch_size * _widest_forward(max_seq_length, whole_prefill_beyond)
 
     return ModelMemory(
         attention=attention,
@@ -277,7 +438,7 @@ def model_memory(
         ffn=ffn,
         kv_cache=kv_cache,
         activations=activations,
-        ffn_activations=prefill_activation_bytes(config, dtype, tokens, inter)
+        ffn_activations=prefill_activation_bytes(config, dtype, tokens, max(widths))
         - activations,
         workspace=workspace,
     )
@@ -323,6 +484,32 @@ def align_channels(channels: int, total: int) -> int:
     if aligned_residual >= total:
         return 0
     return total - aligned_residual
+
+
+_ALLOCATOR_SETTINGS = (
+    "PYTORCH_ALLOC_CONF",
+    "PYTORCH_CUDA_ALLOC_CONF",
+    "PYTORCH_HIP_ALLOC_CONF",
+)
+
+
+def use_expandable_segments() -> None:
+    """
+    Let PyTorch's allocator grow and shrink its segments in place, unless the allocator was already configured, through the environment or in code.
+
+    STeP runs close to its memory budget, freeing weight slices on eviction while the KV cache grows and prefill allocates large transient buffers. With fixed segments the free memory fragments into blocks too small for the next large tensor, so an allocation can fail with memory still free.
+
+    Setting allocator options resets the ones not given to their defaults, so a configured allocator is left as it is.
+    """
+    if any(os.environ.get(name) for name in _ALLOCATOR_SETTINGS):
+        return
+    configured = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+    if configured is not None and configured():
+        return
+    configure = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if configure is None:
+        configure = torch.cuda.memory._set_allocator_settings
+    configure("expandable_segments:True")
 
 
 def available_vram_bytes(gpu_index: int) -> int:
@@ -409,11 +596,69 @@ class SplitPlan:
         memory: Resident bytes per component.
         budget_bytes: VRAM budget, which eviction keeps usage under.
         split: The resolved split.
+        search: Finds `longest_sequence`. It runs only when that is read, which the planning tool does and the runtime does not.
     """
 
     memory: ModelMemory
     budget_bytes: int
     split: ChannelSplit
+    search: Callable[[], int] = field(repr=False, compare=False)
+
+    @functools.cached_property
+    def longest_sequence(self) -> int:
+        """Longest sequence the budget can hold, which is reached once eviction has moved every FFN channel to the CPU."""
+        return self.search()
+
+
+def _longest_sequence(
+    config: PretrainedConfig,
+    memory: ModelMemory,
+    budget_bytes: int,
+    known: int,
+    dtype: torch.dtype,
+    kv_caches: int,
+    draft_kv_window: Optional[int],
+    masked_prefill: bool = False,
+    whole_prefill_beyond: Optional[int] = None,
+    decode_queries: Sequence[int] = (),
+) -> int:
+    """
+    Find the longest sequence that fits the budget with every FFN channel on the CPU, by bisection starting from `known`.
+
+    Memory is counted the way the runtime sizes it: the KV caches, plus the larger of a prefill's transient memory (activations and masks) and the grouped-attention workspace of a decode round. Prefill activations use the unmasked piece size. A masked piece shrinks as the sequence grows, so counting it would let a longer sequence fit where a shorter one does not.
+    """
+    installed = memory.installed(0.0)
+
+    def fits(length: int) -> bool:
+        kv_cache, transient = _sequence_bytes(
+            config, length, dtype, 1, kv_caches, draft_kv_window, whole_prefill_beyond
+        )
+        if masked_prefill:
+            piece = min(length, prefill_piece(length, True, whole_prefill_beyond))
+            transient += masked_attention_bytes(config, dtype, piece, length)
+        positions = length + max(decode_queries, default=0)
+        workspace = max(
+            (
+                grouped_attention_bytes(config, count, positions)
+                for count in decode_queries
+            ),
+            default=0,
+        )
+        return installed + kv_cache + max(transient, workspace) < budget_bytes
+
+    if fits(known):
+        low, high = known, 2 * known
+        while fits(high):
+            low, high = high, 2 * high
+    else:
+        low, high = 0, known
+    while high - low > 1:
+        middle = (low + high) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 def plan_split(
@@ -426,6 +671,10 @@ def plan_split(
     align: bool = True,
     parameter_count: Optional[int] = None,
     workspace: int = 0,
+    draft_kv_window: Optional[int] = None,
+    masked_prefill: bool = False,
+    whole_prefill_beyond: Optional[int] = None,
+    decode_queries: Sequence[int] = (),
 ) -> SplitPlan:
     """
     Solve for the split a budget implies, exactly as the runtime will.
@@ -442,16 +691,23 @@ def plan_split(
         align: Align the residual for the packed CPU kernel.
         parameter_count: Parameters of the model, from the loaded model or from `count_parameters`. Weights beyond the named components, such as a vision tower, are then counted as fixed; without it they are not known.
         workspace: Bytes already held on the device, from `device_workspace_bytes`.
+        draft_kv_window: Entries the draft's cache is capped at, or None when it grows with the sequence.
+        masked_prefill: Whether prefill forwards build attention masks (see `masked_prefill` in `attention`). Their size is counted in `longest_sequence`.
+        whole_prefill_beyond: Prompts longer than this prefill as one forward (see `interchangeable_length`). The plan and `longest_sequence` size the activations for that forward.
+        decode_queries: Number of tokens in each forward of a decode round (see `round_queries`), for a decoder that uses grouped attention. Their workspace is counted in `longest_sequence`.
 
     Returns:
         SplitPlan: The split and what it was solved against.
     """
+    kv_caches = 1 if speculation == "off" else 2
     memory = model_memory(
         config,
         max_seq_length,
         dtype,
-        kv_caches=1 if speculation == "off" else 2,
+        kv_caches=kv_caches,
         workspace=workspace,
+        draft_kv_window=draft_kv_window,
+        whole_prefill_beyond=whole_prefill_beyond,
     )
     if parameter_count is not None:
         itemsize = torch.empty((), dtype=dtype).element_size()
@@ -478,10 +734,25 @@ def plan_split(
             )
 
     split = resolve_split(
-        resolve_text_config(config).intermediate_size,
+        ffn_width(resolve_text_config(config)),
         draft_ratio,
         memory=memory,
         budget_bytes=budget_bytes,
         align=align,
     )
-    return SplitPlan(memory=memory, budget_bytes=budget_bytes, split=split)
+    search = functools.partial(
+        _longest_sequence,
+        config,
+        memory,
+        budget_bytes,
+        max_seq_length,
+        dtype,
+        kv_caches,
+        draft_kv_window,
+        masked_prefill,
+        whole_prefill_beyond,
+        decode_queries,
+    )
+    return SplitPlan(
+        memory=memory, budget_bytes=budget_bytes, split=split, search=search
+    )

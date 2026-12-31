@@ -27,11 +27,11 @@ All settings are specified in a JSON config file:
         "dtype": "bf16",
         "llm_operators": {
             "Norm": "NATIVE",
-            "QKVProjection": "TPP",
-            "Attention": "JIT",
-            "OutProjection": "TPP",
-            "MLP": "TPP",
-            "LMHead": "TPP"
+            "QKVProjection": "NATIVE",
+            "Attention": "NATIVE",
+            "OutProjection": "NATIVE",
+            "MLP": "NATIVE",
+            "LMHead": "NATIVE"
         },
         "spec_config": null
     },
@@ -49,7 +49,7 @@ All settings are specified in a JSON config file:
 - `model_args.model_name`: HuggingFace model name, local path, or `"all"` to
   test every entry in this benchmark's local `MODELS` registry.
 - `model_args.dtype`: `"bf16"` or `"fp32"`.
-- `model_args.llm_operators`: Operator-to-backend mapping. Valid backends: `NATIVE`, `TPP`, `JIT`, etc.
+- `model_args.llm_operators`: Operator-to-backend mapping. Valid backends: `NATIVE`, `ONEDNN`, `AVX512`, `TPP`, etc.
 - `model_args.spec_config`: Speculative decoding config (`model_name` + `num_speculated_tokens`), or `null`.
 - `generation_args.kv_cache_type`: `"BMC"` or `"DYNAMIC"`.
 - `generation_args.max_tokens`: Number of tokens to generate per prompt.
@@ -85,6 +85,7 @@ When `model_name` is set to `"all"`, the following architectures are tested:
 | Phi3ForCausalLM | microsoft/Phi-4-mini-instruct |
 | Gemma3ForCausalLM | unsloth/gemma-3-270m |
 | Gemma4ForConditionalGeneration | google/gemma-4-E2B |
+| Gemma4UnifiedForConditionalGeneration | google/gemma-4-12B-it |
 | Qwen3_5ForConditionalGeneration | Qwen/Qwen3.5-0.8B |
 | Qwen3_5MoeForConditionalGeneration | Qwen/Qwen3.5-35B-A3B |
 | GptOssForCausalLM | openai/gpt-oss-20b |

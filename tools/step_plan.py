@@ -9,11 +9,15 @@ import argparse
 import torch
 from transformers import AutoConfig
 
+from pace.llm.attention.specs import resolve_text_config
 from pace.llm.step import StepGenerationBackendConfig, plan_split
+from pace.llm.step.attention import masked_prefill, use_grouped_attention
 from pace.llm.step.budget import GIB, available_vram_bytes, device_workspace_bytes
-from pace.llm.step.loading import count_parameters
+from pace.llm.step.loading import count_parameters, meta_model, unchunk_if_unset
+from pace.llm.step.prefix import interchangeable_length
+from pace.llm.step.tree import round_queries
 from pace.utils.device import gpu_available
-from pace.utils.dtype import TorchDtypeResolver
+from pace.utils.dtype import TorchDtypeResolver, runtime_dtype
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,7 +28,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vram-budget-gb", type=float, required=True)
     parser.add_argument("--max-seq-length", type=int, default=4096)
     parser.add_argument(
-        "--dtype", default="bfloat16", help="bfloat16, float16 or float32"
+        "--dtype",
+        default="bfloat16",
+        help="bfloat16, float16, float32 or auto (runs in bfloat16)",
     )
     parser.add_argument(
         "--residual-backend", default="auto", choices=("auto", "pace", "torch")
@@ -35,6 +41,13 @@ def parse_args() -> argparse.Namespace:
         choices=("on", "off", "auto"),
         help="off reserves one KV cache; drafting reserves a second",
     )
+    parser.add_argument(
+        "--draft-kv-window",
+        type=int,
+        default=None,
+        help="cap on the draft's cache, which then reserves no more than this",
+    )
+    parser.add_argument("--draft-kv-sink", type=int, default=256)
     return parser.parse_args()
 
 
@@ -45,10 +58,23 @@ def main() -> int:
         max_seq_length=args.max_seq_length,
         residual_backend=args.residual_backend,
         speculation=args.speculation,
+        draft_kv_window=args.draft_kv_window,
+        draft_kv_sink=args.draft_kv_sink,
     )
-    dtype = TorchDtypeResolver.resolve(args.dtype)
+    dtype = runtime_dtype(TorchDtypeResolver.resolve(args.dtype))
     step_config.check_residual_backend(dtype)
     model_config = AutoConfig.from_pretrained(args.model)
+    # The runtime's load_model() does this too. Without it the tool plans for a config the runtime never runs.
+    unchunk_if_unset(model_config)
+    # The runtime decides this on the loaded model. A meta model gives the same answer without loading weights.
+    grouped = use_grouped_attention(meta_model(model_config))
+    queries = (
+        round_queries(
+            step_config.tree_width, step_config.tree_depth, step_config.tree_mode
+        )
+        if step_config.speculation != "off"
+        else [1]
+    )
     on_gpu = gpu_available()
     requested = int(step_config.vram_budget_gb * GIB)
     budget = requested
@@ -65,6 +91,10 @@ def main() -> int:
         workspace=(
             device_workspace_bytes(torch.device("cuda"), dtype) if on_gpu else 0
         ),
+        draft_kv_window=step_config.draft_kv_window,
+        masked_prefill=masked_prefill(model_config, grouped, dtype),
+        whole_prefill_beyond=interchangeable_length(model_config),
+        decode_queries=queries if grouped else (),
     )
     memory, split = plan.memory, plan.split
 
@@ -85,6 +115,15 @@ def main() -> int:
     )
     print(f"split      {split.describe()}")
     print(f"residual aligned for the fast CPU kernel: {split.packable}")
+    limit = getattr(resolve_text_config(model_config), "max_position_embeddings", None)
+    beyond = (
+        f", past the model's limit of {limit}"
+        if limit and plan.longest_sequence > limit
+        else ""
+    )
+    print(
+        f"context    up to {plan.longest_sequence} tokens, with every FFN channel on the CPU{beyond}"
+    )
     return 0
 
 

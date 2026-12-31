@@ -104,7 +104,7 @@ at::Tensor aocl_dlp_linear_mul(
 /**
  * @brief Reshapes weight tensor for AOCL-DLP operations
  *
- * Uses AOCL-DLP's aocl_dlp_reshape_bf16 kernel to reorder and transpose
+ * Uses AOCL-DLP's aocl_dlp_reshape kernel to reorder and transpose
  * the weight tensor from PyTorch format [N, K] to AOCL-DLP optimized format [K,
  * N]. The output buffer is allocated by AOCL-DLP and managed by PyTorch. Only
  * supports 2D weight tensors in bfloat16 format.

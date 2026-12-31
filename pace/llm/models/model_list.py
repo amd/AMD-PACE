@@ -24,6 +24,12 @@ _DECODER_MODELS = {
     "Llama4ForConditionalGeneration": ("llama4", "Llama4ForCausalLM"),
     "Gemma4ForCausalLM": ("gemma4", "Gemma4ForCausalLM"),
     "Gemma4ForConditionalGeneration": ("gemma4", "Gemma4ForConditionalGeneration"),
+    # Gemma 4 12B Unified: text tower matches dense Gemma4; reuse text-only path.
+    "Gemma4UnifiedForCausalLM": ("gemma4", "Gemma4ForCausalLM"),
+    "Gemma4UnifiedForConditionalGeneration": (
+        "gemma4",
+        "Gemma4ForConditionalGeneration",
+    ),
     "Qwen3_5ForCausalLM": ("qwen3_5", "Qwen3_5ForCausalLM"),
     "Qwen3_5ForConditionalGeneration": ("qwen3_5", "Qwen3_5ForCausalLM"),
     "Qwen3_5MoeForCausalLM": ("qwen3_5", "Qwen3_5MoeForCausalLM"),

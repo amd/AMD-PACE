@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -17,6 +17,7 @@ class ModelOutput:
     """
 
     logits: torch.Tensor
+    selected_hidden_states: Optional[torch.Tensor] = None
 
 
 @dataclass

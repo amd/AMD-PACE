@@ -51,7 +51,7 @@ def _register_pace_oots() -> None:
 
     _PACE_OOTS_REGISTERED = True
     logger.info(
-        "pace-vllm: registered OOTs (TPP Linear + ParallelLMHead + JIT RMSNorm "
+        "pace-vllm: registered OOTs (TPP Linear + ParallelLMHead + AVX512 RMSNorm "
         "+ FusedMoE)."
     )
 
@@ -157,8 +157,15 @@ class PaceWorker(CPUWorker):
         """
         from copy import deepcopy
 
-        from vllm.v1.core.kv_cache_utils import get_kv_cache_groups
-        from vllm.v1.kv_cache_interface import AttentionSpec, UniformTypeKVCacheSpecs
+        from vllm.v1.core.kv_cache_config_builder import (
+            get_kv_cache_config_builder,
+        )
+        from vllm.v1.core.kv_cache_planning import (
+            get_kv_cache_groups_from_builder,
+        )
+        from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
+
+        from pace_vllm.v1.kv_cache import is_slab_attention_spec
 
         kv_cache_spec = self.model_runner.get_kv_cache_spec()
         if not kv_cache_spec:
@@ -166,19 +173,30 @@ class PaceWorker(CPUWorker):
 
         # get_kv_cache_groups unifies (pads) page sizes in place; copy so the
         # engine's own later call sees a pristine spec.
-        groups = get_kv_cache_groups(self.vllm_config, deepcopy(kv_cache_spec))
+        groups = get_kv_cache_groups_from_builder(
+            get_kv_cache_config_builder(self.vllm_config),
+            self.vllm_config,
+            deepcopy(kv_cache_spec),
+        )
 
-        def _is_attention(group) -> bool:
+        def _is_slab_attention(group) -> bool:
+            # Only slab-backed (causal decode) attention is moved off the vLLM
+            # pool, so only it may be counted here. Encoder-only / cross
+            # attention are AttentionSpec subclasses but stay on vLLM's native
+            # allocator -- matching is_slab_attention_spec keeps the split
+            # consistent with what PaceKVCache actually owns.
             spec = group.kv_cache_spec
             if isinstance(spec, UniformTypeKVCacheSpecs):
                 spec = next(iter(spec.kv_cache_specs.values()), None)
-            return isinstance(spec, AttentionSpec)
+            return spec is not None and is_slab_attention_spec(spec)
 
-        if all(_is_attention(g) for g in groups):
+        if all(_is_slab_attention(g) for g in groups):
             return budget, budget
 
         group_size = max(len(g.layer_names) for g in groups)
-        num_attn_layers = sum(len(g.layer_names) for g in groups if _is_attention(g))
+        num_attn_layers = sum(
+            len(g.layer_names) for g in groups if _is_slab_attention(g)
+        )
         vllm_budget = budget * group_size // (group_size + num_attn_layers)
         slab_budget = budget - vllm_budget
         logger.info(

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import torch
@@ -16,8 +17,9 @@ from pace.llm.configs import OperatorConfig
 from pace.llm.outputs import ModelOutput
 from pace.llm.attention import KVCacheBase, KVCacheManager
 from pace.llm.models.base_model import BaseModelForCausalLM
-from pace.llm.configs import MoEConfig
+from pace.llm.configs import MoEConfig, WeightFormat
 from pace.llm.ops import (
+    BackendType,
     Linear,
     FusedQKVLinear,
     MoEExperts,
@@ -26,8 +28,53 @@ from pace.llm.ops import (
     RotaryEmbedding,
 )
 from pace.llm.attention import Attention
-from pace.utils.logging import PACE_LLM_ASSERT
-from pace.utils.mxfp4 import dequantize_mxfp4
+from pace.llm.utils import quantization_method
+from pace.ops.enum import DataType
+from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_WARNING
+from pace.utils.mxfp4 import dequantize_mxfp4, mxfp4_to_codes
+
+
+class _GptOssFP16Experts(MoEExperts):
+    """Keep FP16 expert GEMMs, but widen the routed output before residual add."""
+
+    _glu_limit = 7.0
+
+    def prepare_fp16(self) -> None:
+        # The GLU output bound times the largest row L1 norm bounds the dot
+        # product. Use a power of two and leave headroom for FP16 partial sums.
+        max_activation = self._glu_limit * (self._glu_limit + 1)
+        self._down_scales = []
+        for proj in self.down_projs:
+            bound = max_activation * proj.weight.float().abs_().sum(-1).max().item()
+            self._down_scales.append(
+                2.0 ** math.ceil(math.log2(max(1.0, bound / 32768)))
+            )
+
+    def _expert_ffn(self, x: torch.Tensor, e: int) -> torch.Tensor:
+        u = self.up_projs[e](x).clamp(min=-self._glu_limit, max=self._glu_limit)
+        g = self.gate_projs[e](x).clamp(max=self._glu_limit)
+        inter = (u + 1) * (g * torch.sigmoid(g * 1.702))
+
+        proj = self.down_projs[e]
+        scale = self._down_scales[e]
+        if scale != 1.0:
+            inter = inter / scale
+        out = proj.backend.execute(inter, proj.weight, None).float()
+        # Restore the result and add bias in FP32 before applying router weights.
+        return torch.add(proj.bias, out, alpha=scale)
+
+    def _compute_fallback(
+        self,
+        hidden_states: torch.Tensor,
+        topk_indices: torch.Tensor,
+        routing_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        output = torch.zeros_like(hidden_states, dtype=torch.float32)
+        for e in torch.unique(topk_indices).tolist():
+            rows, slots = torch.where(topk_indices == e)
+            expert_out = self._expert_ffn(hidden_states[rows], e)
+            output.index_add_(0, rows, expert_out * routing_weights[rows, slots, None])
+        return output
 
 
 class GptOssMLP(nn.Module):
@@ -35,8 +82,16 @@ class GptOssMLP(nn.Module):
 
     def __init__(self, config: GptOssConfig, opconfig: OperatorConfig):
         super().__init__()
-        self.experts = MoEExperts(
-            MoEConfig.from_model(config, activation="gptoss_glu", bias=True),
+        mxfp4_codes = opconfig.weight_format == WeightFormat.MXFP4
+        experts_cls = (
+            _GptOssFP16Experts
+            if torch.get_default_dtype() == torch.float16
+            else MoEExperts
+        )
+        self.experts = experts_cls(
+            MoEConfig.from_model(
+                config, activation="gptoss_glu", bias=True, mxfp4_codes=mxfp4_codes
+            ),
             backend_impl=opconfig.mlp,
         )
 
@@ -128,11 +183,23 @@ class GptOssDecoderLayer(nn.Module):
             config=config, opconfig=opconfig, layer_idx=layer_idx
         )
         self.mlp = GptOssMLP(config, opconfig)
+
+        # The residual stream can exceed the fp16 max (65504), so its ops run in FP32.
+        self._activation_dtype = torch.get_default_dtype()
+        stream_dtype = (
+            DataType.FLOAT32 if self._activation_dtype == torch.float16 else None
+        )
         self.input_layernorm = FusedRMSNormResidual(
-            config.hidden_size, eps=config.rms_norm_eps, backend_impl=opconfig.norm
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            dtype=stream_dtype,
+            backend_impl=opconfig.norm,
         )
         self.post_attention_layernorm = FusedRMSNormResidual(
-            config.hidden_size, eps=config.rms_norm_eps, backend_impl=opconfig.norm
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            dtype=stream_dtype,
+            backend_impl=opconfig.norm,
         )
         self.attention_type = config.layer_types[layer_idx]
 
@@ -147,11 +214,15 @@ class GptOssDecoderLayer(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         hidden_states, residual = self.input_layernorm(hidden_states, residual)
         hidden_states = self.self_attn(
-            hidden_states, position_embeddings, kv_cache, positions, **kwargs
+            hidden_states.to(self._activation_dtype),
+            position_embeddings,
+            kv_cache,
+            positions,
+            **kwargs,
         )
 
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states, _ = self.mlp(hidden_states)
+        hidden_states, _ = self.mlp(hidden_states.to(self._activation_dtype))
 
         return hidden_states, residual
 
@@ -173,7 +244,12 @@ class GptOssModel(nn.Module):
             ]
         )
         self.norm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps, backend_impl=opconfig.norm
+            config.hidden_size,
+            eps=config.rms_norm_eps,
+            dtype=(
+                DataType.FLOAT32 if torch.get_default_dtype() == torch.float16 else None
+            ),
+            backend_impl=opconfig.norm,
         )
         self.rotary_emb = RotaryEmbedding(
             rope_scaling=config.rope_scaling,
@@ -205,7 +281,7 @@ class GptOssModel(nn.Module):
                     f"batch size ({input_shape[0]})"
                 )
 
-        residual = torch.zeros_like(hidden_states)
+        residual = torch.zeros_like(hidden_states, dtype=self.norm.weight.dtype)
 
         for idx, decoder_layer in enumerate(self.layers):
             if is_kv_cache_list:
@@ -230,12 +306,26 @@ class GptOssModel(nn.Module):
                     **kwargs,
                 )
 
-        hidden_states = self.norm(hidden_states + residual)
-        return hidden_states
+        return self.norm(hidden_states + residual).to(self.embed_tokens.weight.dtype)
 
 
 class GptOssForCausalLM(BaseModelForCausalLM):
     rename_layers = None
+
+    @classmethod
+    def auto_weight_format(
+        cls, config: GptOssConfig, opconfig: OperatorConfig
+    ) -> WeightFormat:
+        """MXFP4 experts for an MXFP4 checkpoint on the TPP MoE backend."""
+        if quantization_method(config) != "mxfp4":
+            return WeightFormat.DENSE
+        if opconfig.mlp != BackendType.TPP:
+            PACE_LLM_WARNING(
+                f"dtype 'auto': MXFP4 experts need the TPP MLP backend, got "
+                f"'{opconfig.mlp}'. Dequantizing the experts to BF16."
+            )
+            return WeightFormat.DENSE
+        return WeightFormat.MXFP4
 
     def __init__(self, config: GptOssConfig, opconfig: OperatorConfig):
         super().__init__(config)
@@ -250,6 +340,13 @@ class GptOssForCausalLM(BaseModelForCausalLM):
             bias=False,
             backend_impl=opconfig.lm_head,
         )
+
+    def preprocess_weights(self):
+        # Derive scales from the original dense weights, before backend packing.
+        if self.model.embed_tokens.weight.dtype == torch.float16:
+            for layer in self.model.layers:
+                layer.mlp.experts.prepare_fp16()
+        super().preprocess_weights()
 
     def _get_layer_idx(self, name: str) -> Optional[int]:
         if "model.layers." not in name:
@@ -269,10 +366,23 @@ class GptOssForCausalLM(BaseModelForCausalLM):
         if blocks_key in pending[layer_idx] and scales_key in pending[layer_idx]:
             blocks = pending[layer_idx].pop(blocks_key)
             scales = pending[layer_idx].pop(scales_key)
+            experts = self.model.layers[layer_idx].mlp.experts
+
+            # MXFP4 experts: load the codes instead of dequantizing to BF16.
+            if getattr(experts, "_mxfp4_tile", False):
+                nib, scl = mxfp4_to_codes(blocks, scales)
+                for e in range(nib.shape[0]):
+                    if prefix == "gate_up_proj":
+                        experts.load_expert_codes(
+                            e, gate_up_nib=nib[e], gate_up_exp=scl[e]
+                        )
+                    elif prefix == "down_proj":
+                        experts.load_expert_codes(e, down_nib=nib[e], down_exp=scl[e])
+                return
+
             dequant = dequantize_mxfp4(blocks, scales, dtype=dtype)
             weight_batched = dequant.transpose(-1, -2).contiguous()
 
-            experts = self.model.layers[layer_idx].mlp.experts
             if prefix == "gate_up_proj":
                 for e in range(weight_batched.shape[0]):
                     experts.load_expert_weights(

@@ -27,7 +27,7 @@ Drop-in: install it next to vLLM, and `vllm serve` automatically routes through 
 
 - Linux x86_64 with AVX512F + AVX512_BF16 (AMD Zen4 / EPYC 5th Gen or newer)
 - Python 3.10 – 3.14
-- vLLM 0.28.x – 0.30.0 (CPU build) — see [docs/Internals.md](docs/Internals.md#vllm-version-compatibility) for the exact range and how it's enforced.
+- vLLM 0.34.0 (CPU build) — see [docs/Internals.md](docs/Internals.md#vllm-version-compatibility) for the exact version and how it's enforced.
 
 ## Install
 
@@ -53,7 +53,7 @@ Drop-in: install it next to vLLM, and `vllm serve` automatically routes through 
 
    ```bash
    pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-     https://github.com/vllm-project/vllm/releases/download/v0.30.0/vllm-0.30.0+cpu-cp38-abi3-manylinux_2_39_x86_64.whl
+     https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_x86_64.whl
    ```
 
 3. **Install pace-vllm:**
@@ -128,6 +128,81 @@ To disable pace-vllm and run pure stock vLLM:
 VLLM_PLUGINS="" vllm serve <model>
 ```
 
+### vLLM-SR classifier endpoint
+
+`/classify` is not an OpenAI endpoint. It is a vLLM route for sequence classifiers: it takes `{"input": ...}` and returns `data[0].probs`. A token classifier (for example PII) has no `/classify` in vLLM at all. The [vLLM-SR](https://github.com/vllm-project/semantic-router) `http_classify` backend posts to the same path with a different body and expects a different reply, so it cannot talk to vLLM directly:
+
+| | Request | Reply |
+| --- | --- | --- |
+| vLLM `/classify` | `{"input": "<text>"}` | `{"data": [{"label", "probs", ...}]}` |
+| vLLM-SR `http_classify`, sequence classifier (domain, jailbreak) | `{"inputs": "<text>"}` | `label_distribution.v1`: `[{"label", "score"}, ...]`, one per class |
+| vLLM-SR `http_classify`, token classifier (PII) | `{"inputs": "<text>"}` | `token_spans.v1`: `{"spans": [{"label", "score", "start", "end", "text"}]}` |
+
+pace-vllm ships an opt-in vLLM endpoint plugin, `pace_vllm_sr`, that answers the vLLM-SR request on `/classify`, so no separate adapter process is needed. Start one server per classifier model:
+
+```bash
+VLLM_PLUGINS=pace,pace_vllm_sr vllm serve <classifier> --runner pooling --max-model-len 512 --port 8610
+```
+
+Requirements:
+
+- Name `pace` as well as `pace_vllm_sr` in `VLLM_PLUGINS`. vLLM loads only the plugins that are named, so without `pace` the PACE platform is not loaded.
+- `--runner pooling`, and `--max-model-len` at least as long as your longest prompt.
+- Labels come from the model's `id2label` (`config.json`), so it must hold the real label names.
+- A token classifier's model directory must contain `tokenizer.json`. It is used to map tokens to character offsets, and the server refuses to start without it.
+
+Point each vLLM-SR classifier at its server. vLLM-SR always posts to `/classify` on the configured address and port, so there is no path to set:
+
+```yaml
+global:
+  model_catalog:
+    external:
+    - name: pace-intent
+      model_role: classification
+      llm_endpoint: {address: 127.0.0.1, port: 8610, protocol: http}
+    - name: pace-guard
+      model_role: guardrail
+      llm_endpoint: {address: 127.0.0.1, port: 8611, protocol: http}
+    - name: pace-pii
+      model_role: classification
+      llm_endpoint: {address: 127.0.0.1, port: 8612, protocol: http}
+    modules:
+      prompt_guard:
+        backend: {protocol: http_classify, contract: label_distribution.v1, model: pace-guard}
+      classifier:
+        domain:
+          backend: {protocol: http_classify, contract: label_distribution.v1, model: pace-intent}
+        pii:
+          backend: {protocol: http_classify, contract: token_spans.v1, model: pace-pii}
+```
+
+Only the `backend` and `llm_endpoint` keys are shown. Keep the rest of each block (`enabled`, `threshold`, label mapping paths and so on) as it is.
+
+A sequence classifier uses `contract: label_distribution.v1` and a token classifier (PII) uses `token_spans.v1`. The embedding, complexity and reask signals do not use `/classify`. They call `/v1/embeddings` on a regular pace-vllm embedding server (`vllm serve <embedding-model> --runner pooling`), which needs no endpoint plugin.
+
+How `/classify` behaves when the plugin is loaded:
+
+| Request | Result |
+| --- | --- |
+| Body has `"inputs"` (vLLM-SR) | vLLM-SR reply: `label_distribution.v1` (sequence classifier) or `token_spans.v1` (token classifier). `"inputs"` must be a string, else 400. The `Content-Type` is not checked, because vLLM-SR request headers are configurable. |
+| Any other body, sequence classifier | vLLM's own `/classify` (`{"input": ...}`), unchanged: same replies, same validation errors, and `Content-Type` must be `application/json`. |
+| Any other body, token classifier | 501. vLLM has no `/classify` for token classifiers; use `/pooling`. |
+
+The route is wrapped like vLLM's own: it is listed in `/openapi.json` (without a request-body schema), counts in `/load` with `--enable-server-load-tracking`, and cancels the work when the client disconnects. Endpoint plugins load only when named in `VLLM_PLUGINS`. With `VLLM_PLUGINS` unset, vLLM logs a warning that it found the endpoint plugin and did not load it, and `/classify` stays vLLM's own. A server started with `VLLM_PLUGINS=pace` is unchanged.
+
+## Configuration
+
+| Variable | Source | Behavior |
+| --- | --- | --- |
+| `VLLM_PLUGINS` | vLLM | unset -> all discovered plugins except endpoint plugins, which vLLM loads only when named (it logs a warning for them). `pace` -> only pace-vllm. `pace,pace_vllm_sr` -> pace-vllm plus the [vLLM-SR `/classify` endpoint](#vllm-sr-classifier-endpoint). `""` -> no plugins. |
+| `VLLM_CPU_KVCACHE_SPACE` / `--kv-cache-memory-bytes` | vLLM | Explicit CPU KV cache budget. When unset, `PaceWorker.determine_available_memory` delegates to vLLM's `CPUWorker` auto-formula (`numa_total * memory_fraction - process_RSS`) and stashes the result on `cache_config.kv_cache_memory_bytes` so `PaceKVCache.from_kv_cache_config` reads a populated field either way. |
+| `PACE_VLLM_SLAB_BLOCK_SIZE` | pace-vllm | Optional integer override that skips the C++ L2 autotuner and forces a specific SlabPool block size (in tokens). Unset/empty leaves the autotuner in charge; non-positive or non-integer raises at startup. |
+| `OMP_NUM_THREADS` | OpenMP | CPU thread count for inference. |
+| `PACE_VLLM_CUSTOM_OPS` | pace-vllm | Which pace `CustomOp` OOTs auto-fire in compile mode. Accepts `all` (default), `none`, or `rms_norm`. Per-op `+/-` overrides via `compilation_config.custom_ops` still apply. |
+| `PACE_VLLM_ACCELERATE_LAYERNORM` | pace-vllm | Optional boolean-like override for the bf16 `LayerNorm` replacement. Unset enables it for pooling/encoder models and leaves decoder models unchanged. `0` / `false` / `off` / `no` (or empty) disables it; `1` / `true` / `on` / `yes` enables it for any model. Any other value raises at startup. |
+| `PACE_VLLM_FUSED_MLP` | pace-vllm | Set to `0` / `false` / `off` / `no` / `disable` / `disabled` to skip `FusedMLPPass` entirely (MLPs stay on three `pace::libxsmmlinear_plain` calls). Unset (default) or any other value keeps the pass enabled. Useful for A/B'ing fused vs unfused without rebuilding. |
+| `enforce_eager` (vLLM `LLM` / `--enforce-eager`) | vLLM | `False` (default) lets `FusedMLPPass` rewrite MLP blocks into `pace::libxsmm_fused_mlp`. `True` disables compile entirely; the pass early-returns and the MLP stays on three separate TPP Linears. `FusedMLPPass` is **not** gated by `PACE_VLLM_CUSTOM_OPS`. |
+
 ## What works
 
 - **Models** — decoder-only model paths with standard, sliding-window, or sink attention use PACE's CPU attention and operator integrations. Exact architecture availability is determined by the installed supported vLLM version.
@@ -137,14 +212,20 @@ VLLM_PLUGINS="" vllm serve <model>
 - **vLLM preemption** — slab K/V resets when vLLM frees blocks; the sequence re-prefills from token 0 on resume.
 - **FusedMoE** — PACE's routed-expert path is registered as a vLLM out-of-tree implementation.
 - **Decoder-only attention**.
+- **Encoder / pooling models** (BERT/bge, ModernBERT/mmBERT) for embeddings (`pooling_task="embed"`) and sequence classification (`"classify"`). These run through vLLM's native bidirectional CPU attention while PACE accelerates the linear layers (TPP) and `LayerNorm` (bf16 kernel) underneath; no KV cache is allocated (encoder-only specs are filtered out of the SlabPool).
+- **Token classification / NER / PII** (`pooling_task="token_classify"`): the ModernBERT/BERT token classifier loads, TPP-packs, accelerates LayerNorm, takes the encoder-only path, and the pooler is recognized. Verify with [`examples/token_classification_pii.py`](examples/token_classification_pii.py).
+
+- **vLLM-SR classifier endpoint** — the opt-in `pace_vllm_sr` endpoint plugin serves vLLM-SR's `http_classify` request on `/classify` for sequence and token classifiers (see [vLLM-SR classifier endpoint](#vllm-sr-classifier-endpoint)).
 
 ## What doesn't (yet)
 
-- Encoder / cross / encoder-only attention.
-- MLA and FP8 KV cache.
+- PACE's SlabPool attention backend for encoder / cross attention — the custom backend is causal-decode only (`AttentionType.DECODER`); encoder / non-causal attention falls through to vLLM's native CPU backend (by design — encoder/pooling models still run, see What works above).
+- Chunked-local attention (for example, Llama 4 local-attention layers).
+- MLA and FP8 KV cache, BNB (bitsandbytes) quantization.
 - Prefix caching with speculative decoding, async scheduling, KV offloading,
   another KV connector, or hybrid Mamba/SSM cache models. Prefix caching
   requires the `uni` or `mp` executor and uniform slab block sizing.
+- Multi-process tensor / pipeline parallel (one worker per instance).
 
 ## Tests
 

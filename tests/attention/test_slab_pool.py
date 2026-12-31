@@ -15,8 +15,16 @@ from torch.testing._internal.common_utils import TestCase
 import pace  # noqa: F401
 
 
-def _create_pool(total_blocks=64, num_kv_heads=4, head_dim=64, block_size=16):
-    return torch.classes.pace.SlabPool(total_blocks, num_kv_heads, head_dim, block_size)
+def _create_pool(
+    total_blocks=64,
+    num_kv_heads=4,
+    head_dim=64,
+    block_size=16,
+    dtype=torch.bfloat16,
+):
+    return torch.classes.pace.SlabPool(
+        total_blocks, num_kv_heads, head_dim, block_size, dtype
+    )
 
 
 class TestSlabPoolCreation(TestCase):
@@ -28,7 +36,7 @@ class TestSlabPoolCreation(TestCase):
         from pace.llm.attention.slab.cache import autotune_block_size
 
         bs = autotune_block_size(4, 64)
-        pool = torch.classes.pace.SlabPool(32, 4, 64, bs)
+        pool = torch.classes.pace.SlabPool(32, 4, 64, bs, torch.bfloat16)
         self.assertEqual(pool.get_free_block_count(), 32)
 
     def test_rejects_nonpositive_total_blocks(self):

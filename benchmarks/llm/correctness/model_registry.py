@@ -37,6 +37,9 @@ MODELS = {
     "Gemma4ForConditionalGeneration": ModelInfo(
         "Gemma4ForConditionalGeneration", "google/gemma-4-E2B"
     ),
+    "Gemma4UnifiedForConditionalGeneration": ModelInfo(
+        "Gemma4UnifiedForConditionalGeneration", "google/gemma-4-12B-it"
+    ),
     "Qwen3_5ForConditionalGeneration": ModelInfo(
         "Qwen3_5ForConditionalGeneration", "Qwen/Qwen3.5-0.8B"
     ),

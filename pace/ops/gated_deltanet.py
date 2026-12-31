@@ -19,7 +19,7 @@ attention KV-cache update, so the model issues a single call per primitive
 regardless of phase.
 
 The backend is selected by ``backend_impl`` (BackendType): NATIVE runs the
-PyTorch reference implementations; JIT runs the optimized AVX-512 C++
+PyTorch reference implementations; AVX512 runs the optimized C++
 kernels. A small :class:`GatedDeltaAttention`
 container bundles the primitives so a model can call ``gdn.recurrence(...)``
 and ``gdn.conv1d_update(...)`` through one object.

@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -8,9 +8,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from torch.testing._internal.common_utils import TestCase
 import torch
+from pace.ops.base import BackendBase
 from pace.ops.registry import backend_registry
 from pace.ops.mlp import MergedMLP
-from pace.ops.enum import FusedOperatorType
+from pace.ops.enum import FusedOperatorType, BackendType, DataType
 
 
 def assertEqualWithTolerance(tensor1, tensor2, tolerance=0.1):
@@ -25,6 +26,30 @@ def assertEqualWithTolerance(tensor1, tensor2, tolerance=0.1):
 
 
 class TestMergedMLP(TestCase):
+    def test_tpp_recursive_preprocess_packs_internal_weights_once(self):
+        """A fused TPP MLP owns packing; its child operators must not repack."""
+        mlp = MergedMLP(
+            in_features=4096,
+            out_features=1024,
+            bias=False,
+            activation="relu",
+            gate=False,
+            dtype=DataType.BFLOAT16,
+            backend_impl=BackendType.TPP,
+        )
+
+        # Match BaseModelForCausalLM.preprocess_weights(): recursively visit the
+        # fused parent and every child backend.
+        for _, module in mlp.named_modules():
+            backend = getattr(module, "backend", None)
+            if isinstance(backend, BackendBase):
+                backend.preprocess(module)
+
+        self.assertEqual(mlp.up_proj.linear.weight.dim(), 5)
+        self.assertEqual(mlp.down_proj.weight.dim(), 5)
+        self.assertEqual(mlp.up_proj.linear.backend_impl, BackendType.NATIVE)
+        self.assertEqual(mlp.down_proj.backend_impl, BackendType.NATIVE)
+
     @given(
         backend=st.sampled_from(
             backend_registry.get_available_backends(FusedOperatorType.FUSEDMLPLINEAR)

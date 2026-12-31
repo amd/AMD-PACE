@@ -31,6 +31,16 @@ class ThinkLocalCompletionsAPI(LocalCompletionsAPI):
         super().__init__(**kw)
         self.think_end_token = think_end_token
 
+    def apply_chat_template(self, chat_history, add_generation_prompt=True):
+        return self.tokenizer.apply_chat_template(
+            chat_history,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=not add_generation_prompt,
+            enable_thinking=False,
+            reasoning_effort="none",
+        )
+
     def _create_payload(self, messages, generate=False, gen_kwargs=None, **kw):
         p = super()._create_payload(
             messages, generate=generate, gen_kwargs=gen_kwargs, **kw
@@ -75,7 +85,11 @@ def main():
     tokenized_requests = str(config.get("tokenized_requests", True)).lower()
     add_bos_token = str(config.get("add_bos_token", True)).lower()
     think_end_token = config.get("think_end_token")
-    model_type = "local-completions-think" if think_end_token else "local-completions"
+    model_type = (
+        "local-completions-think"
+        if think_end_token or config.get("apply_chat_template")
+        else "local-completions"
+    )
 
     model_args = (
         f"model={model_name}"

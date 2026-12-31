@@ -18,7 +18,8 @@
  * REQUIRES: -mavx512bf16 compiler flag. No fallback.
  ******************************************************************************/
 
-#pragma once
+#ifndef PACE_DPBF16_KERNELS_H
+#define PACE_DPBF16_KERNELS_H
 
 #include <ATen/ATen.h>
 #include <immintrin.h>
@@ -43,7 +44,6 @@ inline __m512 bf16_to_fp32(__m256i bf16) {
 
 } // namespace detail
 
-// QK: Dot product (DPBF16 for 32-element chunks, FMA for 16-element tail)
 inline float dot_product(
     const at::BFloat16* a,
     const at::BFloat16* b,
@@ -75,7 +75,6 @@ inline float dot_product(
   return result;
 }
 
-// SV: Weighted V accumulation (output += weight * V[t] for each token)
 inline void accumulate_weighted(
     float* output,
     const at::BFloat16* v,
@@ -148,54 +147,8 @@ inline void accumulate_weighted_4x(
   }
 }
 
-// Template-based AVX-512 copy (replaces copy_256B + memcpy fallback)
-// N = number of 64-byte (512-bit) chunks. Guaranteed unrolled at compile time.
-// head_dim=64 → N=2, head_dim=128 → N=4, head_dim=256 → N=8
-template <int N>
-static inline void copy_avx512(
-    void* __restrict__ dst,
-    const void* __restrict__ src) {
-  auto* d = reinterpret_cast<__m512i*>(dst);
-  const auto* s = reinterpret_cast<const __m512i*>(src);
-  for (int i = 0; i < N; ++i)
-    _mm512_storeu_si512(d + i, _mm512_loadu_si512(s + i));
-}
-
-// Dispatch helper: switch on head_dim at runtime, call template at compile
-// time. The switch is evaluated once per call; branch predictor resolves
-// immediately since head_dim is constant across all calls for a given model.
-static inline void copy_bf16_avx512(
-    void* __restrict__ dst,
-    const void* __restrict__ src,
-    int64_t head_dim) {
-  switch (head_dim) {
-    case 32:
-      copy_avx512<1>(dst, src);
-      break;
-    case 64:
-      copy_avx512<2>(dst, src);
-      break;
-    case 128:
-      copy_avx512<4>(dst, src);
-      break;
-    case 256:
-      copy_avx512<8>(dst, src);
-      break;
-    case 512:
-      copy_avx512<16>(dst, src);
-      break;
-    default:
-      std::memcpy(dst, src, head_dim * sizeof(at::BFloat16));
-      break;
-  }
-}
-
-// Template-based weighted V accumulation (replaces regblock + fallback)
-// N_CHUNKS = head_dim / 16 (number of 16-element FP32 chunks).
-// Output accumulators live in registers across all tokens, loaded once,
-// stored once. Guaranteed unrolled at compile time.
-// head_dim=64 → N_CHUNKS=4, head_dim=128 → N_CHUNKS=8, head_dim=256 →
-// N_CHUNKS=16
+// N_CHUNKS = head_dim / 16. Accumulators stay in registers across tokens
+// (load once / store once); unrolled at compile time.
 template <int N_CHUNKS>
 static inline void accumulate_weighted_regblock_t(
     float* __restrict__ output,
@@ -203,12 +156,10 @@ static inline void accumulate_weighted_regblock_t(
     const float* weights,
     int64_t n_tokens,
     int64_t head_dim) {
-  // Load all accumulator chunks from output
   __m512 o[N_CHUNKS];
   for (int c = 0; c < N_CHUNKS; ++c)
     o[c] = _mm512_loadu_ps(output + c * 16);
 
-  // Accumulate weighted V for each token
   for (int64_t t = 0; t < n_tokens; ++t) {
     const __m512 w = _mm512_set1_ps(weights[t]);
     const at::BFloat16* vt = v_base + t * head_dim;
@@ -219,12 +170,10 @@ static inline void accumulate_weighted_regblock_t(
           o[c]);
   }
 
-  // Store accumulators back
   for (int c = 0; c < N_CHUNKS; ++c)
     _mm512_storeu_ps(output + c * 16, o[c]);
 }
 
-// Dispatch helper: switch on head_dim, call the right template instantiation.
 inline void accumulate_weighted_regblock(
     float* __restrict__ output,
     const at::BFloat16* v_base,
@@ -253,3 +202,5 @@ inline void accumulate_weighted_regblock(
 } // namespace dpbf16
 } // namespace kernels
 } // namespace pace
+
+#endif // PACE_DPBF16_KERNELS_H

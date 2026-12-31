@@ -10,6 +10,7 @@ constructor validation, and `PaceAttentionMetadata` dataclass shape."""
 from __future__ import annotations
 
 import unittest
+from typing import Optional
 
 import torch
 from vllm.v1.attention.backend import AttentionType
@@ -28,22 +29,11 @@ class TestPaceAttentionBackend(unittest.TestCase):
         # adding a new PACE_SLAB enum value upstream.
         self.assertEqual(PaceAttentionBackend.get_name(), "CPU_ATTN")
 
-    def test_get_kv_cache_shape_is_zero_byte(self) -> None:
-        # Returning (0,) makes vLLM ship empty placeholders; real K/V lives
-        # in the SlabPool owned by PaceKVCache.
-        self.assertEqual(PaceAttentionBackend.get_kv_cache_shape(0, 0, 0, 0), (0,))
-
-    def test_placeholder_block_dimension_is_zero(self) -> None:
-        self.assertEqual(
-            PaceAttentionBackend.get_kv_cache_block_dim(16, 8, 128),
-            0,
-        )
-
-    def test_does_not_accept_output_buffer(self) -> None:
-        self.assertFalse(PaceAttentionBackend.accept_output_buffer)
-
     def test_supported_dtypes_is_bf16(self) -> None:
-        self.assertEqual(PaceAttentionBackend.supported_dtypes, [torch.bfloat16])
+        self.assertEqual(
+            PaceAttentionBackend.supported_dtypes,
+            [torch.bfloat16, torch.float16],
+        )
 
     def test_supports_decoder_only(self) -> None:
         self.assertTrue(PaceAttentionBackend.supports_attn_type(AttentionType.DECODER))
@@ -69,9 +59,6 @@ class TestPaceAttentionBackend(unittest.TestCase):
         self.assertIs(
             PaceAttentionBackend.get_builder_cls(), PaceAttentionMetadataBuilder
         )
-
-    def test_use_cascade_attention_disabled(self) -> None:
-        self.assertFalse(PaceAttentionBackend.use_cascade_attention())
 
 
 class TestPaceAttentionImplInit(unittest.TestCase):
@@ -173,16 +160,20 @@ class TestPaceAttentionImplOutputBuffer(unittest.TestCase):
         return _Layer()
 
     def _make_pool(self, attn_value: torch.Tensor):
-        # Minimal stand-in for SlabPool: records cache_update calls and
-        # returns a fixed (T, H, D) tensor from attention(...).
         class _Pool:
             def __init__(self) -> None:
                 self.cache_update_called = False
+                self.last_out_arg: Optional[torch.Tensor] = None
 
             def cache_update(self, *_args, **_kwargs) -> None:
                 self.cache_update_called = True
 
-            def attention(self, *_args, **_kwargs) -> torch.Tensor:
+            def attention(self, *args, **_kwargs) -> torch.Tensor:
+                out_buf = args[8] if len(args) >= 9 else None
+                self.last_out_arg = out_buf
+                if out_buf is not None and out_buf.numel() > 0:
+                    out_buf.copy_(attn_value.view_as(out_buf))
+                    return out_buf
                 return attn_value
 
         return _Pool()
@@ -200,7 +191,8 @@ class TestPaceAttentionImplOutputBuffer(unittest.TestCase):
     def test_output_buffer_is_filled_in_place_when_provided(self) -> None:
         impl = self._make_impl()
         attn_value = torch.full((3, 4, 8), 7.0, dtype=torch.bfloat16)
-        impl._pace_pool = self._make_pool(attn_value)
+        pool = self._make_pool(attn_value)
+        impl._pace_pool = pool
 
         query = torch.zeros((3, 32), dtype=torch.bfloat16)
         key = torch.zeros((3, 32), dtype=torch.bfloat16)
@@ -222,12 +214,51 @@ class TestPaceAttentionImplOutputBuffer(unittest.TestCase):
 
         self.assertIs(ret, output)
         self.assertTrue(torch.equal(output, attn_value.view_as(query)))
+        self.assertIsNotNone(pool.last_out_arg)
+        self.assertEqual(pool.last_out_arg.shape, (3, 4, 8))
+        self.assertEqual(pool.last_out_arg.data_ptr(), output.data_ptr())
+
+    def test_incompatible_output_uses_allocate_and_copy_fallback(self) -> None:
+        impl = self._make_impl()
+        attn_value = torch.arange(96, dtype=torch.bfloat16).view(3, 4, 8)
+        query = torch.zeros((3, 32), dtype=torch.bfloat16)
+        key = torch.zeros_like(query)
+        value = torch.zeros_like(query)
+
+        outputs = {
+            "float32": torch.empty_like(query, dtype=torch.float32),
+            "strided": torch.empty((3, 64), dtype=torch.bfloat16)[:, ::2],
+            "overlapping": query,
+        }
+        for name, output in outputs.items():
+            with self.subTest(name=name):
+                pool = self._make_pool(attn_value)
+                impl._pace_pool = pool
+
+                ret = impl.forward(
+                    self._make_layer(),
+                    query,
+                    key,
+                    value,
+                    torch.empty(0),
+                    self._make_metadata(3),
+                    output=output,
+                )
+
+                self.assertIs(ret, output)
+                torch.testing.assert_close(
+                    output,
+                    attn_value.view_as(query).to(output.dtype),
+                    atol=0,
+                    rtol=0,
+                )
+                self.assertIsNone(pool.last_out_arg)
 
     def test_returns_fresh_tensor_when_output_is_none(self) -> None:
-        # vLLM 0.19 path: output=None, caller consumes the return value.
         impl = self._make_impl()
         attn_value = torch.full((2, 4, 8), 3.0, dtype=torch.bfloat16)
-        impl._pace_pool = self._make_pool(attn_value)
+        pool = self._make_pool(attn_value)
+        impl._pace_pool = pool
 
         query = torch.zeros((2, 32), dtype=torch.bfloat16)
         key = torch.zeros((2, 32), dtype=torch.bfloat16)
@@ -245,6 +276,7 @@ class TestPaceAttentionImplOutputBuffer(unittest.TestCase):
         )
 
         self.assertTrue(torch.equal(ret, attn_value.view_as(query)))
+        self.assertIsNone(pool.last_out_arg)
 
     def test_shared_kv_layer_skips_cache_update(self) -> None:
         impl = self._make_impl()
@@ -332,10 +364,6 @@ class TestPaceAttentionImplLayerRegistryMissRaises(unittest.TestCase):
 
 
 class TestPaceAttentionMetadataBuilderUnresolvedReqIdRaises(unittest.TestCase):
-    """C1b regression: an unresolved req_id mid-batch must raise rather than
-    silently demote seq_ids to None (which would emit garbage attention for
-    the entire batch, including the requests that DID resolve)."""
-
     def setUp(self) -> None:
         from pace_vllm.v1.attention.layer_registry import (
             get_current_kv_cache,
@@ -350,114 +378,100 @@ class TestPaceAttentionMetadataBuilderUnresolvedReqIdRaises(unittest.TestCase):
 
         set_current_kv_cache(self._saved_kv_cache)
 
-    def test_build_raises_when_req_id_unresolved(self) -> None:
+    def _build(
+        self,
+        req_idx,
+        index_to_req_id,
+        sequence_ids,
+        *,
+        active_req_ids=None,
+        num_reqs=None,
+        real_batch=False,
+    ):
         from pace_vllm.v1.attention.layer_registry import set_current_kv_cache
 
-        class _InputBatch:
-            req_ids = ["known-req", "unknown-req"]
-
         class _Owner:
-            input_batch = _InputBatch()
+            req_states = type("_RS", (), {"index_to_req_id": dict(index_to_req_id)})()
+
+        _Owner._pace_active_req_ids = active_req_ids
+        _Owner._pace_real_batch_active = real_batch
 
         class _StubKVCache:
             def get_owner(self):
                 return _Owner()
 
             def get_sequence_id(self, rid):
-                return 0 if rid == "known-req" else None
+                return sequence_ids.get(rid)
 
         set_current_kv_cache(_StubKVCache())
-
-        # build() only reads common_attn_metadata + the module-level current
-        # kv_cache; it touches no builder attributes, so __new__ skips the
-        # heavy AttentionMetadataBuilder.__init__ chain.
-        builder = PaceAttentionMetadataBuilder.__new__(PaceAttentionMetadataBuilder)
-
-        common_md = type("_CM", (), {})()
-        common_md.num_reqs = 2
-        common_md.num_actual_tokens = 5
-        common_md.query_start_loc = torch.tensor([0, 3, 5])
-        common_md.seq_lens = torch.tensor([3, 2])
-
-        with self.assertRaisesRegex(RuntimeError, "unknown-req"):
-            builder.build(common_prefix_len=0, common_attn_metadata=common_md)
-
-    def test_build_raises_when_req_ids_is_none(self) -> None:
-        # input_batch exists (not warmup) but req_ids is None -> state
-        # divergence; must raise rather than silently fall through to
-        # seq_ids=None and emit garbage attention.
-        from pace_vllm.v1.attention.layer_registry import set_current_kv_cache
-
-        class _InputBatch:
-            req_ids = None
-
-        class _Owner:
-            input_batch = _InputBatch()
-
-        class _StubKVCache:
-            def get_owner(self):
-                return _Owner()
-
-        set_current_kv_cache(_StubKVCache())
-
         builder = PaceAttentionMetadataBuilder.__new__(PaceAttentionMetadataBuilder)
         common_md = type("_CM", (), {})()
-        common_md.num_reqs = 2
-        common_md.num_actual_tokens = 5
-        common_md.query_start_loc = torch.tensor([0, 3, 5])
-        common_md.seq_lens = torch.tensor([3, 2])
+        if num_reqs is None:
+            num_reqs = len(req_idx)
+        common_md.num_reqs = num_reqs
+        common_md.num_actual_tokens = num_reqs
+        common_md.query_start_loc = torch.arange(num_reqs + 1)
+        common_md.seq_lens = torch.ones(num_reqs, dtype=torch.int32)
+        common_md.req_idx = req_idx
+        return builder.build(common_prefix_len=0, common_attn_metadata=common_md)
 
-        with self.assertRaisesRegex(RuntimeError, "missing or shorter"):
-            builder.build(common_prefix_len=0, common_attn_metadata=common_md)
+    def test_build_maps_reordered_and_duplicate_request_indices(self) -> None:
+        md = self._build(
+            req_idx=[3, 1, 3],
+            index_to_req_id={1: "a", 3: "b"},
+            sequence_ids={"a": 10, "b": 20},
+        )
+        self.assertEqual(md.seq_ids, [20, 10, 20])
 
-    def test_build_raises_when_req_ids_shorter_than_num_reqs(self) -> None:
-        from pace_vllm.v1.attention.layer_registry import set_current_kv_cache
+    def test_build_uses_active_request_ids_when_req_idx_is_absent(self) -> None:
+        md = self._build(
+            req_idx=None,
+            index_to_req_id={},
+            sequence_ids={"a": 10, "b": 20},
+            active_req_ids=("b", "a"),
+            num_reqs=2,
+            real_batch=True,
+        )
+        self.assertEqual(md.seq_ids, [20, 10])
 
-        class _InputBatch:
-            req_ids = ["only-one"]
+    def test_real_batch_without_any_request_mapping_raises(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "no active request IDs"):
+            self._build(
+                req_idx=None,
+                index_to_req_id={},
+                sequence_ids={},
+                num_reqs=1,
+                real_batch=True,
+            )
 
-        class _Owner:
-            input_batch = _InputBatch()
+    def test_build_raises_when_some_request_indices_are_missing(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "indices \\[1\\]"):
+            self._build(
+                req_idx=[3, 9],
+                index_to_req_id={3: "b"},
+                sequence_ids={"b": 20},
+            )
 
-        class _StubKVCache:
-            def get_owner(self):
-                return _Owner()
-
-        set_current_kv_cache(_StubKVCache())
-
-        builder = PaceAttentionMetadataBuilder.__new__(PaceAttentionMetadataBuilder)
-        common_md = type("_CM", (), {})()
-        common_md.num_reqs = 2
-        common_md.num_actual_tokens = 5
-        common_md.query_start_loc = torch.tensor([0, 3, 5])
-        common_md.seq_lens = torch.tensor([3, 2])
-
-        with self.assertRaisesRegex(RuntimeError, "missing or shorter"):
-            builder.build(common_prefix_len=0, common_attn_metadata=common_md)
-
-    def test_build_returns_seq_ids_none_when_input_batch_missing(self) -> None:
-        # `input_batch is None` is the legitimate warmup window before
-        # PaceModelRunner wires its InputBatch onto the worker; must NOT raise.
-        from pace_vllm.v1.attention.layer_registry import set_current_kv_cache
-
-        class _Owner:
-            input_batch = None
-
-        class _StubKVCache:
-            def get_owner(self):
-                return _Owner()
-
-        set_current_kv_cache(_StubKVCache())
-
-        builder = PaceAttentionMetadataBuilder.__new__(PaceAttentionMetadataBuilder)
-        common_md = type("_CM", (), {})()
-        common_md.num_reqs = 1
-        common_md.num_actual_tokens = 3
-        common_md.query_start_loc = torch.tensor([0, 3])
-        common_md.seq_lens = torch.tensor([3])
-
-        md = builder.build(common_prefix_len=0, common_attn_metadata=common_md)
+    def test_build_allows_all_unmapped_dummy_indices(self) -> None:
+        md = self._build(req_idx=[7, 8], index_to_req_id={}, sequence_ids={})
         self.assertIsNone(md.seq_ids)
+
+    def test_build_rejects_all_unmapped_real_request_indices(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "indices \\[0, 1\\]"):
+            self._build(
+                req_idx=[7, 8],
+                index_to_req_id={},
+                sequence_ids={},
+                real_batch=True,
+            )
+
+    def test_build_raises_when_slab_sequence_is_missing(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "has no slab sequence_id"):
+            self._build(
+                req_idx=[1],
+                index_to_req_id={1: "a"},
+                sequence_ids={},
+            )
 
 
 if __name__ == "__main__":

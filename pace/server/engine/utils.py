@@ -16,10 +16,14 @@ from typing import Dict, Any
 
 from uuid import UUID
 
+from transformers import AutoConfig
+
 from pace.llm.generation.config import (
     GenerationBackendConfig,
     resolve_generation_backend_config,
 )
+from pace.llm.models.base_embedding_model import BaseModelForEmbedding
+from pace.llm.models.model_list import get_encoder_model_class
 
 
 class PrefillItem(BaseModel):
@@ -35,7 +39,7 @@ class PrefillItem(BaseModel):
 
 
 class PrefillRequest(BaseModel):
-    """Internal engine prefill interface (used by ``ModelExecutor.prefill``)."""
+    """Internal engine prefill interface (used by ``DecodeExecutor.prefill``)."""
 
     prompt: List[int] = Field(..., min_length=1)
     request_id: Union[str, UUID]
@@ -86,13 +90,17 @@ class ModelConfig(BaseModel):
     modelId: str
     dataType: str = "bf16"
     kvCacheType: Optional[str] = None
-    norm_backend: str = "NATIVE"
-    qkv_projection_backend: str = "TPP"
-    attention_backend: str = "SLAB"
-    gated_deltanet_backend: str = "NATIVE"
-    out_projection_backend: str = "TPP"
-    mlp_backend: str = "TPP"
-    lm_head_backend: str = "NATIVE"
+    # Backend / cache fields default to None, meaning "use the framework
+    # defaults" (DEFAULT_LLM_BACKENDS in pace.llm.configs).
+    # This keeps the defaults defined in exactly one place.
+    norm_backend: Optional[str] = None
+    qkv_projection_backend: Optional[str] = None
+    attention_backend: Optional[str] = None
+    gated_deltanet_backend: Optional[str] = None
+    out_projection_backend: Optional[str] = None
+    mlp_backend: Optional[str] = None
+    lm_head_backend: Optional[str] = None
+    rope_backend: Optional[str] = None
     spec_config: Optional[Dict[str, Any]] = None
     kv_cache_memory_gb: Optional[float] = None
     generation_backend_config: Optional[GenerationBackendConfig] = None
@@ -107,3 +115,23 @@ class ModelConfig(BaseModel):
 
 class ServerConfig(BaseModel):
     modelConfig: ModelConfig
+
+
+def _is_encoder_arch(model_id: str) -> bool:
+    """Return True if ``model_id`` maps to an encoder (embedding/classification)
+    architecture served via :class:`EmbeddingModel` rather than a decoder LLM.
+
+    Encoder models attend bidirectionally and have no KV cache, so the decode
+    pipeline (prefill/decode queues, SlabPool cache) does not apply to them.
+    """
+    try:
+        config = AutoConfig.from_pretrained(model_id)
+        architectures = getattr(config, "architectures", None) or []
+        if not architectures:
+            return False
+        model_class = get_encoder_model_class(architectures[0])
+    except (ModuleNotFoundError, OSError, ValueError, IndexError):
+        return False
+    return isinstance(model_class, type) and issubclass(
+        model_class, BaseModelForEmbedding
+    )

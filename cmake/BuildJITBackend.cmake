@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -15,7 +15,7 @@ if("$ENV{JIT_BACKEND}" STREQUAL "zendnn")
 else()
 
   set(JIT_BACKEND_LIB "onednn")
-  set(ONEDNN_VERSION v3.11)
+  set(ONEDNN_VERSION v3.12)
 
   set(ONEDNN_PROJ_DIR
       ${CMAKE_CURRENT_BINARY_DIR}/${JIT_BACKEND_LIB}/src/${JIT_BACKEND_LIB})

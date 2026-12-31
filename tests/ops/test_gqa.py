@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -108,6 +108,39 @@ class TestGQA(TestCase):
             rtol=threshold,
         )
 
+    def test_gqa_half_dtype(self):
+        """Half is an accepted GQA dtype; skip if oneDNN cannot JIT f16 matmul."""
+        B, S, H, L = 2, 32, 64, 32
+        num_q_heads, num_kv_heads = 16, 4
+        input_Q, input_K, input_V, input_mask = prepare_gqa_input(
+            B, S, H, L, num_q_heads, num_kv_heads, torch.float16
+        )
+        try:
+            pace_gqa_output = torch.ops.pace.grouped_query_attention(
+                input_Q, input_K, input_V, input_mask
+            )
+        except RuntimeError as e:
+            if "primitive descriptor" in str(e):
+                self.skipTest(f"oneDNN f16 GQA unsupported here: {e}")
+            raise
+        ref = Torch_direct_GQA(input_Q, input_K, input_V, input_mask, torch.float16)
+        self.assertEqual(ref, pace_gqa_output, atol=1e-1, rtol=1e-1)
+
+    def test_gqa_float_qkv_half_mask(self):
+        """Mask dtype may differ from Q; must be promoted before oneDNN view."""
+        B, S, H, L = 2, 32, 64, 32
+        num_q_heads, num_kv_heads = 16, 4
+        input_Q, input_K, input_V, _ = prepare_gqa_input(
+            B, S, H, L, num_q_heads, num_kv_heads, torch.float32
+        )
+        input_mask = torch.randn(B, 1, S, L, dtype=torch.float16)
+        pace_gqa_output = torch.ops.pace.grouped_query_attention(
+            input_Q, input_K, input_V, input_mask
+        )
+        ref_mask = input_mask.to(torch.float32)
+        ref = Torch_direct_GQA(input_Q, input_K, input_V, ref_mask, torch.float32)
+        self.assertEqual(ref, pace_gqa_output, atol=1e-2, rtol=1e-2)
+
     def test_gqa_invalid_dtypes(
         self,
     ):
@@ -121,7 +154,7 @@ class TestGQA(TestCase):
 
         with self.assertRaisesRegex(
             RuntimeError,
-            "pace::GQA attention supports only the dtypes Float and BF16 types for input",
+            "pace::GQA attention supports only the dtypes Float, BF16 and Half types for input",
         ):
             input_Q, input_K, input_V, input_mask = prepare_gqa_input(
                 B, S, H, L, num_q_heads, num_kv_heads, torch.int8

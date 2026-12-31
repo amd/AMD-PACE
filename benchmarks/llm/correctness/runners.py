@@ -29,9 +29,9 @@ def _convert_operators(raw: Dict[str, str]) -> Dict:
     for key, value in raw.items():
         op_key = LLMOperatorType(key.lower())
         if op_key == LLMOperatorType.Attention:
-            converted[op_key] = AttentionBackendType(value.lower())
+            converted[op_key] = AttentionBackendType[value.upper()]
         else:
-            converted[op_key] = LLMBackendType(value.lower())
+            converted[op_key] = LLMBackendType[value.upper()]
     return converted
 
 
@@ -177,7 +177,7 @@ class PaceRunner:
         Args:
             model_id: HuggingFace model identifier or local path.
             dtype: Data type for model weights.
-            llm_operators: Operator-to-backend mapping (e.g. {"Attention": "JIT"}).
+            llm_operators: Operator-to-backend mapping (e.g. {"Attention": "NATIVE"}).
                            Defaults to all NATIVE if not provided.
             kv_cache_type: KV cache type, "DYNAMIC", "BMC" or "SLAB_POOL".
             spec_config: Speculative decoding config dict with keys

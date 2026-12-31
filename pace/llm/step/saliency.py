@@ -9,7 +9,7 @@ from typing import List
 import torch
 import torch.nn as nn
 
-from pace.llm.step.hf_modules import find_gated_mlps
+from pace.llm.step.hf_modules import find_ffn_blocks
 from pace.utils.logging import PACE_LLM_ASSERT
 
 
@@ -27,12 +27,12 @@ class SaliencyAccumulator:
     def __init__(self, model: nn.Module):
         """
         Args:
-            model: The model to instrument. Must have dense gated FFN blocks.
+            model: The model to instrument. Must have dense FFN blocks.
         """
-        self.blocks = find_gated_mlps(model)
+        self.blocks = find_ffn_blocks(model)
         PACE_LLM_ASSERT(
             len(self.blocks) > 0,
-            "found no dense gate/up/down FFN blocks to calibrate. Mixture-of-experts and non-gated FFNs are not supported by STeP calibration.",
+            "found no dense FFN blocks to calibrate; mixture-of-experts FFNs are not supported by STeP calibration",
         )
         self.sum_squares: List[torch.Tensor] = [None] * len(self.blocks)
         self.token_counts: List[int] = [0] * len(self.blocks)

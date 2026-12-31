@@ -13,6 +13,7 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     AutoModelForImageTextToText,
+    AutoModelForMultimodalLM,
 )
 from transformers.integrations.finegrained_fp8 import Fp8Dequantize
 
@@ -20,12 +21,12 @@ from pace.llm.attention.specs import resolve_text_config
 from pace.llm.utils import dequantization_config, drop_quantization_config
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_INFO
 
-_ACTIVATION_KEYS = ("hidden_act", "hidden_activation")
+_ACTIVATION_KEYS = ("hidden_act", "hidden_activation", "activation_function")
 
 
 def is_multimodal(config) -> bool:
     """
-    Whether a config wraps a language model alongside a vision tower.
+    Whether a config wraps a language model alongside a vision or audio tower.
 
     Args:
         config: An HF config.
@@ -33,14 +34,14 @@ def is_multimodal(config) -> bool:
     Returns:
         bool: True for a multimodal wrapper.
     """
-    return hasattr(config, "vision_config")
+    return hasattr(config, "vision_config") or hasattr(config, "audio_config")
 
 
 def activation_of(config) -> str:
     """
     Read the FFN activation name from a text config.
 
-    Llama, Mistral and Qwen name this field `hidden_act`; Gemma names it `hidden_activation`.
+    Llama, Mistral and Qwen name this field `hidden_act`; Gemma names it `hidden_activation`, OPT and XGLM `activation_function`.
 
     Args:
         config: A text config, as returned by `resolve_text_config`.
@@ -67,7 +68,7 @@ def model_class(config):
     """
     The auto class a checkpoint loads through.
 
-    Multimodal checkpoints are not registered under `AutoModelForCausalLM`, so they load through `AutoModelForImageTextToText`.
+    Multimodal checkpoints are not registered under `AutoModelForCausalLM`, so image-text ones load through `AutoModelForImageTextToText` and audio-text ones, such as Voxtral and Qwen2-Audio, through `AutoModelForMultimodalLM`.
 
     Args:
         config: An HF config.
@@ -75,28 +76,63 @@ def model_class(config):
     Returns:
         The transformers auto class.
     """
-    if is_multimodal(config):
+    if hasattr(config, "vision_config"):
         return AutoModelForImageTextToText
+    if is_multimodal(config):
+        return AutoModelForMultimodalLM
     return AutoModelForCausalLM
+
+
+def unchunk_if_unset(config) -> None:
+    """
+    Give chunked-attention layers with no chunk size one chunk spanning the whole context.
+
+    Llama 4 marks its RoPE layers chunked, and Llama Guard 4 sets no chunk size, which transformers cannot run. One chunk as long as the context attends as full attention does.
+
+    Args:
+        config: An HF config, changed in place.
+    """
+    text_config = resolve_text_config(config)
+    layer_types = getattr(text_config, "layer_types", None) or []
+    if (
+        "chunked_attention" in layer_types
+        and getattr(text_config, "attention_chunk_size", None) is None
+    ):
+        text_config.attention_chunk_size = text_config.max_position_embeddings
+        PACE_LLM_INFO(
+            "chunked-attention layers with no attention_chunk_size: one chunk spans the whole context"
+        )
+
+
+def meta_model(config) -> nn.Module:
+    """
+    Build the model a checkpoint loads into on the meta device, so no weights are allocated.
+
+    It is built through the class `load_model` loads it with, and without its quantization record, so it has what the runtime loads: a vision tower and tied embeddings included, FP8 weights at their dequantized size.
+
+    Args:
+        config: The checkpoint's HF config. It is not modified.
+
+    Returns:
+        nn.Module: The model, its parameters on the meta device.
+    """
+    config = copy.deepcopy(config)
+    drop_quantization_config(config, resolve_text_config(config))
+    with torch.device("meta"):
+        return model_class(config).from_config(config)
 
 
 def count_parameters(config) -> int:
     """
     Count a checkpoint's parameters from its config, without allocating any weights.
 
-    The model is built on the meta device through the class `load_model` loads it with, and without its quantization record, so the count is what the runtime loads: a vision tower and tied embeddings included, FP8 weights at their dequantized size.
-
     Args:
         config: The checkpoint's HF config. It is not modified.
 
     Returns:
-        int: Parameter count.
+        int: Parameter count of `meta_model(config)`.
     """
-    config = copy.deepcopy(config)
-    drop_quantization_config(config, resolve_text_config(config))
-    with torch.device("meta"):
-        model = model_class(config).from_config(config)
-    return sum(parameter.numel() for parameter in model.parameters())
+    return sum(parameter.numel() for parameter in meta_model(config).parameters())
 
 
 def load_model(model_name_or_path: str, dtype: torch.dtype):
@@ -113,7 +149,8 @@ def load_model(model_name_or_path: str, dtype: torch.dtype):
         The loaded model.
     """
     config = AutoConfig.from_pretrained(model_name_or_path)
-    settings = {"dtype": dtype, "low_cpu_mem_usage": True}
+    unchunk_if_unset(config)
+    settings = {"config": config, "dtype": dtype, "low_cpu_mem_usage": True}
 
     quantization = dequantization_config(config, dtype)
     if quantization is not None:
@@ -121,7 +158,7 @@ def load_model(model_name_or_path: str, dtype: torch.dtype):
 
     if is_multimodal(config):
         PACE_LLM_INFO(
-            "multimodal checkpoint: splitting the text decoder only, the vision tower is unmodified"
+            "multimodal checkpoint: splitting the text decoder only, the vision or audio tower is unmodified"
         )
     model = model_class(config).from_pretrained(model_name_or_path, **settings)
 

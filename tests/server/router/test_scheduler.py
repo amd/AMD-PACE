@@ -11,11 +11,14 @@ import time
 import unittest
 from unittest.mock import Mock, AsyncMock, patch
 from pace.server.router.scheduler import IterativeScheduler, PrefillFirstScheduler
-from pace.server.router.utils import CompletionRequest, RequestStatus
+from pace.server.router.completion.protocol import CompletionRequest
+from pace.server.router.utils import RequestStatus
 
-import pace.server.router.request_handler as request_handler
-from pace.server.router.streaming import set_scheduler
 import pace.server.launcher  # noqa: F401
+import pace.server.router.request_handler as request_handler
+from pace.server.router.admin import serving as admin_api
+from pace.server.router.completion import serving as completion_api
+from pace.server.router.stream_drain import set_scheduler
 
 os.environ["PACE_LOG_LEVEL"] = "none"
 
@@ -200,6 +203,7 @@ class SchedulerDirectIntegrationTests(unittest.IsolatedAsyncioTestCase):
         mock_args.model = "facebook/opt-6.7b"
         mock_args.server_host = "localhost"
         mock_args.server_port = 3000
+        mock_args.enable_auto_tool_choice = False
 
         engine_url = "http://localhost:3000"
         self._scheduler = scheduler_class(engine_url, scheduler_metrics_enabled=True)
@@ -233,7 +237,7 @@ class SchedulerDirectIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         max_tokens=10,
                     )
 
-                    response = await request_handler.completions(request_data)
+                    response = await completion_api.create_completion(request_data)
                     data = json.loads(response.body.decode())
 
                     self.assertIn("id", data)
@@ -267,7 +271,7 @@ class SchedulerDirectIntegrationTests(unittest.IsolatedAsyncioTestCase):
                             prompt=f"Concurrent request {req_num}: What is AI?",
                             max_tokens=15,
                         )
-                        return await request_handler.completions(request_data)
+                        return await completion_api.create_completion(request_data)
 
                     tasks = [submit_request(i) for i in range(3)]
                     results = await asyncio.gather(*tasks)
@@ -296,7 +300,7 @@ class SchedulerDirectIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         stream=True,
                     )
 
-                    response = await request_handler.completions(request_data)
+                    response = await completion_api.create_completion(request_data)
 
                     self.assertEqual(response.media_type, "text/event-stream")
 
@@ -330,7 +334,7 @@ class SchedulerDirectIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await self._setup_scheduler(scheduler_class)
 
                 try:
-                    metrics = await request_handler.get_server_wide_metrics()
+                    metrics = await admin_api.get_server_wide_metrics()
 
                     self.assertIsInstance(
                         metrics, dict, "Expected metrics as dictionary"

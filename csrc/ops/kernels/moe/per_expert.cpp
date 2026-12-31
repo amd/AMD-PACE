@@ -5,6 +5,7 @@
 // ******************************************************************************
 
 #include "moe.h"
+#include "weight_policy.h"
 
 namespace pace {
 namespace kernels {
@@ -13,8 +14,8 @@ namespace kernels {
 // One expert processed at a time; all threads share each expert's tiles.
 // Benefits: L3 weight reuse (all threads read same expert weights), clean
 // L2 nc_d sub-batching for down projection.
-template <typename GateActivationTPP>
-void run_expert_seq(MoEKernelContext& ctx) {
+template <typename GateActivationTPP, typename Policy>
+void run_expert_seq(MoEKernelContext& ctx, Policy& weights) {
 #pragma omp parallel
   {
     int tid = omp_get_thread_num();
@@ -64,18 +65,11 @@ void run_expert_seq(MoEKernelContext& ctx) {
         // thread)
         if (tile + 1 < t1) {
           long nx = (tile + 1) / (int)BS_blocks_e;
-          if (nx != nk) {
-            if (ctx.gated)
-              _mm_prefetch((const char*)ctx.wt_gate_vla[e][nx][0], _MM_HINT_T1);
-            _mm_prefetch((const char*)ctx.wt_up_vla[e][nx][0], _MM_HINT_T1);
-          }
+          if (nx != nk)
+            weights.template prefetch_gu<_MM_HINT_T1>(e, nx);
         }
-        if (tile == t0 && next_e >= 0) {
-          if (ctx.gated)
-            _mm_prefetch(
-                (const char*)ctx.wt_gate_vla[next_e][0][0], _MM_HINT_T2);
-          _mm_prefetch((const char*)ctx.wt_up_vla[next_e][0][0], _MM_HINT_T2);
-        }
+        if (tile == t0 && next_e >= 0)
+          weights.template prefetch_gu<_MM_HINT_T2>(next_e, 0);
         MOE_P1_TILE(
             e,
             nk,
@@ -85,46 +79,33 @@ void run_expert_seq(MoEKernelContext& ctx) {
             tile_b,
             tpps,
             (ctx.perm_ptr + s1 * ctx.C),
-            ctx);
+            ctx,
+            weights,
+            tid);
       }
 #pragma omp barrier
 
       // Phase 2: down projection with L2-aware nc_d sub-batching
       if (next_e >= 0)
-        _mm_prefetch((const char*)ctx.wt_down_vla[next_e][0][0], _MM_HINT_T2);
+        weights.template prefetch_down<_MM_HINT_T2>(next_e, 0, 0);
       for (long nc_d = 0; nc_d < ctx.Nc_d; nc_d += ctx.Ncb_d) {
         auto cnt = std::min(ctx.Ncb_d, ctx.Nc_d - nc_d);
 #pragma omp for collapse(2) schedule(static) nowait
         for (long nk_d = 0; nk_d < ctx.Nk_d; nk_d++) {
           for (long s1 = 0; s1 < BS_e; s1 += ctx.BSb) {
             bool is_rem = (s1 + ctx.BSb > BS_e);
-            auto& brg_d = is_rem ? tpps.brgemm_down_rem : tpps.brgemm_down;
-            DataType* out_ptr =
-                ctx.out_e_base + s1 * ctx.K_out + nk_d * ctx.Hk_d;
-            if (nc_d + ctx.Ncb_d < ctx.Nc_d) {
-              _mm_prefetch(
-                  (const char*)(ctx.inter_base + s1 * ctx.N +
-                                (nc_d + ctx.Ncb_d) * ctx.Hc_d),
-                  _MM_HINT_T1);
-              _mm_prefetch(
-                  (const char*)ctx.wt_down_vla[e][nk_d][nc_d + ctx.Ncb_d],
-                  _MM_HINT_T1);
-            }
-            if (nc_d == 0) {
-              if (ctx.with_down_bias) {
-                auto& cb = is_rem ? tpps.cpbias_d_rem : tpps.cpbias_d;
-                cb(ctx.dbias[e][nk_d], out_ptr);
-              } else {
-                auto& z = is_rem ? tpps.zero_d_rem : tpps.zero_d;
-                z(out_ptr);
-              }
-            }
-            brg_d(
-                ctx.inter_base + s1 * ctx.N + nc_d * ctx.Hc_d,
-                ctx.wt_down_vla[e][nk_d][nc_d],
-                out_ptr,
+            weights.project_down(
+                ctx,
+                tpps,
+                e,
+                nk_d,
+                s1,
+                nc_d,
                 cnt,
-                !is_rem);
+                is_rem,
+                ctx.inter_base + s1 * ctx.N,
+                ctx.out_e_base + s1 * ctx.K_out + nk_d * ctx.Hk_d,
+                tid);
           }
         }
       }
@@ -148,13 +129,17 @@ void run_expert_seq(MoEKernelContext& ctx) {
 }
 
 // Explicit instantiations — must be in same TU as the template definition
-#define INSTANTIATE_SEQ(ActType) \
-  template void run_expert_seq<ActType>(MoEKernelContext&);
+#define INSTANTIATE_SEQ(ActType, Policy) \
+  template void run_expert_seq<ActType, Policy>(MoEKernelContext&, Policy&);
+#define INSTANTIATE_SEQ_ALL(Policy)          \
+  INSTANTIATE_SEQ(SiLUFwdTPP<float>, Policy) \
+  INSTANTIATE_SEQ(GeluFwdTPP<float>, Policy) \
+  INSTANTIATE_SEQ(ReLUFwdTPP<float>, Policy) \
+  INSTANTIATE_SEQ(GptOssGLUTag, Policy)
 
-INSTANTIATE_SEQ(SiLUFwdTPP<float>)
-INSTANTIATE_SEQ(GeluFwdTPP<float>)
-INSTANTIATE_SEQ(ReLUFwdTPP<float>)
-INSTANTIATE_SEQ(GptOssGLUTag)
+INSTANTIATE_SEQ_ALL(BF16WeightPolicy)
+INSTANTIATE_SEQ_ALL(MXFP4WeightPolicy)
+#undef INSTANTIATE_SEQ_ALL
 #undef INSTANTIATE_SEQ
 
 } // namespace kernels

@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -29,28 +29,27 @@ from datastructs import (
     BenchmarkResults,
     BenchmarkResultsList,
 )
+from frameworks import VLLMOfflineFramework
 from metrics import (
     TokenLatencyStreamer,
     FirstTokenTimerStreamer,
     SystemMonitor,
 )
-from benchmark_llm_offline import VLLMOfflineFramework
 
 
 class TestVLLMOfflineFramework(TestCase):
     def test_sampling_configuration_matches_generation_args(self):
-        for do_sample, seed, expected_temperature in (
-            (False, 0, 0.0),
-            (False, 42, 0.0),
-            (True, 0, 0.7),
+        for do_sample, seed, expected_seed, expected_temperature in (
+            (False, 0, 0, 0.0),
+            (False, 42, 42, 0.0),
+            (True, 0, 0, 0.7),
+            (False, None, 1, 0.0),
         ):
             with self.subTest(do_sample=do_sample, seed=seed):
                 vllm = mock.Mock()
                 with (
                     mock.patch.dict("sys.modules", {"vllm": vllm}),
-                    mock.patch(
-                        "benchmark_llm_offline.torch.rand"
-                    ) as random_temperature,
+                    mock.patch("frameworks.torch.rand") as random_temperature,
                 ):
                     random_temperature.return_value.item.return_value = 0.7
                     framework = VLLMOfflineFramework(
@@ -66,7 +65,7 @@ class TestVLLMOfflineFramework(TestCase):
                         TokenArgs(),
                     )
 
-                self.assertEqual(vllm.LLM.call_args.kwargs["seed"], seed)
+                self.assertEqual(vllm.LLM.call_args.kwargs["seed"], expected_seed)
                 self.assertEqual(
                     vllm.SamplingParams.call_args.kwargs["temperature"],
                     expected_temperature,
@@ -165,7 +164,7 @@ class TestBenchMarkDataGenerator(TestCase):
         self.assertEqual(data["input_ids"].shape, (1, 3))
         tokenizer.assert_called_once_with(
             ["short question"],
-            padding=False,
+            padding=True,
             truncation=False,
             return_tensors="pt",
         )
@@ -244,11 +243,7 @@ class TestBenchmarkArguments(TestCase):
             "input_tokens must be a positive integer",
         ):
             verify_input_config(None, {"input_tokens": None, "batch_size": 1})
-        with self.assertRaisesRegex(
-            AssertionError,
-            "Speculative decoding benchmarks require batch_size=1",
-        ):
-            verify_input_config(spec_config, {"batch_size": 2})
+        verify_input_config(spec_config, {"input_tokens": None, "batch_size": 2})
 
 
 @suppress_logging_cls()

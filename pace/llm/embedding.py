@@ -26,6 +26,7 @@ from transformers import BatchEncoding, PretrainedConfig, PreTrainedTokenizerBas
 
 from pace.llm.attention import AttentionBackendType
 from pace.llm.configs import OperatorConfig
+from pace.llm.models.hf_utils import resolve_model_path
 from pace.llm.models.model_utils import get_tokenizer, init_model
 from pace.llm.ops import LLMBackendType, LLMOperatorType
 from pace.llm.outputs import (
@@ -33,7 +34,7 @@ from pace.llm.outputs import (
     EmbeddingOutput,
     TokenClassifierOutput,
 )
-from pace.llm.pooling import PoolingType, pool
+from pace.llm.pooling import EncodeConfig, PoolingType, pool
 from pace.utils.logging import PACE_LLM_WARNING
 
 TextInput = Union[str, List[str], BatchEncoding, dict]
@@ -43,12 +44,13 @@ def default_encoder_opconfig() -> OperatorConfig:
     """Recommended operator backends for encoder (BERT / ModernBERT) models.
 
     Routes the QKV / output / MLP linears through the TPP (libXSMM) bf16 GEMM
-    kernels and LayerNorm through the JIT bf16 kernel; attention uses the
-    contiguous JIT backend (in bidirectional mode for encoders).
+    kernels and LayerNorm through the AVX512 bf16 kernel; attention uses the
+    contiguous ONEDNN backend (in bidirectional mode for encoders).
 
-    JIT Linear and JIT attention run in float32 as well as bf16. TPP GEMM and
-    JIT LayerNorm are bfloat16-only; in float32 those two ops fall back to
-    NATIVE through the registry. The per-layer classification / pooler heads
+    ONEDNN Linear and attention run in float32 as well as bf16. TPP GEMM and
+    AVX512 LayerNorm run in bfloat16 and float16 (float16 needs AVX512_FP16);
+    in float32 they fall back through the registry (linears to ONEDNN,
+    LayerNorm to NATIVE). The per-layer classification / pooler heads
     in the model definitions stay on NATIVE because their output dims
     (num_labels) are not TPP-packable.
     """
@@ -56,8 +58,8 @@ def default_encoder_opconfig() -> OperatorConfig:
     op[LLMOperatorType.QKVProjection] = LLMBackendType.TPP
     op[LLMOperatorType.OutProjection] = LLMBackendType.TPP
     op[LLMOperatorType.MLP] = LLMBackendType.TPP
-    op[LLMOperatorType.Norm] = LLMBackendType.JIT
-    op[LLMOperatorType.Attention] = AttentionBackendType.JIT
+    op[LLMOperatorType.Norm] = LLMBackendType.AVX512
+    op[LLMOperatorType.Attention] = AttentionBackendType.ONEDNN
     return op
 
 
@@ -93,14 +95,17 @@ class EmbeddingModel(object):
         dtype: Model dtype (default bf16).
         opconfig: Operator-backend mapping. Finalized WITHOUT a cache type
             (encoders have no KV cache, so cache-type validation is bypassed).
-            Defaults to :func:`default_encoder_opconfig` (TPP linear + JIT
-            LayerNorm + JIT bidirectional attention). Unset ops on a partial
+            Defaults to :func:`default_encoder_opconfig` (TPP linear + AVX512
+            LayerNorm + ONEDNN bidirectional attention). Unset ops on a partial
             config are filled with those encoder defaults, not decoder ones.
-            JIT Linear and JIT attention run in float32; TPP GEMM and JIT
-            LayerNorm need bfloat16. Pass an all-NATIVE OperatorConfig to run
+            ONEDNN Linear and attention run in float32; TPP GEMM and AVX512
+            LayerNorm need bfloat16 or float16. Pass an all-NATIVE
+            OperatorConfig to run
             purely in PyTorch.
-        pooling: Default token pooling for ``encode`` (cls / mean / last).
-        normalize: Default L2-normalization for ``encode`` (bge default True).
+        pooling: Default token pooling for ``encode``. ``None`` inherits
+            ``EncodeConfig.from_pretrained`` (checkpoint ST files).
+        normalize: Default L2-normalization for ``encode``. ``None`` inherits
+            the checkpoint ``EncodeConfig``.
         max_length: Optional tokenizer truncation length.
     """
 
@@ -110,8 +115,8 @@ class EmbeddingModel(object):
         tokenizer_name_or_path: Optional[Union[str, os.PathLike]] = None,
         dtype: Optional[torch.dtype] = torch.bfloat16,
         opconfig: Optional[OperatorConfig] = None,
-        pooling: Union[str, PoolingType] = PoolingType.CLS,
-        normalize: bool = True,
+        pooling: Optional[Union[str, PoolingType]] = None,
+        normalize: Optional[bool] = None,
         max_length: Optional[int] = None,
         disable_tqdm: bool = False,
     ):
@@ -119,23 +124,28 @@ class EmbeddingModel(object):
 
         if dtype != torch.bfloat16:
             PACE_LLM_WARNING(
-                f"EmbeddingModel loaded in {dtype}; TPP GEMM and JIT LayerNorm "
-                "are bfloat16-only and fall back to NATIVE. JIT Linear and JIT "
-                "attention still run in float32. Pass dtype=torch.bfloat16 to "
-                "use the TPP kernels."
+                f"EmbeddingModel loaded in {dtype}; the encoder defaults target "
+                "bfloat16. ONEDNN attention supports only float32/bfloat16, and in "
+                "float32 TPP GEMM and AVX512 LayerNorm fall back through the "
+                "registry. Pass dtype=torch.bfloat16 to use the TPP kernels."
             )
 
+        # native_only=False: encoder arches are not in the decoder support table.
+        model_path = resolve_model_path(model_name_or_path, native_only=False)
         self.model = init_model(
-            model_name_or_path,
+            model_path,
             dtype,
             opconfig,
             disable_tqdm=disable_tqdm,
             encoder=True,
         )
-        self.tokenizer = get_tokenizer(model_name_or_path, tokenizer_name_or_path)
+        self.tokenizer = get_tokenizer(model_path, tokenizer_name_or_path)
         self.config: PretrainedConfig = self.model.get_config()
-        self.pooling = PoolingType.resolve(pooling)
-        self.normalize = normalize
+        base = EncodeConfig.from_pretrained(model_path)
+        self.pooling = (
+            PoolingType.resolve(pooling) if pooling is not None else base.pooling
+        )
+        self.normalize = base.normalize if normalize is None else normalize
         self.max_length = max_length
 
     def _tokenize(self, texts: TextInput) -> BatchEncoding:

@@ -27,7 +27,7 @@ benchmarks/llm/accuracy/
     *   `model_args`: An object containing model-specific arguments.
         *   `model_name`: The identifier for the LLM to be evaluated (e.g., "Qwen/Qwen2.5-7B-Instruct").
         *   `tokenizer_name`: The identifier for the tokenizer.
-        *   `dtype`: The data type for evaluation (e.g., "bf16").
+        *   `dtype`: The data type for evaluation: "bf16", "fp16", "fp32" or "auto" (bf16, keeping gpt-oss MXFP4 experts in MXFP4).
         *   `llm_operators`: Configuration for specific LLM operators.
         *   `spec_config`: Configuration for speculative decoding.
     *   `generation_args`: An object for generation-specific arguments.

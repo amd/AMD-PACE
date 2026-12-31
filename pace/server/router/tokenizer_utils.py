@@ -4,19 +4,45 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
-"""Router-side tokenization and detokenization utilities.
+"""Router-side tokenization, detokenization, and stop-string helpers."""
 
-All text <-> token-ID conversion lives here.  The engine operates
-exclusively on token IDs; the router owns encode, decode, and
-stop-string detection.
-
-Kept as a single utility module since PACE does not expose separate
-``/tokenize`` or ``/detokenize`` HTTP endpoints.
-"""
-
-from typing import List, Optional, Union
+from typing import Any, FrozenSet, List, Optional, Union
 
 _tokenizer = None
+
+_DEFAULT_TEXT_PART_TYPES: FrozenSet[str] = frozenset({"text"})
+
+
+def normalize_text_content(
+    content: Any,
+    *,
+    text_part_types: FrozenSet[str] = _DEFAULT_TEXT_PART_TYPES,
+    allow_string_parts: bool = False,
+    api: str = "PACE",
+) -> Optional[str]:
+    if content is None or isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        texts: List[str] = []
+        for part in content:
+            if allow_string_parts and isinstance(part, str):
+                texts.append(part)
+                continue
+            if not isinstance(part, dict):
+                raise ValueError("Each content part must be an object")
+            ptype = part.get("type")
+            if ptype in text_part_types:
+                text = part.get("text")
+                if not isinstance(text, str):
+                    raise ValueError("Text content part requires a 'text' string")
+                texts.append(text)
+            else:
+                raise ValueError(
+                    f"Unsupported content part type {ptype!r}; "
+                    f"{api} supports text content only"
+                )
+        return "".join(texts)
+    raise ValueError("content must be a string or an array of content parts")
 
 
 class NoChatTemplateError(ValueError):
@@ -39,24 +65,28 @@ _RESERVED_TEMPLATE_KWARGS = frozenset(
         "return_dict",
         "return_tensors",
         "return_assistant_tokens_mask",
+        # ``tools`` is reserved for the request's own ``tools`` field: smuggling
+        # a catalog in through kwargs would advertise tools to the model that
+        # the router does not know to parse back out.
+        "tools",
     }
 )
 
 
 def init_tokenizer(tokenizer) -> None:
-    """Set the module-level tokenizer. Called once at startup from frontend.py."""
     global _tokenizer
     _tokenizer = tokenizer
 
 
 def get_tokenizer():
-    """Return the shared tokenizer instance."""
     return _tokenizer
 
 
 def normalize_prompts(
     prompt: Union[str, List[str], List[int], List[List[int]]],
     tokenizer=None,
+    *,
+    truncation: bool = False,
 ) -> List[List[int]]:
     """Normalize the four OpenAI prompt formats into a list of token-ID lists.
 
@@ -64,21 +94,24 @@ def normalize_prompts(
     - ``list[str]``        -> ``[tokenizer.encode(s) for s in list]``
     - ``list[int]``        -> ``[list]``  (single prompt already tokenized)
     - ``list[list[int]]``  -> pass through
+
+    ``truncation=True`` matches encoder ``EmbeddingModel._tokenize`` (drop
+    tokens past the model max length). Already-tokenized id lists are unchanged.
     """
     tok = tokenizer or _tokenizer
     if tok is None:
         raise RuntimeError("Tokenizer not initialized. Call init_tokenizer() first.")
 
     if isinstance(prompt, str):
-        return [tok.encode(prompt)]
+        return [tok.encode(prompt, truncation=truncation)]
 
     if isinstance(prompt, list) and len(prompt) == 0:
-        return [tok.encode("")]
+        return [tok.encode("", truncation=truncation)]
 
     first = prompt[0]
 
     if isinstance(first, str):
-        return [tok.encode(s) for s in prompt]
+        return [tok.encode(s, truncation=truncation) for s in prompt]
 
     if isinstance(first, int):
         return [list(prompt)]
@@ -86,7 +119,7 @@ def normalize_prompts(
     if isinstance(first, list):
         return [list(ids) for ids in prompt]
 
-    return [tok.encode(str(prompt))]
+    return [tok.encode(str(prompt), truncation=truncation)]
 
 
 def decode_token_ids(
@@ -94,26 +127,38 @@ def decode_token_ids(
     skip_special_tokens: bool = True,
     tokenizer=None,
 ) -> str:
-    """Decode a list of token IDs into text."""
     tok = tokenizer or _tokenizer
     if tok is None:
         raise RuntimeError("Tokenizer not initialized. Call init_tokenizer() first.")
     return tok.decode(token_ids, skip_special_tokens=skip_special_tokens)
 
 
-def decode_logprobs_step(step: dict, tokenizer=None):
-    """Detokenize a *numeric* engine logprobs step into decoded strings.
+def eos_token_ids(tokenizer=None) -> frozenset:
+    tok = tokenizer or _tokenizer
+    if tok is None:
+        return frozenset()
+    raw = getattr(tok, "eos_token_id", None)
+    if raw is None:
+        return frozenset()
+    return frozenset(raw) if isinstance(raw, (list, tuple, set)) else frozenset({raw})
 
-    The engine emits token IDs and ``[token_id, logprob]`` top-k pairs; this
-    performs the router-native detokenization (single source of truth, same
-    tokenizer/settings as the response text) and returns parallel lists::
 
-        (tokens, token_logprobs, top_logprobs)
+def drop_eos_tokens(token_ids: List[int], tokenizer=None) -> List[int]:
+    """Remove terminating tokens so they never surface in response text.
 
-    ``text_offset`` is intentionally left to the caller, since it depends on
-    accumulated/emitted text (non-streaming counts from 0; streaming anchors
-    to the emitted-text length).
+    Needed because tool parsers require ``skip_special_tokens=False`` to see
+    their tag tokens, which would otherwise also render the model's end-of-turn
+    marker (``<|im_end|>`` for Qwen) into the content.  OpenAI never includes
+    the stop token in output, so this keeps both modes consistent.
     """
+    stop_ids = eos_token_ids(tokenizer)
+    if not stop_ids:
+        return token_ids
+    return [t for t in token_ids if t not in stop_ids]
+
+
+def decode_logprobs_step(step: dict, tokenizer=None):
+    """Detokenize engine logprobs; caller owns ``text_offset`` accumulation."""
     token_ids = step.get("token_ids", [])
     token_logprobs = list(step.get("token_logprobs", []))
     raw_top = step.get("top_logprobs", [])
@@ -133,19 +178,9 @@ def render_chat_prompt(
     add_generation_prompt: bool = True,
     chat_template_kwargs: Optional[dict] = None,
     tokenizer=None,
+    tools: Optional[List[dict]] = None,
 ) -> List[int]:
-    """Render chat ``messages`` into prompt token IDs via the model's template.
-
-    ``messages`` is a list of ``{"role", "content"}`` dicts. Returns the
-    tokenized prompt, with a generation prompt appended when
-    ``add_generation_prompt`` is set so the model continues as the assistant.
-
-    Raises ``NoChatTemplateError`` if the tokenizer has no chat template;
-    callers should surface this as a 400 (the client should use
-    ``/v1/completions`` instead).  Reserved template controls (``tokenize``,
-    ``add_generation_prompt``, etc.) in ``chat_template_kwargs`` are dropped so
-    the router always receives token IDs.
-    """
+    """Render messages to token IDs; raises ``NoChatTemplateError`` if missing."""
     tok = tokenizer or _tokenizer
     if tok is None:
         raise RuntimeError("Tokenizer not initialized. Call init_tokenizer() first.")
@@ -156,6 +191,8 @@ def render_chat_prompt(
         for k, v in (chat_template_kwargs or {}).items()
         if k not in _RESERVED_TEMPLATE_KWARGS
     }
+    if tools:
+        extra["tools"] = tools
     rendered = tok.apply_chat_template(
         messages,
         add_generation_prompt=add_generation_prompt,
@@ -173,10 +210,6 @@ def check_stop_strings(
     generated_text: str,
     stop_strings: Optional[List[str]],
 ) -> Optional[str]:
-    """Check if any stop string appears in generated text.
-
-    Returns the matched stop string, or None if no match.
-    """
     if not stop_strings:
         return None
     for s in stop_strings:
@@ -189,7 +222,6 @@ def truncate_at_stop_string(
     text: str,
     stop_strings: Optional[List[str]],
 ) -> str:
-    """Truncate text at the earliest occurrence of any stop string."""
     if not stop_strings:
         return text
     earliest_pos = len(text)

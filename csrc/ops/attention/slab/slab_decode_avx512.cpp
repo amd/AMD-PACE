@@ -2,9 +2,16 @@
  * Copyright (c) 2026 Advanced Micro Devices, Inc.
  * All rights reserved.
  * Portions of this file consist of AI-generated content
+ *
+ * SLAB decode (single-token + multi-token + GQA split-K) kernels.
+ * Templated on the SLAB scalar type (at::BFloat16 or at::Half). The
+ * fp16 specialisations route through dpfp16:: primitives and the
+ * attn::store_normalized_output<at::Half> uses native AVX512_FP16
+ * (`_mm512_cvtps_ph`) for the output conversion. fp32 accumulation is
+ * kept throughout the online softmax for both dtypes.
  ******************************************************************************/
 
-#include <ops/attention/slab/dpbf16_kernels.h>
+#include <ops/attention/slab/attn_dispatch.h>
 #include <ops/attention/slab/slab_kernels.h>
 #include <ops/exp_approx.h>
 #include <cstring>
@@ -20,14 +27,15 @@ namespace pace {
 namespace kernels {
 namespace impl {
 
-void decode_one_head(
-    const KernelCtx& ctx,
-    const at::BFloat16* q_ptr,
+template <typename scalar_t>
+void SlabDecode<scalar_t>::decode_one_head(
+    const KernelCtx<scalar_t>& ctx,
+    const scalar_t* q_ptr,
     const std::vector<int64_t>& block_indices,
     int64_t seq_len,
     int64_t kv_h,
     float sink_bias,
-    at::BFloat16* out_ptr) {
+    scalar_t* out_ptr) {
   const int64_t num_blocks = (seq_len + ctx.blk_size - 1) / ctx.blk_size;
   float output_fp32[512];
   float block_scores[256];
@@ -52,14 +60,12 @@ void decode_one_head(
         ? (seq_len - blk_idx * ctx.blk_size)
         : ctx.blk_size;
 
-    const at::BFloat16* k_base =
-        ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
-    const at::BFloat16* v_base = k_base + ctx.pvo;
+    const scalar_t* k_base = ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
+    const scalar_t* v_base = k_base + ctx.pvo;
 
     if (blk_idx + 1 < num_blocks) {
       const int64_t next_blk = block_indices[blk_idx + 1];
-      const at::BFloat16* next_k =
-          ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
+      const scalar_t* next_k = ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
       _mm_prefetch(reinterpret_cast<const char*>(next_k), _MM_HINT_T0);
       _mm_prefetch(
           reinterpret_cast<const char*>(next_k + ctx.pvo), _MM_HINT_T0);
@@ -73,7 +79,7 @@ void decode_one_head(
         continue;
       }
       float s =
-          dpbf16::dot_product(q_ptr, k_base + t * ctx.head_dim, ctx.head_dim) *
+          attn::dot_product(q_ptr, k_base + t * ctx.head_dim, ctx.head_dim) *
           ctx.scale_f;
       block_scores[t] = s;
       block_max = std::max(block_max, s);
@@ -97,7 +103,6 @@ void decode_one_head(
         output_fp32[d] *= correction;
     }
 
-    // Vectorized exp: compute all weights in one pass (16 at a time)
     float exp_weights[256];
     int64_t t = 0;
     const __m512 vnmax = _mm512_set1_ps(-new_max);
@@ -119,7 +124,7 @@ void decode_one_head(
     }
     sum_exp += local_sum;
 
-    dpbf16::accumulate_weighted_regblock(
+    attn::accumulate_weighted_regblock(
         output_fp32, v_base, exp_weights, tokens_in_blk, ctx.head_dim);
     max_score = new_max;
   }
@@ -129,29 +134,27 @@ void decode_one_head(
     int64_t d = 0;
     for (; d + 16 <= ctx.head_dim; d += 16) {
       __m512 v = _mm512_mul_ps(_mm512_loadu_ps(output_fp32 + d), vinv);
-      _mm256_storeu_si256(
-          reinterpret_cast<__m256i*>(out_ptr + d),
-          reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(v)));
+      attn::store16_from_fp32(out_ptr + d, v);
     }
     const float inv_sum = 1.0f / sum_exp;
     for (; d < ctx.head_dim; ++d)
-      out_ptr[d] = at::BFloat16(output_fp32[d] * inv_sum);
+      out_ptr[d] = attn::to_scalar<scalar_t>(output_fp32[d] * inv_sum);
   } else {
-    std::memset(out_ptr, 0, ctx.head_dim * sizeof(at::BFloat16));
+    std::memset(out_ptr, 0, ctx.head_dim * sizeof(scalar_t));
   }
 }
 
-// Process n_rep Q heads sharing one KV head in a single pass over blocks.
-// Reads each KV block once instead of n_rep times.
-void decode_gqa_group(
-    const KernelCtx& ctx,
-    const at::BFloat16* const* q_ptrs,
+// One KV pass for all n_rep Q heads (avoids re-reading each block n_rep times).
+template <typename scalar_t>
+void SlabDecode<scalar_t>::decode_gqa_group(
+    const KernelCtx<scalar_t>& ctx,
+    const scalar_t* const* q_ptrs,
     int64_t n_rep,
     const std::vector<int64_t>& block_indices,
     int64_t seq_len,
     int64_t kv_h,
     const float* sink_biases,
-    at::BFloat16* const* out_ptrs) {
+    scalar_t* const* out_ptrs) {
   const int64_t num_blocks = (seq_len + ctx.blk_size - 1) / ctx.blk_size;
 
   // ~48KB stack per call with SLAB_MAX_REP=16 (32KB output + 16KB scores).
@@ -181,20 +184,17 @@ void decode_gqa_group(
         ? (seq_len - blk_idx * ctx.blk_size)
         : ctx.blk_size;
 
-    const at::BFloat16* k_base =
-        ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
-    const at::BFloat16* v_base = k_base + ctx.pvo;
+    const scalar_t* k_base = ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
+    const scalar_t* v_base = k_base + ctx.pvo;
 
     if (blk_idx + 1 < num_blocks) {
       const int64_t next_blk = block_indices[blk_idx + 1];
-      const at::BFloat16* next_k =
-          ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
+      const scalar_t* next_k = ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
       _mm_prefetch(reinterpret_cast<const char*>(next_k), _MM_HINT_T0);
       _mm_prefetch(
           reinterpret_cast<const char*>(next_k + ctx.pvo), _MM_HINT_T0);
     }
 
-    // Compute scores for all n_rep Q heads against the same K block
     for (int64_t r = 0; r < n_rep; ++r) {
       float blk_max = -std::numeric_limits<float>::infinity();
       for (int64_t t = 0; t < tokens_in_blk; ++t) {
@@ -203,7 +203,7 @@ void decode_gqa_group(
           block_scores[r][t] = -std::numeric_limits<float>::infinity();
           continue;
         }
-        float s = dpbf16::dot_product(
+        float s = attn::dot_product(
                       q_ptrs[r], k_base + t * ctx.head_dim, ctx.head_dim) *
             ctx.scale_f;
         block_scores[r][t] = s;
@@ -248,37 +248,33 @@ void decode_gqa_group(
         local_sum += exp_weights[t];
       }
       sum_exp[r] += local_sum;
-      dpbf16::accumulate_weighted_regblock(
+      attn::accumulate_weighted_regblock(
           output_fp32[r], v_base, exp_weights, tokens_in_blk, ctx.head_dim);
       max_score[r] = new_max;
     }
   }
 
-  // Normalize and write outputs
   for (int64_t r = 0; r < n_rep; ++r) {
     if (sum_exp[r] > 0.0f) {
       const __m512 vinv = _mm512_set1_ps(1.0f / sum_exp[r]);
       int64_t d = 0;
       for (; d + 16 <= ctx.head_dim; d += 16) {
         __m512 v = _mm512_mul_ps(_mm512_loadu_ps(output_fp32[r] + d), vinv);
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(out_ptrs[r] + d),
-            reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(v)));
+        attn::store16_from_fp32(out_ptrs[r] + d, v);
       }
       const float inv_sum = 1.0f / sum_exp[r];
       for (; d < ctx.head_dim; ++d)
-        out_ptrs[r][d] = at::BFloat16(output_fp32[r][d] * inv_sum);
+        out_ptrs[r][d] = attn::to_scalar<scalar_t>(output_fp32[r][d] * inv_sum);
     } else {
-      std::memset(out_ptrs[r], 0, ctx.head_dim * sizeof(at::BFloat16));
+      std::memset(out_ptrs[r], 0, ctx.head_dim * sizeof(scalar_t));
     }
   }
 }
 
-// Split-K partial: process blocks [blk_start, blk_end) for a GQA group.
-// Writes partial online softmax state into partials[0..n_rep-1].
-void decode_gqa_group_partial(
-    const KernelCtx& ctx,
-    const at::BFloat16* const* q_ptrs,
+template <typename scalar_t>
+void SlabDecode<scalar_t>::decode_gqa_group_partial(
+    const KernelCtx<scalar_t>& ctx,
+    const scalar_t* const* q_ptrs,
     int64_t n_rep,
     const std::vector<int64_t>& block_indices,
     int64_t seq_len,
@@ -305,14 +301,12 @@ void decode_gqa_group_partial(
         ? (seq_len - blk_idx * ctx.blk_size)
         : ctx.blk_size;
 
-    const at::BFloat16* k_base =
-        ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
-    const at::BFloat16* v_base = k_base + ctx.pvo;
+    const scalar_t* k_base = ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
+    const scalar_t* v_base = k_base + ctx.pvo;
 
     if (blk_idx + 1 < blk_end) {
       const int64_t next_blk = block_indices[blk_idx + 1];
-      const at::BFloat16* next_k =
-          ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
+      const scalar_t* next_k = ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
       _mm_prefetch(reinterpret_cast<const char*>(next_k), _MM_HINT_T0);
       _mm_prefetch(
           reinterpret_cast<const char*>(next_k + ctx.pvo), _MM_HINT_T0);
@@ -326,7 +320,7 @@ void decode_gqa_group_partial(
           block_scores_buf[r][t] = -std::numeric_limits<float>::infinity();
           continue;
         }
-        float s = dpbf16::dot_product(
+        float s = attn::dot_product(
                       q_ptrs[r], k_base + t * ctx.head_dim, ctx.head_dim) *
             ctx.scale_f;
         block_scores_buf[r][t] = s;
@@ -372,21 +366,21 @@ void decode_gqa_group_partial(
         local_sum += exp_weights[t];
       }
       p.sum_exp += local_sum;
-      dpbf16::accumulate_weighted_regblock(
+      attn::accumulate_weighted_regblock(
           p.output_fp32, v_base, exp_weights, tokens_in_blk, ctx.head_dim);
       p.max_score = new_max;
     }
   }
 }
 
-// Reduce num_splits partial results per rep into final BF16 output.
-void reduce_gqa_partials(
+template <typename scalar_t>
+void SlabDecode<scalar_t>::reduce_gqa_partials(
     const PartialSoftmax* partials,
     int64_t num_splits,
     int64_t n_rep,
     int64_t head_dim,
     const float* sink_biases,
-    at::BFloat16* const* out_ptrs) {
+    scalar_t* const* out_ptrs) {
   for (int64_t r = 0; r < n_rep; ++r) {
     float max_score = -std::numeric_limits<float>::infinity();
     for (int64_t s = 0; s < num_splits; ++s)
@@ -426,30 +420,27 @@ void reduce_gqa_partials(
       int64_t d = 0;
       for (; d + 16 <= head_dim; d += 16) {
         __m512 v = _mm512_mul_ps(_mm512_loadu_ps(output_fp32 + d), vinv);
-        _mm256_storeu_si256(
-            reinterpret_cast<__m256i*>(out_ptrs[r] + d),
-            reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(v)));
+        attn::store16_from_fp32(out_ptrs[r] + d, v);
       }
       const float inv = 1.0f / sum_exp;
       for (; d < head_dim; ++d)
-        out_ptrs[r][d] = at::BFloat16(output_fp32[d] * inv);
+        out_ptrs[r][d] = attn::to_scalar<scalar_t>(output_fp32[d] * inv);
     } else {
-      std::memset(out_ptrs[r], 0, head_dim * sizeof(at::BFloat16));
+      std::memset(out_ptrs[r], 0, head_dim * sizeof(scalar_t));
     }
   }
 }
 
-// Single-row multi-token decode: processes one query row at position q_pos
-// attending to kv_len KV positions with causal + sliding window masking.
-void multi_token_decode_one_row(
-    const KernelCtx& ctx,
-    const at::BFloat16* q_row,
+template <typename scalar_t>
+void SlabDecode<scalar_t>::multi_token_decode_one_row(
+    const KernelCtx<scalar_t>& ctx,
+    const scalar_t* q_row,
     const std::vector<int64_t>& block_indices,
     int64_t kv_len,
     int64_t q_pos,
     int64_t kv_h,
     float sink_bias,
-    at::BFloat16* out_ptr) {
+    scalar_t* out_ptr) {
   const int64_t n_blks = (kv_len + ctx.blk_size - 1) / ctx.blk_size;
 
   float output_fp32[512];
@@ -481,14 +472,12 @@ void multi_token_decode_one_row(
     if (vis_start > kv_start)
       t_start = vis_start - kv_start;
 
-    const at::BFloat16* k_base =
-        ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
-    const at::BFloat16* v_base = k_base + ctx.pvo;
+    const scalar_t* k_base = ctx.pool_ptr + kv_h * ctx.ph + pool_blk * ctx.pb;
+    const scalar_t* v_base = k_base + ctx.pvo;
 
     if (bi + 1 < n_blks) {
       const int64_t next_blk = block_indices[bi + 1];
-      const at::BFloat16* next_k =
-          ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
+      const scalar_t* next_k = ctx.pool_ptr + kv_h * ctx.ph + next_blk * ctx.pb;
       _mm_prefetch(reinterpret_cast<const char*>(next_k), _MM_HINT_T0);
       _mm_prefetch(
           reinterpret_cast<const char*>(next_k + ctx.pvo), _MM_HINT_T0);
@@ -497,7 +486,7 @@ void multi_token_decode_one_row(
     float block_max = -std::numeric_limits<float>::infinity();
     for (int64_t t = t_start; t < valid; ++t) {
       float s =
-          dpbf16::dot_product(q_row, k_base + t * ctx.head_dim, ctx.head_dim) *
+          attn::dot_product(q_row, k_base + t * ctx.head_dim, ctx.head_dim) *
           ctx.scale_f;
       block_scores[t] = s;
       block_max = std::max(block_max, s);
@@ -523,7 +512,7 @@ void multi_token_decode_one_row(
 
     {
       const int64_t n_valid = valid - t_start;
-      const at::BFloat16* vb = v_base + t_start * ctx.head_dim;
+      const scalar_t* vb = v_base + t_start * ctx.head_dim;
       const float* sc = block_scores + t_start;
       float exp_weights[256];
       int64_t et = 0;
@@ -545,7 +534,7 @@ void multi_token_decode_one_row(
         local_sum += exp_weights[et];
       }
       sum_exp += local_sum;
-      dpbf16::accumulate_weighted_regblock(
+      attn::accumulate_weighted_regblock(
           output_fp32, vb, exp_weights, n_valid, ctx.head_dim);
     }
     max_score = new_max;
@@ -556,15 +545,16 @@ void multi_token_decode_one_row(
     int64_t d = 0;
     for (; d + 16 <= ctx.head_dim; d += 16) {
       __m512 v = _mm512_mul_ps(_mm512_loadu_ps(output_fp32 + d), vinv);
-      _mm256_storeu_si256(
-          reinterpret_cast<__m256i*>(out_ptr + d),
-          reinterpret_cast<__m256i>(_mm512_cvtneps_pbh(v)));
+      attn::store16_from_fp32(out_ptr + d, v);
     }
     const float inv = 1.0f / sum_exp;
     for (; d < ctx.head_dim; ++d)
-      out_ptr[d] = at::BFloat16(output_fp32[d] * inv);
+      out_ptr[d] = attn::to_scalar<scalar_t>(output_fp32[d] * inv);
   }
 }
+
+template struct SlabDecode<at::BFloat16>;
+template struct SlabDecode<at::Half>;
 
 } // namespace impl
 } // namespace kernels

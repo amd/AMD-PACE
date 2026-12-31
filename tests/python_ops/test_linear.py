@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -38,7 +38,13 @@ class TestLinear(TestCase):
         linear.backend.preprocess(linear)
         output = linear(random_input)
         self.assertEqual(output.shape, (5, 64))
-        self.assertEqual(output, ref_out)
+        # The fp16 CUSTOM linear uses pace's native AVX512_FP16 kernel (vfmaddph
+        # with split fp16->f32 accumulation): bf16-level accuracy by design,
+        # unlike oneDNN's fp32-accumulate. Compare at bf16-level tolerance.
+        if backend[1].to_torch_dtype() == torch.float16:
+            self.assertEqual(output, ref_out, atol=2e-1, rtol=5e-2)
+        else:
+            self.assertEqual(output, ref_out)
 
     @given(
         st.sampled_from(backend_registry.get_available_backends(OperatorType.LINEAR))
@@ -111,7 +117,11 @@ class TestLinear(TestCase):
         ref_out = F.linear(random_input, expected_w, expected_b)
         fused.backend.preprocess(fused)
         output = fused(random_input)
-        self.assertEqual(output, ref_out)
+        # Native AVX512_FP16 kernel is bf16-accurate by design (see test_linear).
+        if dtype == torch.float16:
+            self.assertEqual(output, ref_out, atol=2e-1, rtol=5e-2)
+        else:
+            self.assertEqual(output, ref_out)
 
     @given(
         st.sampled_from(backend_registry.get_available_backends(OperatorType.LINEAR))

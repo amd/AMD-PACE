@@ -1,0 +1,42 @@
+{
+    "frameworks": [
+        "pace"
+    ],
+    "model_args": {
+        "model_name": "facebook/opt-125m",
+        "dtype": "bf16",
+        "llm_operators": {
+            "Norm": "AVX512",
+            "QKVProjection": "TPP",
+            "Attention": "SLAB",
+            "OutProjection": "TPP",
+            "MLP": "TPP",
+            "LMHead": "TPP"
+        },
+        "spec_config": null
+    },
+    "use_real_data": false,
+    "generation_args": {
+        "input_tokens": 128,
+        "output_tokens": 128,
+        "batch_size": 2,
+        "kv_cache_type": "SLAB_POOL",
+        "do_sample": false,
+        "manual_seed": 0
+    },
+    "warmup_runs": 1,
+    "num_runs": 3,
+    "verbose": true,
+    "output_dir": "./benchmark_results",
+    "token_metrics": {
+        "time_to_first_token": false,
+        "time_per_tokens": false
+    },
+    "system_metrics": false,
+    "multi_instance": {
+        "total_cores": 96,
+        "num_instances": 2,
+        "numa_corebind": null,
+        "numa_membind": null
+    }
+}

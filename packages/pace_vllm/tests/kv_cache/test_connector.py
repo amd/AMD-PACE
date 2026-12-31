@@ -51,14 +51,14 @@ def _request(
     *,
     computed_tokens: int = 0,
     num_tokens: int = 64,
-    skip_reading_prefix_cache: bool = False,
+    skip_reading_external_kv: bool = False,
 ):
     return SimpleNamespace(
         request_id=request_id,
         block_hashes=block_hashes,
         num_computed_tokens=computed_tokens,
         num_tokens=num_tokens,
-        skip_reading_prefix_cache=skip_reading_prefix_cache,
+        skip_reading_external_kv=skip_reading_external_kv,
         status=RequestStatus.RUNNING,
     )
 
@@ -116,6 +116,9 @@ class _FakeCache:
 
 
 class TestPaceSlabConnectorLookup(unittest.TestCase):
+    def test_cache_does_not_require_kv_delivery(self) -> None:
+        self.assertFalse(_connector().requires_kv_delivery)
+
     def test_connector_preserves_native_hybrid_cache_management(self) -> None:
         self.assertIsInstance(_connector(), SupportsHMA)
 
@@ -156,13 +159,13 @@ class TestPaceSlabConnectorLookup(unittest.TestCase):
             (16, False),
         )
 
-    def test_skip_reading_prefix_cache_returns_miss(self) -> None:
+    def test_skip_reading_external_kv_returns_miss(self) -> None:
         connector = _connector()
         connector._hash_map = {b"h0": 10}
         request = _request(
             "request",
             [b"h0"],
-            skip_reading_prefix_cache=True,
+            skip_reading_external_kv=True,
         )
 
         self.assertEqual(
@@ -527,8 +530,8 @@ class TestPaceSlabConnectorWorkers(unittest.TestCase):
         worker_b = _connector(KVConnectorRole.WORKER, world_size=2)
         cache_a = _FakeCache({"producer": [3], "consumer": []}, free_blocks=7)
         cache_b = _FakeCache({"producer": [9], "consumer": []}, free_blocks=5)
-        worker_a.register_kv_cache(cache_a)
-        worker_b.register_kv_cache(cache_b)
+        worker_a.register_pace_kv_cache(cache_a)
+        worker_b.register_pace_kv_cache(cache_b)
 
         worker_a.apply_worker_retains(retain)
         worker_b.apply_worker_retains(retain)
@@ -550,7 +553,7 @@ class TestPaceSlabConnectorWorkers(unittest.TestCase):
     def test_reset_releases_every_worker_local_mapping(self) -> None:
         worker = _connector(KVConnectorRole.WORKER)
         cache = _FakeCache({"request": [3, 4]}, free_blocks=5)
-        worker.register_kv_cache(cache)
+        worker.register_pace_kv_cache(cache)
         worker._worker_cache_blocks = {10: 3, 11: 4}
 
         worker.apply_worker_releases(PaceSlabMetadata(reset_worker_cache=True))
@@ -561,7 +564,7 @@ class TestPaceSlabConnectorWorkers(unittest.TestCase):
     def test_missing_sequence_is_reported_as_retain_failure(self) -> None:
         worker = _connector(KVConnectorRole.WORKER)
         cache = _FakeCache({}, free_blocks=5)
-        worker.register_kv_cache(cache)
+        worker.register_pace_kv_cache(cache)
 
         worker.apply_worker_retains(
             PaceSlabMetadata(retain_plans={"missing": [(0, 10)]})
@@ -574,7 +577,7 @@ class TestPaceSlabConnectorWorkers(unittest.TestCase):
     def test_negative_retain_position_is_reported_as_failure(self) -> None:
         worker = _connector(KVConnectorRole.WORKER)
         cache = _FakeCache({"request": [3]}, free_blocks=5)
-        worker.register_kv_cache(cache)
+        worker.register_pace_kv_cache(cache)
 
         worker.apply_worker_retains(
             PaceSlabMetadata(retain_plans={"request": [(-1, 10)]})
@@ -587,7 +590,7 @@ class TestPaceSlabConnectorWorkers(unittest.TestCase):
     def test_assignment_requires_existing_local_mapping(self) -> None:
         worker = _connector(KVConnectorRole.WORKER)
         cache = _FakeCache({"consumer": []}, free_blocks=5)
-        worker.register_kv_cache(cache)
+        worker.register_pace_kv_cache(cache)
 
         with self.assertRaisesRegex(RuntimeError, "missing logical cache ID"):
             worker.apply_worker_assignments(

@@ -6,14 +6,23 @@
 
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from huggingface_hub.errors import (
+    HfHubHTTPError,
+    LocalEntryNotFoundError,
+    RemoteEntryNotFoundError,
+)
 from huggingface_hub.utils import filter_repo_objects
 from torch.testing._internal.common_utils import TestCase
 from transformers import LlamaConfig
 
 from pace.llm.models import hf_utils
-from pace.llm.models.hf_utils import download_or_cached_weights, resolve_model_path
+from pace.llm.models.hf_utils import (
+    download_or_cached_weights,
+    load_tokenizer,
+    resolve_model_path,
+)
 
 
 class TestHubDownload(TestCase):
@@ -69,3 +78,72 @@ class TestHubDownload(TestCase):
             ignore_patterns=self.snapshot_download.call_args.kwargs["ignore_patterns"],
         )
         self.assertEqual(list(kept), files[:4])
+
+
+class TestLoadTokenizer(TestCase):
+    """transformers' Mistral regex fix is asked for only where there is a tokenizer.json for it to repair."""
+
+    def setUp(self):
+        self.from_pretrained = patch.object(
+            hf_utils.AutoTokenizer, "from_pretrained"
+        ).start()
+        self.addCleanup(patch.stopall)
+
+    def _directory(self, *files):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for name in files:
+            Path(directory.name, name).write_text("{}")
+        return directory.name
+
+    def test_a_tokenizer_json_is_loaded_with_the_regex_fix(self):
+        path = self._directory("tokenizer.json", "tokenizer_config.json")
+        load_tokenizer(path)
+        self.from_pretrained.assert_called_once_with(path, fix_mistral_regex=True)
+
+    def test_a_checkpoint_with_only_tekken_json_is_loaded_as_transformers_chooses(self):
+        path = self._directory("tekken.json")
+        load_tokenizer(path)
+        self.from_pretrained.assert_called_once_with(path)
+
+    def test_a_hub_id_asks_the_hub_client_for_its_tokenizer_json(self):
+        mistral = "mistralai/Mistral-Small-3.1-24B-Instruct-2503"
+        with patch.object(
+            hf_utils, "hf_hub_download", return_value="/cache/tokenizer.json"
+        ) as download:
+            load_tokenizer(mistral)
+        download.assert_called_once_with(mistral, "tokenizer.json")
+        self.from_pretrained.assert_called_with(mistral, fix_mistral_regex=True)
+
+        voxtral = "mistralai/Voxtral-Mini-3B-2507"
+        for missing in (
+            RemoteEntryNotFoundError("404", response=Mock(status_code=404, headers={})),
+            LocalEntryNotFoundError("not cached, and the Hub cannot be reached"),
+        ):
+            with self.subTest(error=type(missing).__name__):
+                with patch.object(hf_utils, "hf_hub_download", side_effect=missing):
+                    load_tokenizer(voxtral)
+                self.from_pretrained.assert_called_with(voxtral)
+
+    def test_a_cached_tokenizer_json_is_found_when_the_hub_fails(self):
+        repo, commit = "pace-tests/cached-tokenizer", "0" * 40
+        cache = self._directory()
+        folder = Path(cache, "models--pace-tests--cached-tokenizer")
+        (folder / "refs").mkdir(parents=True)
+        (folder / "refs" / "main").write_text(commit)
+        (folder / "snapshots" / commit).mkdir(parents=True)
+        (folder / "snapshots" / commit / "tokenizer.json").write_text("{}")
+        unavailable = HfHubHTTPError(
+            "503 Server Error", response=Mock(status_code=503, headers={})
+        )
+        with (
+            patch.multiple(
+                hf_utils.constants, HF_HUB_CACHE=cache, HF_HUB_OFFLINE=False
+            ),
+            patch(
+                "huggingface_hub.file_download.get_hf_file_metadata",
+                side_effect=unavailable,
+            ),
+        ):
+            load_tokenizer(repo)
+        self.from_pretrained.assert_called_once_with(repo, fix_mistral_regex=True)

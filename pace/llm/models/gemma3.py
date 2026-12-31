@@ -37,6 +37,7 @@ from pace.llm.ops import (
     MergedMLP,
 )
 from pace.ops import Gemma3RMSNorm, FusedGemma3RMSNormResidual
+from pace.ops.enum import DataType
 from pace.llm.attention import Attention
 from pace.utils.logging import PACE_LLM_WARNING
 
@@ -183,9 +184,17 @@ class Gemma3DecoderLayer(nn.Module):
         # RMS normalization epsilon
         rms_norm_eps = getattr(config, "rms_norm_eps", 1e-6)
 
+        # The residual stream passes the fp16 max (65504), so its ops run in FP32.
+        stream_dtype = (
+            DataType.FLOAT32 if torch.get_default_dtype() == torch.float16 else None
+        )
+
         # Pre-attention fused add+norm (Gemma3 RMSNorm uses (1 + weight) scaling)
         self.input_layernorm = FusedGemma3RMSNormResidual(
-            config.hidden_size, eps=rms_norm_eps, backend_impl=opconfig.norm
+            config.hidden_size,
+            eps=rms_norm_eps,
+            dtype=stream_dtype,
+            backend_impl=opconfig.norm,
         )
 
         # Self attention
@@ -198,7 +207,10 @@ class Gemma3DecoderLayer(nn.Module):
 
         # Pre-feedforward fused add+norm (Gemma 3 specific)
         self.pre_feedforward_layernorm = FusedGemma3RMSNormResidual(
-            config.hidden_size, eps=rms_norm_eps, backend_impl=opconfig.norm
+            config.hidden_size,
+            eps=rms_norm_eps,
+            dtype=stream_dtype,
+            backend_impl=opconfig.norm,
         )
 
         # Post-feedforward norm (plain, applied before residual add)
@@ -226,16 +238,17 @@ class Gemma3DecoderLayer(nn.Module):
         positions: torch.LongTensor,
         **kwargs,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        dtype = hidden_states.dtype
         hidden_states, residual = self.input_layernorm(hidden_states, residual)
         hidden_states = self.self_attn(
-            hidden_states, position_embeddings, kv_cache, positions, **kwargs
+            hidden_states.to(dtype), position_embeddings, kv_cache, positions, **kwargs
         )
         hidden_states = self.post_attention_layernorm(hidden_states)
 
         hidden_states, residual = self.pre_feedforward_layernorm(
             hidden_states, residual
         )
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = self.mlp(hidden_states.to(dtype))
         hidden_states = self.post_feedforward_layernorm(hidden_states)
 
         return hidden_states, residual
@@ -269,7 +282,12 @@ class Gemma3Model(nn.Module):
         # Final layer norm (Gemma3 RMSNorm uses (1 + weight) scaling)
         rms_norm_eps = getattr(config, "rms_norm_eps", 1e-6)
         self.norm = Gemma3RMSNorm(
-            config.hidden_size, eps=rms_norm_eps, backend_impl=opconfig.norm
+            config.hidden_size,
+            eps=rms_norm_eps,
+            dtype=(
+                DataType.FLOAT32 if torch.get_default_dtype() == torch.float16 else None
+            ),
+            backend_impl=opconfig.norm,
         )
 
         head_dim = getattr(
@@ -319,7 +337,7 @@ class Gemma3Model(nn.Module):
                     f"batch size ({input_shape[0]})"
                 )
 
-        residual = torch.zeros_like(hidden_states)
+        residual = torch.zeros_like(hidden_states, dtype=self.norm.weight.dtype)
 
         for idx, decoder_layer in enumerate(self.layers):
             position_embeddings = (
@@ -350,8 +368,7 @@ class Gemma3Model(nn.Module):
                     **kwargs,
                 )
 
-        hidden_states = self.norm(hidden_states + residual)
-        return hidden_states
+        return self.norm(hidden_states + residual).to(hidden_states.dtype)
 
 
 class Gemma3Base(BaseModelForCausalLM):

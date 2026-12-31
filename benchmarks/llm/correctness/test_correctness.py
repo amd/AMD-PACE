@@ -52,7 +52,11 @@ EXAMPLE_PROMPTS = [
     "The theory of relativity states that",
 ]
 
-SUPPORTED_DTYPES = {"bf16": torch.bfloat16, "fp32": torch.float32}
+SUPPORTED_DTYPES = {
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+    "fp32": torch.float32,
+}
 
 
 def verify_and_convert_operators(operators: dict) -> dict:
@@ -68,18 +72,18 @@ def verify_and_convert_operators(operators: dict) -> dict:
         op_key = LLMOperatorType(key_lower)
         if op_key == LLMOperatorType.Attention:
             PACE_LLM_ASSERT(
-                value_lower in [b.value for b in AttentionBackendType],
+                value_lower.upper() in AttentionBackendType.__members__,
                 f"Unsupported attention backend: {value}. "
-                f"Valid: {[b.value for b in AttentionBackendType]}",
+                f"Valid: {list(AttentionBackendType.__members__)}",
             )
-            verified[op_key] = AttentionBackendType(value_lower)
+            verified[op_key] = AttentionBackendType[value_lower.upper()]
         else:
             PACE_LLM_ASSERT(
-                value_lower in [b.value for b in LLMBackendType],
+                value_lower.upper() in LLMBackendType.__members__,
                 f"Unsupported backend type: {value}. "
-                f"Valid: {[b.value for b in LLMBackendType]}",
+                f"Valid: {list(LLMBackendType.__members__)}",
             )
-            verified[op_key] = LLMBackendType(value_lower)
+            verified[op_key] = LLMBackendType[value_lower.upper()]
     return verified
 
 

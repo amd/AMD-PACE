@@ -6,7 +6,7 @@
 
 """Core scheduling logic for managing inference request queues and workers.
 
-Engine HTTP communication lives in engine_client.py; per-request and
+Engine HTTP communication lives in decode_client.py; per-request and
 session-wide statistics live in metrics.py.  This module owns:
   - request queue management and round-robin engine assignment
   - worker lifecycle (start / stop / processing loops)
@@ -20,7 +20,7 @@ from typing import Dict, List, Optional, Set
 
 import aiohttp
 
-from pace.server.router.engine_client import (
+from pace.server.router.decode_client import (
     clear_concluded_request,
     decode_step,
     iterative_generate_tokens,
@@ -31,6 +31,7 @@ from pace.server.router.metrics import SchedulerMetrics
 from pace.server.router.utils import (
     Request,
     RequestStatus,
+    engine_session,
     requests_running_gauge,
     requests_waiting_gauge,
 )
@@ -47,8 +48,9 @@ class Scheduler(ABC):
     ):
         if isinstance(engine_url, list):
             self.engine_urls = engine_url
-            self.engine_url = engine_url[0]
             self.num_engines = len(engine_url)
+            # Empty list is valid for encoder-only deployments (no decode workers).
+            self.engine_url = engine_url[0] if engine_url else ""
             self.current_engine_index = 0
             PACE_INFO(f"Scheduler initialized with {self.num_engines} engine instances")
         else:
@@ -63,7 +65,9 @@ class Scheduler(ABC):
         self.request_queues: List[asyncio.Queue[Request]] = [
             asyncio.Queue() for _ in range(self.num_engines)
         ]
-        self.request_queue: asyncio.Queue[Request] = self.request_queues[0]
+        self.request_queue: asyncio.Queue[Request] = (
+            self.request_queues[0] if self.request_queues else asyncio.Queue()
+        )
         self.active_requests: Dict[str, Request] = {}
         self.is_running = False
         self.processing_tasks: List[asyncio.Task] = []
@@ -179,6 +183,8 @@ class Scheduler(ABC):
 
     def get_next_engine_url(self) -> str:
         """Round-robin engine selection."""
+        if self.num_engines == 0:
+            raise RuntimeError("No decode engine instances configured")
         if self.num_engines == 1:
             return self.engine_urls[0]
         selected_index = self.current_engine_index
@@ -235,7 +241,7 @@ class IterativeScheduler(Scheduler):
         PACE_INFO(f"Worker {worker_id} stopped")
 
     async def _process_request(self, req: Request):
-        """Process a single request using the engine_client token generator."""
+        """Process a single request using the decode_client token generator."""
         req.status = RequestStatus.PROCESSING
         req.req_stats["end_wait_time"] = time.time()
         worker_id = getattr(req, "assigned_engine_index", 0)
@@ -406,7 +412,9 @@ class PrefillFirstScheduler(Scheduler):
         PACE_INFO(f"Decode loop {worker_id} started (engine: {assigned_engine_url})")
 
         try:
-            async with aiohttp.ClientSession(timeout=_make_timeout()) as session:
+            async with engine_session(
+                assigned_engine_url, timeout=_make_timeout()
+            ) as session:
                 while self.decode_queues[worker_id]:
                     if self._stop_events[worker_id].is_set():
                         PACE_INFO(
@@ -438,7 +446,7 @@ class PrefillFirstScheduler(Scheduler):
         except Exception as e:
             PACE_WARNING(f"Error in worker {worker_id} decode loop: {e}")
             try:
-                async with aiohttp.ClientSession() as err_session:
+                async with engine_session(assigned_engine_url) as err_session:
                     for req_id in list(self.decode_queues[worker_id]):
                         req = self.decode_queues[worker_id][req_id]
                         await self._finalize_decode_request(

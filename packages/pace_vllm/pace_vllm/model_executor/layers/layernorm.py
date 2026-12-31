@@ -4,17 +4,24 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
-"""Pace RMSNorm / GemmaRMSNorm OOTs for vLLM (JIT backend).
+"""Pace RMSNorm / GemmaRMSNorm OOTs + LayerNorm acceleration for vLLM.
 
-Routes CPU forwards through `torch.ops.pace.rmsnorm` (no residual) and
-`torch.ops.pace.fused_add_rmsnorm` (residual path). PACE's
-`fused_add_rmsnorm` returns `(normed, x + residual)` in the same order
-vLLM's `(x_normed, residual)` contract expects, so the adapter is a
-direct pass-through.
+RMSNorm / GemmaRMSNorm route CPU forwards through `torch.ops.pace.rmsnorm`
+(no residual) and `torch.ops.pace.fused_add_rmsnorm` (residual path).
+PACE's `fused_add_rmsnorm` returns `(normed, x + residual)` in the same
+order vLLM's `(x_normed, residual)` contract expects, so the adapter is a
+direct pass-through. GemmaRMSNorm scales by `(1 + w)` rather than `w`;
+PACE's kernel multiplies by the raw weight, so we pre-compute `w + 1.0`
+once on first use and cache it on the layer.
 
-GemmaRMSNorm scales by `(1 + w)` rather than `w`; PACE's kernel
-multiplies by the raw weight, so we pre-compute `w + 1.0` once on
-first use and cache it on the layer.
+Encoder models (BERT/bge, ModernBERT/mmBERT) use plain `torch.nn.LayerNorm`
+(not a vLLM `CustomOp`), so `register_oot` cannot hook them. `PaceLayerNorm`
+is a drop-in `nn.LayerNorm` subclass that routes eligible bf16 forwards
+through `torch.ops.pace.layernorm`; `replace_layernorms` swaps
+eligible modules in a loaded model in-place. This is opt-in via
+`PACE_VLLM_ACCELERATE_LAYERNORM` (default off) because the pace kernel
+normalizes in bf16 whereas `F.layer_norm` upcasts to fp32, a small
+numeric trade-off.
 """
 
 from __future__ import annotations
@@ -24,6 +31,8 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 
 logger = init_logger("pace_vllm.model_executor.layers.layernorm")
+
+_PACE_LAYERNORM_ENV = "PACE_VLLM_ACCELERATE_LAYERNORM"
 
 
 @RMSNorm.register_oot
@@ -101,4 +110,94 @@ class PaceGemmaRMSNorm(GemmaRMSNorm):
         return normed, x_plus_res
 
 
-__all__ = ["PaceRMSNorm", "PaceGemmaRMSNorm"]
+class PaceLayerNorm(torch.nn.LayerNorm):
+    """`nn.LayerNorm` drop-in that routes eligible bf16 forwards through
+    `torch.ops.pace.layernorm`.
+
+    Eligibility (checked per forward, falling back to `super().forward`
+    otherwise): input is bf16, elementwise-affine with a weight, and a 1-D
+    `normalized_shape`. The pace op always takes a bias (see
+    `csrc/ops/norm.cpp`); a bias-less LayerNorm (`bias=False`) is served with a
+    cached zero bias. bf16 weight/bias are cached so the per-call cast is paid
+    once.
+
+    Created only by `replace_layernorms` via `__class__` reassignment
+    on existing modules, so it adds no new persistent state.
+    """
+
+    def _pace_bf16(self, name: str, src: torch.Tensor) -> torch.Tensor:
+        cache_attr = f"_pace_{name}_bf16"
+        ptr_attr = f"_pace_{name}_src_ptr"
+        version_attr = f"_pace_{name}_src_version"
+        cached = getattr(self, cache_attr, None)
+        # Key off the source, not the converted buffer. ``.to(bf16)`` copies
+        # when ``src`` is fp32 (or non-contiguous), so the copy's data_ptr
+        # never matches the source and the cache missed on every forward.
+        src_ptr = src.data_ptr()
+        src_version = src._version
+        if (
+            cached is not None
+            and cached.shape == src.shape
+            and getattr(self, ptr_attr, None) == src_ptr
+            and getattr(self, version_attr, None) == src_version
+        ):
+            return cached
+        converted = src.detach().to(torch.bfloat16).contiguous()
+        setattr(self, cache_attr, converted)
+        setattr(self, ptr_attr, src_ptr)
+        setattr(self, version_attr, src_version)
+        return converted
+
+    def _pace_zero_bias(self, like: torch.Tensor) -> torch.Tensor:
+        cached = getattr(self, "_pace_zero_bias_cache", None)
+        if cached is not None and cached.shape == like.shape:
+            return cached
+        zero = torch.zeros_like(like)
+        self._pace_zero_bias_cache = zero
+        return zero
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:  # type: ignore[override]
+        eligible = getattr(self, "_pace_eligible", None)
+        if eligible is None:
+            eligible = (
+                self.elementwise_affine
+                and self.weight is not None
+                and len(self.normalized_shape) == 1
+            )
+            self._pace_eligible = eligible
+
+        if not eligible or x.dtype != torch.bfloat16:
+            return super().forward(x)
+
+        w = self._pace_bf16("weight", self.weight)
+        # The pace op always takes a bias; a bias-less LayerNorm uses a zero.
+        b = (
+            self._pace_bf16("bias", self.bias)
+            if self.bias is not None
+            else self._pace_zero_bias(w)
+        )
+        return torch.ops.pace.layernorm(x, w, b, self.eps)
+
+
+def replace_layernorms(model: torch.nn.Module) -> int:
+    """Swap every plain `torch.nn.LayerNorm` in `model` for `PaceLayerNorm`.
+
+    Pure action: the caller decides *whether* to accelerate (see
+    `PACE_VLLM_ACCELERATE_LAYERNORM`). Only exact `torch.nn.LayerNorm`
+    instances are swapped (subclasses we do not own are left untouched). The
+    swap reassigns `__class__` in place, preserving the weight/bias parameters
+    and adding no new persistent state. Returns the number of modules swapped.
+    """
+    swapped = 0
+    for module in model.modules():
+        if type(module) is torch.nn.LayerNorm:
+            module.__class__ = PaceLayerNorm
+            swapped += 1
+
+    if swapped:
+        logger.info(
+            "pace-vllm: accelerated %d torch.nn.LayerNorm module(s) with "
+            "PaceLayerNorm (torch.ops.pace.layernorm).",
+            swapped,
+        )
+    return swapped

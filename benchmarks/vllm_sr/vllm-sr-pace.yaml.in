@@ -1,0 +1,276 @@
+# vLLM-SR routing config that sends the model-based signal tiers to PACE.
+# Rendered by start_pace_signals.sh (fills the model names, ports and @MODELS_DIR@).
+#
+#   signal tier          vLLM-SR backend                    served by
+#   domain               http_classify                      intent classifier
+#   jailbreak            http_classify                      jailbreak detector
+#   pii                  http_classify                      PII token classifier (token spans)
+#   embedding/complexity/reask
+#                        OpenAI-compatible /v1/embeddings    embedding model
+#
+# The classifier signals point straight at each model server (8610-8612), which
+# serves vLLM-SR's http_classify contract on /classify: server mode via
+# pace-server's own /classify route, plugin mode via the pace_vllm_sr plugin.
+#
+# The provider below is a placeholder LLM endpoint; point it at your own model server.
+version: v0.3
+listeners:
+- name: http-8844
+  address: 127.0.0.1
+  port: 8844
+  timeout: 300s
+providers:
+  defaults:
+    model: demo-model
+  models:
+  - name: demo-model
+    backend_refs:
+    - name: primary
+      provider: vllm
+      endpoint: 127.0.0.1:8010
+      protocol: http
+      weight: 100
+routing:
+  modelCards:
+  - name: demo-model
+    modality: ar
+  signals:
+    embeddings:
+    - name: technical_support
+      threshold: 0.6
+      aggregation_method: max
+      candidates:
+      - how to configure the system
+      - installation guide
+      - troubleshooting steps
+      - error message explanation
+    - name: account_management
+      threshold: 0.6
+      aggregation_method: any
+      candidates:
+      - password reset
+      - account settings
+      - billing information
+      - subscription management
+    domains:
+    - name: biology
+      description: biology
+      mmlu_categories:
+      - biology
+    - name: business
+      description: business
+      mmlu_categories:
+      - business
+    - name: chemistry
+      description: chemistry
+      mmlu_categories:
+      - chemistry
+    - name: computer science
+      description: computer science
+      mmlu_categories:
+      - computer science
+    - name: economics
+      description: economics
+      mmlu_categories:
+      - economics
+    - name: engineering
+      description: engineering
+      mmlu_categories:
+      - engineering
+    - name: health
+      description: health
+      mmlu_categories:
+      - health
+    - name: history
+      description: history
+      mmlu_categories:
+      - history
+    - name: law
+      description: law
+      mmlu_categories:
+      - law
+    - name: math
+      description: math
+      mmlu_categories:
+      - math
+    - name: other
+      description: other
+      mmlu_categories:
+      - other
+    - name: philosophy
+      description: philosophy
+      mmlu_categories:
+      - philosophy
+    - name: physics
+      description: physics
+      mmlu_categories:
+      - physics
+    - name: psychology
+      description: psychology
+      mmlu_categories:
+      - psychology
+    reasks:
+    - name: likely_dissatisfied
+      description: Repeats the previous user turn.
+      threshold: 0.8
+      lookback_turns: 1
+    complexity:
+    - name: needs_reasoning
+      threshold: 0.1
+      description: Escalate multi-step reasoning prompts.
+      hard:
+        candidates:
+        - solve this step by step
+        - compare multiple tradeoffs
+        - analyze the root cause
+      easy:
+        candidates:
+        - answer briefly
+        - quick summary
+        - simple rewrite
+    jailbreak:
+    - name: prompt_injection
+      threshold: 0.5
+      description: Prompt injection / jailbreak
+    pii:
+    - name: any_pii
+      threshold: 0.5
+      description: Any PII entity
+  decisions:
+  - name: all-signals
+    description: Evaluates every signal
+    priority: 300
+    rules:
+      operator: OR
+      conditions:
+      - type: embedding
+        name: technical_support
+      - type: embedding
+        name: account_management
+      - type: domain
+        name: biology
+      - type: domain
+        name: business
+      - type: domain
+        name: chemistry
+      - type: domain
+        name: computer science
+      - type: domain
+        name: economics
+      - type: domain
+        name: engineering
+      - type: domain
+        name: health
+      - type: domain
+        name: history
+      - type: domain
+        name: law
+      - type: domain
+        name: math
+      - type: domain
+        name: other
+      - type: domain
+        name: philosophy
+      - type: domain
+        name: physics
+      - type: domain
+        name: psychology
+      - type: reask
+        name: likely_dissatisfied
+      - type: complexity
+        name: needs_reasoning:hard
+      - type: complexity
+        name: needs_reasoning:medium
+      - type: complexity
+        name: needs_reasoning:easy
+      - type: jailbreak
+        name: prompt_injection
+      - type: pii
+        name: any_pii
+    modelRefs: &id001
+    - model: demo-model
+      use_reasoning: false
+  - name: default-route
+    description: Catch-all
+    priority: 100
+    rules:
+      operator: AND
+      conditions: []
+    modelRefs: *id001
+global:
+  model_catalog:
+    external:
+    - name: pace-intent
+      model_role: classification
+      llm_endpoint:
+        address: 127.0.0.1
+        port: @INTENT_PORT@
+        protocol: http
+    - name: pace-guard
+      model_role: guardrail
+      llm_endpoint:
+        address: 127.0.0.1
+        port: @JAILBREAK_PORT@
+        protocol: http
+    - name: pace-pii
+      model_role: classification
+      llm_endpoint:
+        address: 127.0.0.1
+        port: @PII_PORT@
+        protocol: http
+    embeddings:
+      semantic:
+        mmbert_model_path: @MODELS_DIR@/@EMBED@
+        use_cpu: true
+        embedding_config:
+          backend: openai_compatible
+          model_type: remote
+          preload_embeddings: true
+          target_dimension: 0
+          min_score_threshold: 0.45
+        endpoint:
+          base_url: http://127.0.0.1:@EMBED_PORT@/v1
+          model: @EMBED@
+          timeout_seconds: 60
+    modules:
+      prompt_guard:
+        enabled: true
+        model_id: @MODELS_DIR@/@JAILBREAK@
+        threshold: 0.5
+        use_cpu: true
+        positive_labels:
+        - jailbreak
+        on_error: block
+        jailbreak_mapping_path: @MODELS_DIR@/@JAILBREAK@/label_mapping.json
+        backend:
+          protocol: http_classify
+          contract: label_distribution.v1
+          model: pace-guard
+      classifier:
+        domain:
+          enabled: true
+          model_id: @MODELS_DIR@/@INTENT@
+          threshold: 0.5
+          use_cpu: true
+          fallback_category: other
+          category_mapping_path: @MODELS_DIR@/@INTENT@/category_mapping.json
+          backend:
+            protocol: http_classify
+            contract: label_distribution.v1
+            model: pace-intent
+        pii:
+          enabled: true
+          model_id: @MODELS_DIR@/@PII@
+          threshold: 0.5
+          use_mmbert_32k: false
+          on_error: block
+          pii_mapping_path: @MODELS_DIR@/@PII@/label_mapping.json
+          backend:
+            protocol: http_classify
+            contract: token_spans.v1
+            model: pace-pii
+  services:
+    api:
+      routing_preview:
+        request_timeout_seconds: 120
+        max_concurrency: 128

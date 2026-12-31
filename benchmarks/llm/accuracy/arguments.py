@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -8,9 +8,9 @@ import argparse
 import os
 import json
 
-import torch
 from pace.llm import LLMBackendType, LLMOperatorType
 from pace.llm.attention import AttentionBackendType
+from pace.utils.dtype import TorchDtypeResolver
 from pace.utils.logging import PACE_LLM_ASSERT
 
 from datastructs import ModelArgs, GenerationArgs
@@ -36,16 +36,18 @@ def verify_and_convert_operators(operators: dict) -> dict:
         op_key = LLMOperatorType(key)
         if op_key == LLMOperatorType.Attention:
             PACE_LLM_ASSERT(
-                value in [b.value for b in AttentionBackendType],
-                f"Unsupported attention backend: {value}, only {list([b.value for b in AttentionBackendType])} are supported.",
+                value.upper() in AttentionBackendType.__members__,
+                f"Unsupported attention backend: {value}, "
+                f"only {list(AttentionBackendType.__members__)} are supported.",
             )
-            verified_operators[op_key] = AttentionBackendType(value)
+            verified_operators[op_key] = AttentionBackendType[value.upper()]
         else:
             PACE_LLM_ASSERT(
-                value in [backend.value for backend in LLMBackendType],
-                f"Unsupported backend type: {value}, only {list([value.value for value in LLMBackendType])} are supported.",
+                value.upper() in LLMBackendType.__members__,
+                f"Unsupported backend type: {value}, "
+                f"only {list(LLMBackendType.__members__)} are supported.",
             )
-            verified_operators[op_key] = LLMBackendType(value)
+            verified_operators[op_key] = LLMBackendType[value.upper()]
     return verified_operators
 
 
@@ -124,10 +126,9 @@ def verify_args(args):
         f"Either verbose or output_dir should be True, but got verbose={config['verbose']} and output_dir={config['output_dir']}",
     )
 
-    if config["model_args"]["dtype"] == "bf16":
-        config["model_args"]["dtype"] = torch.bfloat16
-    else:
-        config["model_args"]["dtype"] = torch.float32
+    config["model_args"]["dtype"] = TorchDtypeResolver.resolve(
+        config["model_args"]["dtype"]
+    )
 
     return config
 
@@ -160,7 +161,7 @@ def get_args() -> argparse.Namespace:
     #         "llm_operators": {
     #             "Norm": "NATIVE",
     #             "QKVProjection": "TPP",
-    #             "Attention" : "JIT",
+    #             "Attention" : "SLAB",
     #             "OutProjection": "TPP",
     #             "MLP": "TPP",
     #             "LMHead": "TPP"

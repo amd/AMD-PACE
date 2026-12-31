@@ -266,8 +266,50 @@ class PacePlatform(CpuPlatform):
         attn_selector_config: "AttentionSelectorConfig",
         num_heads: int | None = None,
     ) -> str:
-        """Return the qualname of `PaceAttentionBackend`. vLLM's selector
-        imports it and uses `get_impl_cls()` / `get_builder_cls()` from there."""
+        """Return the qualname of `PaceAttentionBackend` for causal decode,
+        or fall through to the native CPU backend for encoder attention.
+
+        `PaceAttentionBackend` is a SlabPool-backed causal-decode backend
+        (`supports_attn_type` only accepts `AttentionType.DECODER`).
+        ``ENCODER_ONLY`` / ``ENCODER`` layers are cacheless bidirectional
+        attention. ``ENCODER_DECODER`` is cross-attention and keeps vLLM's
+        native encoder-state cache (``CrossAttentionSpec``), not a slab. Those
+        types use vLLM's native CPU backend; PACE OOTs (TPP linear, embedding,
+        fused MLP) still accelerate the linears underneath.
+
+        ``use_non_causal`` is vLLM's global dflash flag, set on every layer
+        when ``speculative_config.method == "dflash"``. SlabPool is causal-only
+        and PACE does not support dflash, so we reject it explicitly rather than
+        silently serve a different attention.
+        """
+        from vllm.v1.attention.backend import AttentionType
+
+        attn_type = getattr(attn_selector_config, "attn_type", AttentionType.DECODER)
+        use_non_causal = getattr(attn_selector_config, "use_non_causal", False)
+        if use_non_causal:
+            raise NotImplementedError(
+                "pace-vllm: PACE does not support dflash (use_non_causal) "
+                "attention. Disable dflash speculative decoding or unset "
+                "VLLM_PLUGINS to use stock vLLM CPU."
+            )
+        if attn_type != AttentionType.DECODER:
+            native = super().get_attn_backend_cls(
+                selected_backend, attn_selector_config, num_heads
+            )
+            reason = (
+                "cross-attention keeps vLLM's native KV cache"
+                if attn_type == AttentionType.ENCODER_DECODER
+                else "encoder attention"
+            )
+            logger.info(
+                "pace-vllm: attn_type=%s; using native CPU backend %s instead "
+                "of PACE_SLAB (%s).",
+                attn_type,
+                native,
+                reason,
+            )
+            return native
+
         if selected_backend is not None:
             logger.debug(
                 "pace-vllm: ignoring selected_backend=%s; forcing PACE_SLAB.",
@@ -279,15 +321,33 @@ class PacePlatform(CpuPlatform):
     def check_and_update_config(cls, vllm_config: "VllmConfig") -> None:
         if vllm_config.model_config is None:
             return
-        # Pace's slab attention C++ kernel is bf16-only. Catch a non-bf16
-        # model dtype here so the user gets an actionable startup error.
+        # Pace slab attention supports bf16 and fp16 (fp16 needs AVX512_FP16).
         model_dtype = vllm_config.model_config.dtype
-        if model_dtype != torch.bfloat16:
+        if model_dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(
-                f"pace-vllm: requires dtype=torch.bfloat16, got {model_dtype}. "
-                "Pass `dtype='bfloat16'` to vLLM "
-                "(LLM/AsyncLLMEngine `dtype=` argument or `--dtype bfloat16` "
-                "on the CLI), or unset VLLM_PLUGINS to use stock vLLM CPU."
+                f"pace-vllm: requires dtype=torch.bfloat16 or torch.float16, "
+                f"got {model_dtype}. Pass `dtype='bfloat16'` or `dtype='float16'` "
+                "to vLLM (LLM/AsyncLLMEngine `dtype=` / `--dtype`), or unset "
+                "VLLM_PLUGINS to use stock vLLM CPU."
+            )
+        if model_dtype == torch.float16 and not bool(
+            torch.ops.pace.cpu_has_avx512fp16()
+        ):
+            raise ValueError(
+                "pace-vllm: dtype=torch.float16 requires AVX512_FP16 on this "
+                "CPU. Use dtype='bfloat16' or unset VLLM_PLUGINS."
+            )
+
+        cache_config = vllm_config.cache_config
+        from vllm.utils.torch_utils import get_kv_cache_torch_dtype
+
+        resolved_kv = get_kv_cache_torch_dtype(
+            getattr(cache_config, "cache_dtype", "auto"), model_dtype
+        )
+        if resolved_kv != model_dtype:
+            raise ValueError(
+                f"pace-vllm: kv cache dtype {resolved_kv} must match model "
+                f"dtype {model_dtype} (use cache_dtype='auto')."
             )
 
         # vLLM 0.20+ CpuPlatform rewrites distributed_executor_backend
@@ -312,8 +372,6 @@ class PacePlatform(CpuPlatform):
 
         prev = parallel_config.worker_cls
         parallel_config.worker_cls = _PACE_WORKER_CLS
-
-        cache_config = vllm_config.cache_config
 
         auto_enabled = _enable_pace_custom_ops(vllm_config)
 

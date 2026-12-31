@@ -13,8 +13,38 @@ import sys
 import psutil
 
 from pace.utils.logging import PACE_INFO, PACE_WARNING, PACE_ASSERT
-from pace.server.utils import wait_for_server_ready
+from pace.server.utils import (
+    engine_uds_path,
+    wait_for_server_ready,
+)
 from pace.server.monitoring.prometheus_runner import start_prometheus
+from pace.server.engine.utils import _is_encoder_arch
+
+
+def build_engine_env(base_env, omp_threads, omp_wait_policy):
+    """Build the environment for an engine instance subprocess.
+
+    Sets OpenMP thread count and wait policy. Under the ``passive`` policy we
+    also set ``KMP_BLOCKTIME=0`` so the Intel/LLVM runtime releases idle worker
+    threads instead of keeping them busy-waiting; libgomp already does this from
+    ``OMP_WAIT_POLICY=passive``.
+
+    Args:
+        base_env: Mapping to copy as the base environment (e.g. ``os.environ``).
+        omp_threads: Value for ``OMP_NUM_THREADS``.
+        omp_wait_policy: ``"active"`` (low latency, busy-wait) or ``"passive"``
+            (release cores when idle).
+
+    Returns:
+        A new ``dict`` environment for the subprocess.
+    """
+    env = dict(base_env)
+    # Launcher-owned (tied to core partitioning): overrides any inherited value.
+    env["OMP_NUM_THREADS"] = str(omp_threads)
+    env["OMP_WAIT_POLICY"] = omp_wait_policy
+    if omp_wait_policy == "passive":
+        env.setdefault("KMP_BLOCKTIME", "0")  # Intel/LLVM libiomp
+    return env
 
 
 def main():
@@ -29,13 +59,25 @@ def main():
         "--server_port", type=int, default=8000, help="Port to bind the server"
     )
     parser.add_argument(
+        "--server_uds",
+        type=str,
+        default=None,
+        help="Base path for per-engine Unix domain sockets (XOR: when set, "
+        "engines listen on UDS only, no TCP). Engine instance i listens on "
+        "'<path>.i'. The router reaches engines over these sockets.",
+    )
+    parser.add_argument(
         "--server_model",
         type=str,
         default="facebook/opt-6.7b",
         help="Model name to load",
     )
     parser.add_argument(
-        "--dtype", type=str, default="bfloat16", help="Data type for the model"
+        "--dtype",
+        type=str,
+        default="bfloat16",
+        help="Data type for the model: bfloat16, float16, float32 or auto "
+        "(bfloat16, with MXFP4 MoE experts for gpt-oss MXFP4 checkpoints)",
     )
     parser.add_argument(
         "--kv_cache_type",
@@ -54,6 +96,14 @@ def main():
     )
     parser.add_argument(
         "--router_port", type=int, default=8080, help="Port for the router"
+    )
+    parser.add_argument(
+        "--router_uds",
+        type=str,
+        default=None,
+        help="Path to a Unix domain socket for the router to serve on (XOR: "
+        "when set, the router listens on UDS only, no TCP). Same-host "
+        "clients can use this to skip the network stack.",
     )
     parser.add_argument(
         "--scheduler_metrics_enabled",
@@ -113,7 +163,12 @@ def main():
         type=str,
         default=None,
         metavar="RANGE",
-        help="Numactl: physcpubind per instance (semicolon-separated, e.g. '0-95;96-191'). Default: auto-partition socket 0 cores.",
+        help=(
+            "Numactl: physcpubind per engine instance (semicolon-separated). "
+            "Instance order is 0..N-1 for --num_engine_instances of "
+            "--server_model. One value broadcasts to all. Default: equal "
+            "auto-split of socket-0 physical cores."
+        ),
     )
     parser.add_argument(
         "--numa_membind",
@@ -123,16 +178,83 @@ def main():
         help="Numactl: membind per instance (semicolon-separated, e.g. '0;0,1'). Default: auto-derived from core range.",
     )
     parser.add_argument(
+        "--enable_auto_tool_choice",
+        action="store_true",
+        help="Let the model choose tools on /v1/chat/completions and /v1/responses",
+    )
+    parser.add_argument(
+        "--tool_call_parser",
+        type=str,
+        default=None,
+        metavar="NAME",
+        help=(
+            "Parser used to extract tool calls from generated text. Defaults to "
+            "the parser registered for the model's architecture."
+        ),
+    )
+
+    parser.add_argument(
         "--num_engine_instances",
         type=int,
         default=1,
-        help="Number of engine instances to launch with core affinity",
+        help=("Number of engine instances of --server_model (encoder or decoder)."),
+    )
+    parser.add_argument(
+        "--encoder_pack",
+        action="store_true",
+        help=(
+            "For encoder --server_model: coalesce concurrent encode requests on "
+            "each replica while a forward is in flight (idle requests still send "
+            "immediately). Complementary to --num_engine_instances; ignored for "
+            "decoder models."
+        ),
+    )
+    parser.add_argument(
+        "--encoder_max_num_seqs",
+        type=int,
+        default=64,
+        help=(
+            "Max sequences (rows) per packed encode forward when --encoder_pack "
+            "is set (default: 64)."
+        ),
+    )
+    parser.add_argument(
+        "--encoder_max_num_tokens",
+        type=int,
+        default=0,
+        help=(
+            "Max total tokens (sum of sequence lengths) per packed encode "
+            "forward when --encoder_pack is set; 0 means no token-sum cap."
+        ),
+    )
+    parser.add_argument(
+        "--omp_wait_policy",
+        type=str,
+        choices=["active", "passive"],
+        default="active",
+        help=(
+            "OpenMP thread wait policy for engine instances. 'active' (default) "
+            "keeps worker threads spinning between forwards for lowest latency, "
+            "but keeps worker threads busy even while idle. 'passive' lets "
+            "idle threads sleep (also sets KMP_BLOCKTIME to 0) so "
+            "the instance releases its cores when no request is in flight -- "
+            "useful for co-located benchmarking, at the cost of a small "
+            "wake-up latency on the first request after idle."
+        ),
     )
     args = parser.parse_args()
 
     PACE_ASSERT(
         shutil.which("numactl") is not None,
         "'numactl' is required but not found on this system.",
+    )
+
+    # Prometheus scrapes the router over TCP (router_host:router_port), which a
+    # UDS-only router does not expose, so the two options are incompatible.
+    PACE_ASSERT(
+        not (args.router_uds is not None and args.enable_prometheus),
+        "--enable_prometheus requires a TCP router; it cannot be used with "
+        "--router_uds (the router then listens on the Unix socket only).",
     )
 
     # physical_package_id gives true socket count (NPS-independent) to derive per-socket cores.
@@ -149,8 +271,8 @@ def main():
         num_sockets = 1
     physical_cores = total_physical // num_sockets
     num_instances = args.num_engine_instances
+    is_encoder = _is_encoder_arch(args.server_model)
 
-    # Calculate cores per instance
     cores_per_instance = physical_cores // num_instances
 
     if cores_per_instance == 0:
@@ -228,31 +350,40 @@ def main():
             "Use --numa_membind to override."
         )
 
-    # Launch engine instances with numactl.
     server_procs = []
     server_configs = []
 
     for instance_id in range(num_instances):
+        instance_port = args.server_port + instance_id
+        instance_uds = engine_uds_path(args.server_uds, instance_id)
         start_core = instance_id * cores_per_instance
         end_core = start_core + cores_per_instance - 1
-        instance_port = args.server_port + instance_id
 
-        physcpubind = phy_overrides[instance_id] or f"{start_core}-{end_core}"
-        membind = mem_overrides[instance_id] or _derive_membind(physcpubind)
+        physcpubind = (
+            phy_overrides[instance_id] if instance_id < len(phy_overrides) else None
+        )
+        physcpubind = physcpubind or f"{start_core}-{end_core}"
+        membind = (
+            mem_overrides[instance_id] if instance_id < len(mem_overrides) else None
+        )
+        membind = membind or _derive_membind(physcpubind)
 
         omp_threads = _count_cores(physcpubind)
 
+        role = "encode" if is_encoder else "decode"
         PACE_INFO(
-            f"Instance {instance_id}: physcpubind={physcpubind}, membind={membind}, "
-            f"OMP_NUM_THREADS={omp_threads}, port {instance_port}"
+            f"Instance {instance_id} ({role}:{args.server_model}): "
+            f"physcpubind={physcpubind}, membind={membind}, "
+            f"OMP_NUM_THREADS={omp_threads}, OMP_WAIT_POLICY={args.omp_wait_policy}, "
+            f"port {instance_port}"
         )
 
         numactl_prefix = [
             "numactl",
             f"--physcpubind={physcpubind}",
             f"--membind={membind}",
+            "--",
         ]
-        numactl_prefix.append("--")
 
         server_cmd = numactl_prefix + [
             sys.executable,
@@ -266,9 +397,11 @@ def main():
             str(args.fastapi_log_level),
         ]
 
-        instance_env = os.environ.copy()
-        instance_env["OMP_NUM_THREADS"] = str(omp_threads)
-        instance_env["OMP_WAIT_POLICY"] = "active"
+        # XOR: when server_uds is set, engines get --uds only (no TCP)
+        if instance_uds is not None:
+            server_cmd.extend(["--uds", instance_uds])
+
+        instance_env = build_engine_env(os.environ, omp_threads, args.omp_wait_policy)
 
         try:
             PACE_INFO(
@@ -277,13 +410,14 @@ def main():
             server_proc = subprocess.Popen(server_cmd, env=instance_env)
             server_procs.append(server_proc)
 
-            server_configs.append(
-                {
-                    "host": args.server_host,
-                    "port": instance_port,
-                    "endpoint": "get_models",
-                }
-            )
+            server_config = {
+                "host": args.server_host,
+                "port": instance_port,
+                "endpoint": "get_models",
+            }
+            if instance_uds is not None:
+                server_config["uds"] = instance_uds
+            server_configs.append(server_config)
 
         except Exception as e:
             PACE_INFO(f"Failed to launch server instance {instance_id}: {e}")
@@ -291,7 +425,6 @@ def main():
                 proc.terminate()
             return
 
-    # Wait for all servers to be ready
     if not wait_for_server_ready(server_configs):
         PACE_INFO("One or more servers failed to start or become ready within timeout")
         for proc in server_procs:
@@ -299,7 +432,6 @@ def main():
         return
     PACE_INFO("All server instances are ready.")
 
-    # Build router command - router will connect to all server instances
     router_cmd = [
         sys.executable,
         "-m",
@@ -333,6 +465,10 @@ def main():
     ]
     if args.kv_cache_type is not None:
         router_cmd.extend(["--kv_cache_type", str(args.kv_cache_type)])
+    if args.router_uds is not None:
+        router_cmd.extend(["--router_uds", str(args.router_uds)])
+    if args.server_uds:
+        router_cmd.extend(["--server_uds", str(args.server_uds)])
     if args.kv_cache_memory_gb is not None:
         router_cmd.extend(["--kv_cache_memory_gb", str(args.kv_cache_memory_gb)])
     if args.serve_type == "continuous_batch":
@@ -346,6 +482,21 @@ def main():
                 str(args.max_prefill_chunk),
             ]
         )
+    if args.encoder_pack:
+        router_cmd.extend(
+            [
+                "--encoder_pack",
+                "--encoder_max_num_seqs",
+                str(args.encoder_max_num_seqs),
+                "--encoder_max_num_tokens",
+                str(args.encoder_max_num_tokens),
+            ]
+        )
+    if args.enable_auto_tool_choice:
+        router_cmd.append("--enable_auto_tool_choice")
+    if args.tool_call_parser is not None:
+        router_cmd.extend(["--tool_call_parser", str(args.tool_call_parser)])
+
     prometheus_proc = None
     prometheus_config_path = None
     prometheus_cleanup_config = False
@@ -354,7 +505,6 @@ def main():
         PACE_INFO(f"Launching ROUTER: {' '.join(router_cmd)}")
         router_proc = subprocess.Popen(router_cmd, env=os.environ)
 
-        # Wait briefly to ensure router starts properly
         router_configs = [
             {
                 "host": args.router_host,
@@ -362,6 +512,8 @@ def main():
                 "endpoint": "v1/health",
             },
         ]
+        if args.router_uds is not None:
+            router_configs[0]["uds"] = args.router_uds
         if not wait_for_server_ready(router_configs):
             PACE_INFO("Router failed to start or become ready within timeout")
             router_proc.terminate()
@@ -381,7 +533,6 @@ def main():
         return
 
     try:
-        # Wait for all processes
         for proc in server_procs:
             proc.wait()
         router_proc.wait()

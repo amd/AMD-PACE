@@ -281,5 +281,58 @@ class TestFromKVCacheConfigKVSharing(unittest.TestCase):
             PaceKVCache.from_kv_cache_config(cfg, tiny_vllm_cfg)
 
 
+class TestFromKVCacheConfigLocalAttention(unittest.TestCase):
+    """Sliding-window groups (Gemma-3) get SlabPools; chunked-local groups
+    are rejected. Only some spec types define `attention_chunk_size`."""
+
+    _BUDGET_BYTES = 2 * 1024**3
+
+    def _build_config(self, local_spec):
+        from vllm.v1.kv_cache_interface import (
+            FullAttentionSpec,
+            KVCacheConfig,
+            KVCacheGroupSpec,
+        )
+
+        groups = [
+            KVCacheGroupSpec(
+                layer_names=["layer_5"],
+                kv_cache_spec=FullAttentionSpec(**self._common()),
+            ),
+            KVCacheGroupSpec(
+                layer_names=["layer_0", "layer_1"], kv_cache_spec=local_spec
+            ),
+        ]
+        kv_cache_config = KVCacheConfig(
+            num_blocks=0, kv_cache_tensors=[], kv_cache_groups=groups
+        )
+        vllm_config = SimpleNamespace(
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=self._BUDGET_BYTES)
+        )
+        return kv_cache_config, vllm_config
+
+    @staticmethod
+    def _common() -> dict:
+        return dict(block_size=16, num_kv_heads=4, head_size=256, dtype=torch.bfloat16)
+
+    def test_sliding_window_group_is_allocated(self) -> None:
+        from vllm.v1.kv_cache_interface import SlidingWindowSpec
+
+        cfg, vllm_cfg = self._build_config(
+            SlidingWindowSpec(sliding_window=1024, **self._common())
+        )
+        kv = PaceKVCache.from_kv_cache_config(cfg, vllm_cfg)
+        self.assertEqual(kv.layer_names, ["layer_5", "layer_0", "layer_1"])
+
+    def test_chunked_local_group_raises(self) -> None:
+        from vllm.v1.kv_cache_interface import ChunkedLocalAttentionSpec
+
+        cfg, vllm_cfg = self._build_config(
+            ChunkedLocalAttentionSpec(attention_chunk_size=8192, **self._common())
+        )
+        with self.assertRaisesRegex(NotImplementedError, "chunked-local"):
+            PaceKVCache.from_kv_cache_config(cfg, vllm_cfg)
+
+
 if __name__ == "__main__":
     unittest.main()

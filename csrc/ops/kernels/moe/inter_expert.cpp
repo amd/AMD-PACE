@@ -5,6 +5,7 @@
 // ******************************************************************************
 
 #include "moe.h"
+#include "weight_policy.h"
 
 namespace pace {
 namespace kernels {
@@ -14,8 +15,8 @@ namespace kernels {
 // Wins when per-expert token count is small and barrier cost dominates.
 // Buffers are compact 1D [total_assignments, dim], indexed by
 // expert_offsets[e].
-template <typename GateActivationTPP>
-void run_flat_tiles(MoEKernelContext& ctx) {
+template <typename GateActivationTPP, typename Policy>
+void run_flat_tiles(MoEKernelContext& ctx, Policy& weights) {
   // Per-expert buffer offsets using expert_offsets (compact 1D layout).
   // Buffers are [total_assignments, dim] — no padding between experts.
   auto perm_e = [&](int64_t e) {
@@ -81,10 +82,7 @@ void run_flat_tiles(MoEKernelContext& ctx) {
       // Prefetch next tile's weights → L2 (imminent, private to this thread)
       if (ti + 1 < np1) {
         auto& nx = p1_tiles[ti + 1];
-        if (ctx.gated)
-          _mm_prefetch(
-              (const char*)ctx.wt_gate_vla[nx.e][nx.nk][0], _MM_HINT_T1);
-        _mm_prefetch((const char*)ctx.wt_up_vla[nx.e][nx.nk][0], _MM_HINT_T1);
+        weights.template prefetch_gu<_MM_HINT_T1>(nx.e, nx.nk);
       }
       MOE_P1_TILE(
           t.e,
@@ -95,7 +93,9 @@ void run_flat_tiles(MoEKernelContext& ctx) {
           tile_b,
           tpps,
           (perm_e(t.e) + t.s1 * ctx.C),
-          ctx);
+          ctx,
+          weights,
+          tid);
     }
 #pragma omp barrier
 
@@ -108,29 +108,19 @@ void run_flat_tiles(MoEKernelContext& ctx) {
         long BS_e = (*ctx.expert_counts)[t.e];
         bool is_rem = (t.s1 + ctx.BSb > BS_e);
         auto& tpps = *(*ctx.expert_tpps)[t.e];
-        auto& brg_d = is_rem ? tpps.brgemm_down_rem : tpps.brgemm_down;
         DataType* out_ptr = out_e(t.e) + t.s1 * ctx.K_out + t.nk * ctx.Hk_d;
-        DataType* int_ptr = inter_e(t.e) + t.s1 * ctx.N + nc_d * ctx.Hc_d;
-        // Prefetch next nc_d sub-batch → L2
-        if (nc_d + ctx.Ncb_d < ctx.Nc_d) {
-          _mm_prefetch(
-              (const char*)(inter_e(t.e) + t.s1 * ctx.N +
-                            (nc_d + ctx.Ncb_d) * ctx.Hc_d),
-              _MM_HINT_T1);
-          _mm_prefetch(
-              (const char*)ctx.wt_down_vla[t.e][t.nk][nc_d + ctx.Ncb_d],
-              _MM_HINT_T1);
-        }
-        if (nc_d == 0) {
-          if (ctx.with_down_bias) {
-            auto& cb = is_rem ? tpps.cpbias_d_rem : tpps.cpbias_d;
-            cb(ctx.dbias[t.e][t.nk], out_ptr);
-          } else {
-            auto& z = is_rem ? tpps.zero_d_rem : tpps.zero_d;
-            z(out_ptr);
-          }
-        }
-        brg_d(int_ptr, ctx.wt_down_vla[t.e][t.nk][nc_d], out_ptr, cnt, !is_rem);
+        weights.project_down(
+            ctx,
+            tpps,
+            t.e,
+            t.nk,
+            t.s1,
+            nc_d,
+            cnt,
+            is_rem,
+            inter_e(t.e) + t.s1 * ctx.N,
+            out_ptr,
+            tid);
       }
     }
 #pragma omp barrier
@@ -157,13 +147,17 @@ void run_flat_tiles(MoEKernelContext& ctx) {
   } // omp parallel
 }
 
-#define INSTANTIATE_FLAT(ActType) \
-  template void run_flat_tiles<ActType>(MoEKernelContext&);
+#define INSTANTIATE_FLAT(ActType, Policy) \
+  template void run_flat_tiles<ActType, Policy>(MoEKernelContext&, Policy&);
+#define INSTANTIATE_FLAT_ALL(Policy)          \
+  INSTANTIATE_FLAT(SiLUFwdTPP<float>, Policy) \
+  INSTANTIATE_FLAT(GeluFwdTPP<float>, Policy) \
+  INSTANTIATE_FLAT(ReLUFwdTPP<float>, Policy) \
+  INSTANTIATE_FLAT(GptOssGLUTag, Policy)
 
-INSTANTIATE_FLAT(SiLUFwdTPP<float>)
-INSTANTIATE_FLAT(GeluFwdTPP<float>)
-INSTANTIATE_FLAT(ReLUFwdTPP<float>)
-INSTANTIATE_FLAT(GptOssGLUTag)
+INSTANTIATE_FLAT_ALL(BF16WeightPolicy)
+INSTANTIATE_FLAT_ALL(MXFP4WeightPolicy)
+#undef INSTANTIATE_FLAT_ALL
 #undef INSTANTIATE_FLAT
 
 } // namespace kernels

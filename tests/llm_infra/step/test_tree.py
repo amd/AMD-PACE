@@ -5,6 +5,7 @@
 # ******************************************************************************
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch.testing._internal.common_utils import TestCase
@@ -15,6 +16,8 @@ from transformers import (
     Gemma4Config,
     Gemma4ForConditionalGeneration,
     Gemma4TextConfig,
+    Llama4ForCausalLM,
+    Llama4TextConfig,
     LlamaConfig,
     MistralConfig,
     MistralForCausalLM,
@@ -22,7 +25,10 @@ from transformers import (
     Qwen3Config,
     Qwen3ForCausalLM,
 )
-from transformers.masking_utils import sliding_window_causal_mask_function
+from transformers.masking_utils import (
+    chunked_causal_mask_function,
+    sliding_window_causal_mask_function,
+)
 
 from pace.llm.configs import SamplingConfig
 from pace.llm.outputs import SamplerOutput
@@ -33,10 +39,13 @@ from pace.llm.step.tree import (
     TreeDrafter,
     TreeVerifier,
     additive_mask,
+    chunked,
     compact_cache,
     level_widths,
     draft_keep_indices,
+    draft_prefill_plan,
     gather_cache,
+    round_queries,
     windowed,
 )
 from pace.utils.logging import suppress_logging_cls
@@ -91,9 +100,29 @@ def gemma4_text_config():
     )
 
 
+def llama4_chunked_config(**overrides):
+    settings = dict(
+        SMALL,
+        head_dim=16,
+        intermediate_size_mlp=128,
+        num_local_experts=0,
+        moe_layers=[],
+        interleave_moe_layer_step=0,
+        attention_chunk_size=SLIDING_WINDOW,
+    )
+    settings.update(overrides)
+    return Llama4TextConfig(**settings)
+
+
 def sliding_models():
-    """Random models with 4-token windows, taking either a mask per layer type or one mask for every layer."""
+    """Random models with 4-token windows or chunks, taking either a mask per layer type or one mask for every layer."""
     return {
+        "llama4 with chunked and full layers": lambda: Llama4ForCausalLM(
+            llama4_chunked_config()
+        ),
+        "llama4 with every layer chunked": lambda: Llama4ForCausalLM(
+            llama4_chunked_config(no_rope_layers=[1, 1, 1, 1])
+        ),
         "gemma3": lambda: Gemma3ForCausalLM(
             Gemma3TextConfig(
                 **SMALL,
@@ -180,12 +209,22 @@ class ScriptedSampler:
     def __init__(self, draws):
         self.draws = draws
 
-    def sample(self, history, logits):
+    def sample(self, logits, batch_config):
         rows = logits.shape[0]
         tokens = torch.tensor(self.draws[:rows]).reshape(rows, 1)
         probs = torch.arange(rows, dtype=torch.float32).reshape(rows, 1)
         probs = probs.expand(rows, VOCAB).clone()
-        return SamplerOutput(tokens, probs, probs.log())
+        return (
+            [
+                SamplerOutput(
+                    tokens[index : index + 1],
+                    probs[index : index + 1],
+                    probs[index : index + 1].log(),
+                )
+                for index in range(rows)
+            ],
+            torch.ones(rows, dtype=torch.bool),
+        )
 
 
 @suppress_logging_cls()
@@ -216,6 +255,12 @@ class TestLevelWidths(TestCase):
 
     def test_full_holds_the_width(self):
         self.assertEqual(level_widths(3, 3, "full"), [3, 3, 3])
+
+    def test_round_queries_lists_the_catch_up_level_and_verify_forwards(self):
+        self.assertEqual(round_queries(3, 3, "narrow"), [1, 2, 3, 4, 3, 6, 16])
+        self.assertEqual(
+            round_queries(2, 5, "full"), [1, 2, 3, 4, 5, 6, 2, 4, 8, 16, 63]
+        )
 
 
 @suppress_logging_cls()
@@ -251,7 +296,22 @@ class TestAttentionWindows(TestCase):
             with self.subTest(model=config.model_type):
                 windows = AttentionWindows.of(config)
                 self.assertEqual(windows, AttentionWindows())
-                self.assertFalse(windows.sliding)
+                self.assertFalse(windows.narrows)
+
+    def test_chunked_layers_take_the_chunk_size(self):
+        self.assertEqual(
+            AttentionWindows.of(llama4_chunked_config()),
+            AttentionWindows(
+                by_type={
+                    "chunked_attention": (None, SLIDING_WINDOW),
+                    "full_attention": (None, None),
+                }
+            ),
+        )
+        self.assertEqual(
+            AttentionWindows.of(llama4_chunked_config(no_rope_layers=[1, 1, 1, 1])),
+            AttentionWindows(chunk=SLIDING_WINDOW),
+        )
 
     def test_attention_a_mask_cannot_express_is_refused(self):
         for config in (
@@ -272,6 +332,19 @@ class TestAttentionWindows(TestCase):
         )
         self.assertEqual(
             windowed(mask, SLIDING_WINDOW, queries, keys)[0, 0] == 0, expected
+        )
+
+    def test_the_chunk_starts_where_transformers_starts_it(self):
+        context, rows = 6, 5
+        causal = [list(range(row + 1)) for row in range(rows)]
+        mask = additive_mask(context, causal, rows, torch.float32, torch.device("cpu"))
+        queries = torch.arange(context, context + rows)
+        keys = torch.arange(context + rows)
+        expected = chunked_causal_mask_function(SLIDING_WINDOW, torch.tensor([0]))(
+            0, 0, queries.reshape(-1, 1), keys.reshape(1, -1)
+        )
+        self.assertEqual(
+            chunked(mask, SLIDING_WINDOW, queries, keys)[0, 0] == 0, expected
         )
 
 
@@ -371,14 +444,25 @@ class TestTreeVerifier(TestCase):
         model = ScriptedModel(predictions)
         cache = FakeCache(length=context_length + len(pending) + len(tree))
         verifier = TreeVerifier(model)
-        result = verifier.verify(
-            tree,
-            cache,
-            context_length,
-            list(pending),
-            sampler or greedy_sampler(),
-            HISTORY,
-        )
+        if isinstance(sampler, ScriptedSampler):
+            with patch.object(Sampler, "sample", side_effect=sampler.sample):
+                result = verifier.verify(
+                    tree,
+                    cache,
+                    context_length,
+                    list(pending),
+                    greedy_sampler(),
+                    HISTORY,
+                )
+        else:
+            result = verifier.verify(
+                tree,
+                cache,
+                context_length,
+                list(pending),
+                sampler or greedy_sampler(),
+                HISTORY,
+            )
         return result, cache
 
     def test_a_matching_chain_is_fully_accepted(self):
@@ -488,6 +572,52 @@ class TestTreeVerifier(TestCase):
 
 
 @suppress_logging_cls()
+class TestDraftPrefillPlan(TestCase):
+
+    def test_a_prompt_within_the_window_runs_every_new_position(self):
+        self.assertEqual(
+            draft_prefill_plan(3, 3, 10, 20, 4), (None, list(range(3, 10)))
+        )
+        self.assertEqual(
+            draft_prefill_plan(3, 3, 10, None, 4), (None, list(range(3, 10)))
+        )
+
+    def test_a_long_prompt_runs_only_the_sink_and_the_tail(self):
+        keep, run = draft_prefill_plan(0, 0, 100, 20, 4)
+        self.assertIsNone(keep)
+        self.assertEqual(run, list(range(4)) + list(range(84, 100)))
+
+    def test_a_partial_sink_is_completed_before_the_tail(self):
+        keep, run = draft_prefill_plan(2, 2, 100, 20, 4)
+        self.assertIsNone(keep)
+        self.assertEqual(run, [2, 3] + list(range(84, 100)))
+
+    def test_held_entries_inside_the_new_tail_are_kept(self):
+        # Windowed: the sink, then positions 74 to 89 in entries 4 to 19.
+        keep, run = draft_prefill_plan(90, 20, 100, 20, 4)
+        self.assertEqual(keep, [0, 1, 2, 3] + list(range(14, 20)))
+        self.assertEqual(run, list(range(90, 100)))
+
+    def test_a_held_tail_before_the_new_tail_is_dropped(self):
+        keep, run = draft_prefill_plan(60, 20, 100, 20, 4)
+        self.assertEqual(keep, [0, 1, 2, 3])
+        self.assertEqual(run, list(range(84, 100)))
+
+    def test_an_unwindowed_cache_keeps_its_sink_and_what_reaches_the_tail(self):
+        keep, run = draft_prefill_plan(90, 90, 100, 20, 4)
+        self.assertEqual(keep, [0, 1, 2, 3] + list(range(84, 90)))
+        self.assertEqual(run, list(range(90, 100)))
+
+    def test_the_cache_ends_holding_exactly_the_window(self):
+        for seen, cached in ((0, 0), (2, 2), (50, 50), (60, 20), (90, 20), (99, 99)):
+            with self.subTest(seen=seen, cached=cached):
+                keep, run = draft_prefill_plan(seen, cached, 100, 20, 4)
+                self.assertEqual(
+                    len(keep if keep is not None else range(cached)) + len(run), 20
+                )
+
+
+@suppress_logging_cls()
 class TestDraftKeepIndices(TestCase):
     """The selection policy, which a token pruner would replace wholesale."""
 
@@ -538,6 +668,13 @@ class TestGatherCache(TestCase):
         cache = FakeCache(length=10)
         gather_cache(cache, draft_keep_indices(10, budget=6, sink=2))
         self.assertEqual(cache.layers[0].keys[0, 0, :, 0].tolist(), [0, 1, 6, 7, 8, 9])
+
+    def test_an_empty_selection_empties_the_cache(self):
+        cache = FakeCache(length=6)
+        gather_cache(cache, [])
+        for layer in cache.layers:
+            self.assertEqual(layer.keys.shape[2], 0)
+            self.assertEqual(layer.values.shape[2], 0)
 
 
 @suppress_logging_cls()

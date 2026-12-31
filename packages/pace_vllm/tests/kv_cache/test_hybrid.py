@@ -27,13 +27,11 @@ from unittest.mock import patch
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.v1.worker.cpu_model_runner import CPUModelRunner
-
 import pace_vllm
 from pace_vllm.v1 import kv_cache as kv_cache_module
 from pace_vllm.v1.connector import PaceSlabConnector
 from pace_vllm.v1.kv_cache import PaceKVCache, _pace_kvcache_budget_bytes
-from pace_vllm.v1.worker.cpu_model_runner import PaceModelRunner
+from pace_vllm.v1.worker.cpu_model_runner import _pace_init_kv_cache
 
 pace_vllm._load_pace_native()
 
@@ -56,7 +54,12 @@ def _vllm_config(connector_block_size: int | None = None) -> SimpleNamespace:
     )
 
 
-def _attention_spec(num_kv_heads: int = 8, head_size: int = 128, block_size: int = 16):
+def _attention_spec(
+    num_kv_heads: int = 8,
+    head_size: int = 128,
+    block_size: int = 16,
+    attention_chunk_size: int | None = None,
+):
     from vllm.v1.kv_cache_interface import FullAttentionSpec
 
     return FullAttentionSpec(
@@ -65,7 +68,7 @@ def _attention_spec(num_kv_heads: int = 8, head_size: int = 128, block_size: int
         head_size=head_size,
         dtype=torch.bfloat16,
         sliding_window=None,
-        attention_chunk_size=None,
+        attention_chunk_size=attention_chunk_size,
     )
 
 
@@ -108,19 +111,6 @@ def _kv_cache_config(*groups, tensors=None, num_blocks=0):
     )
 
 
-def _kv_tensor(size, shared_by):
-    from vllm.v1.kv_cache_interface import KVCacheTensor
-
-    if "shared_by" in KVCacheTensor.__dataclass_fields__:
-        return KVCacheTensor(size=size, shared_by=list(shared_by))
-    return KVCacheTensor(
-        size=size,
-        layers=list(shared_by),
-        layer_stride=size,
-        block_stride=size,
-    )
-
-
 def _group(layer_names, spec):
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
 
@@ -144,97 +134,148 @@ def _uniform_group(name_to_spec):
     )
 
 
-def _unified_allocator_runner(model_type: str, shared_layers=None) -> PaceModelRunner:
-    runner = PaceModelRunner.__new__(PaceModelRunner)
-    runner.device = torch.device("cpu")
-    runner.cache_config = SimpleNamespace(get_resolved_kv_cache_layout=lambda: None)
-    runner.shared_kv_cache_layers = dict(shared_layers or {})
-    runner.model_config = SimpleNamespace(
-        hf_config=SimpleNamespace(model_type=model_type)
+def _allocation_config():
+    return SimpleNamespace(
+        attention_config=SimpleNamespace(hisparse_config=None),
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: None),
     )
-    runner.compilation_config = SimpleNamespace(static_forward_context={})
-    runner.kv_caches = []
-    return runner
 
 
 class TestMambaHybridAllocation(unittest.TestCase):
     """PaceModelRunner leaves Mamba storage to vLLM while slab attention uses
     zero-sized placeholders."""
 
-    @unittest.skipUnless(
-        hasattr(CPUModelRunner, "_allocate_kv_cache_tensors"),
-        "raw allocation hook unavailable",
-    )
-    def test_allocate_raw_tensors_only_materializes_mamba_storage(self) -> None:
+    def test_hybrid_keeps_native_mamba_storage(self) -> None:
         spec = _mamba_spec()
         size = 2 * spec.page_size_bytes
         cfg = _kv_cache_config(
             _group(["attn.0"], _attention_spec()),
             _group(["ssm.0"], spec),
-            tensors=[_kv_tensor(size, ["attn.0", "ssm.0"])],
             num_blocks=2,
         )
-        runner = PaceModelRunner.__new__(PaceModelRunner)
-        runner.device = torch.device("cpu")
-        runner.runner_only_attn_layers = set()
-
-        raw_tensors = PaceModelRunner._allocate_kv_cache_tensors(runner, cfg)
-
-        self.assertEqual(raw_tensors["attn.0"].numel(), 0)
-        self.assertEqual(raw_tensors["ssm.0"].numel(), size)
-
-    @unittest.skipIf(
-        hasattr(CPUModelRunner, "_allocate_kv_cache_tensors"),
-        "unified allocation hook unavailable",
-    )
-    def test_initialize_tensors_only_keeps_mamba_storage(self) -> None:
-        spec = _mamba_spec()
-        size = 2 * spec.page_size_bytes
-        cfg = _kv_cache_config(
-            _group(["attn.0"], _attention_spec()),
-            _group(["ssm.0"], spec),
-            tensors=[_kv_tensor(size, ["attn.0", "ssm.0"])],
-            num_blocks=2,
-        )
-        runner = _unified_allocator_runner("qwen3_5_moe")
         mamba_tensor = torch.ones(size, dtype=torch.int8)
 
         with (
             patch(
-                "vllm.v1.worker.utils.allocate_kv_cache",
+                "pace_vllm.v1.worker.cpu_model_runner.allocate_kv_cache",
                 return_value={
                     "attn.0": torch.ones(size, dtype=torch.int8),
                     "ssm.0": mamba_tensor,
                 },
             ) as mock_allocate,
-            patch("vllm.v1.worker.utils.bind_kv_cache") as mock_bind,
+            patch(
+                "pace_vllm.v1.worker.cpu_model_runner.bind_kv_caches",
+                side_effect=lambda caches, *_args: caches,
+            ) as mock_bind,
         ):
-            tensors = runner.initialize_kv_cache_tensors(cfg, [16, 16])
+            tensors = _pace_init_kv_cache(
+                {},
+                cfg,
+                torch.device("cpu"),
+                [16, 16],
+                _allocation_config(),
+            )
 
         mock_allocate.assert_called_once()
         mock_bind.assert_called_once()
         self.assertEqual(tensors["attn.0"].numel(), 0)
         self.assertIs(tensors["ssm.0"], mamba_tensor)
 
-    @unittest.skipIf(
-        hasattr(CPUModelRunner, "_allocate_kv_cache_tensors"),
-        "unified allocation hook unavailable",
-    )
-    def test_shared_attention_follower_does_not_allocate_storage(self) -> None:
+    def test_pure_attention_does_not_allocate_storage(self) -> None:
         group = _uniform_group({"attn.0": _attention_spec()})
         group.layer_names.append("attn.shared")
         cfg = _kv_cache_config(group, num_blocks=2)
-        runner = _unified_allocator_runner("gemma4", {"attn.shared": "attn.0"})
 
         with (
-            patch("vllm.v1.worker.utils.allocate_kv_cache") as mock_allocate,
-            patch("vllm.v1.worker.utils.bind_kv_cache"),
+            patch(
+                "pace_vllm.v1.worker.cpu_model_runner.allocate_kv_cache"
+            ) as mock_allocate,
+            patch(
+                "pace_vllm.v1.worker.cpu_model_runner.bind_kv_caches",
+                side_effect=lambda caches, *_args: caches,
+            ),
         ):
-            tensors = runner.initialize_kv_cache_tensors(cfg, [16])
+            tensors = _pace_init_kv_cache(
+                {},
+                cfg,
+                torch.device("cpu"),
+                [16],
+                _allocation_config(),
+            )
 
         mock_allocate.assert_not_called()
         self.assertEqual(tensors["attn.0"].numel(), 0)
-        self.assertIs(tensors["attn.shared"], tensors["attn.0"])
+        self.assertEqual(tensors["attn.shared"].numel(), 0)
+
+    def test_encoder_and_cross_keep_native_storage(self) -> None:
+        from vllm.v1.kv_cache_interface import (
+            CrossAttentionSpec,
+            EncoderOnlyAttentionSpec,
+        )
+
+        enc = EncoderOnlyAttentionSpec(
+            block_size=16,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.bfloat16,
+        )
+        cross = CrossAttentionSpec(
+            block_size=16,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.bfloat16,
+        )
+        enc_tensor = torch.ones(8, dtype=torch.int8)
+        cross_tensor = torch.ones(16, dtype=torch.int8)
+        cfg = _kv_cache_config(
+            _group(["attn.0"], _attention_spec()),
+            _group(["enc.0"], enc),
+            _group(["cross.0"], cross),
+            num_blocks=2,
+        )
+
+        with (
+            patch(
+                "pace_vllm.v1.worker.cpu_model_runner.allocate_kv_cache",
+                return_value={
+                    "attn.0": torch.ones(32, dtype=torch.int8),
+                    "enc.0": enc_tensor,
+                    "cross.0": cross_tensor,
+                },
+            ) as mock_allocate,
+            patch(
+                "pace_vllm.v1.worker.cpu_model_runner.bind_kv_caches",
+                side_effect=lambda caches, *_args: caches,
+            ),
+        ):
+            tensors = _pace_init_kv_cache(
+                {},
+                cfg,
+                torch.device("cpu"),
+                [16, 16, 16],
+                _allocation_config(),
+            )
+
+        mock_allocate.assert_called_once()
+        self.assertEqual(tensors["attn.0"].numel(), 0)
+        self.assertIs(tensors["enc.0"], enc_tensor)
+        self.assertIs(tensors["cross.0"], cross_tensor)
+
+    def test_rejects_hisparse_and_custom_allocator(self) -> None:
+        cfg = _kv_cache_config(_group(["attn.0"], _attention_spec()))
+        hisparse_config = _allocation_config()
+        hisparse_config.attention_config.hisparse_config = object()
+        with self.assertRaisesRegex(NotImplementedError, "HiSparse"):
+            _pace_init_kv_cache({}, cfg, torch.device("cpu"), [16], hisparse_config)
+        with self.assertRaisesRegex(NotImplementedError, "custom KV allocation"):
+            _pace_init_kv_cache(
+                {},
+                cfg,
+                torch.device("cpu"),
+                [16],
+                _allocation_config(),
+                allocate=lambda size: torch.empty(size, dtype=torch.int8),
+            )
 
     def test_from_kv_cache_config_skips_mamba_group(self) -> None:
         cfg = _kv_cache_config(
@@ -278,6 +319,27 @@ class TestMLARejected(unittest.TestCase):
         with self.assertRaises(NotImplementedError) as cm:
             PaceKVCache.from_kv_cache_config(cfg, _vllm_config())
         self.assertIn("MLA", str(cm.exception))
+
+
+class TestChunkedLocalAttentionRejected(unittest.TestCase):
+    def test_from_kv_cache_config_rejects_chunked_local_bare(self) -> None:
+        cfg = _kv_cache_config(
+            _group(["attn.0"], _attention_spec(attention_chunk_size=8192))
+        )
+        with self.assertRaisesRegex(NotImplementedError, "chunked-local"):
+            PaceKVCache.from_kv_cache_config(cfg, _vllm_config())
+
+    def test_from_kv_cache_config_rejects_chunked_local_in_uniform(self) -> None:
+        cfg = _kv_cache_config(
+            _uniform_group(
+                {
+                    "attn.0": _attention_spec(attention_chunk_size=8192),
+                    "attn.1": _attention_spec(attention_chunk_size=8192),
+                }
+            )
+        )
+        with self.assertRaisesRegex(NotImplementedError, "chunked-local"):
+            PaceKVCache.from_kv_cache_config(cfg, _vllm_config())
 
 
 class TestHeterogeneousGeometry(unittest.TestCase):
@@ -386,10 +448,13 @@ class TestSlabBlockSizeAutotune(unittest.TestCase):
         ) as mock_autotune:
             os.environ.pop("PACE_VLLM_SLAB_BLOCK_SIZE", None)
             PaceKVCache.from_kv_cache_config(cfg, _vllm_config())
-        # Two unique (num_kv_heads, head_dim) pairs -> two calls.
+        # Two unique (num_kv_heads, head_size, dtype) keys -> two calls.
         self.assertEqual(mock_autotune.call_count, 2)
         called_keys = {tuple(call.args) for call in mock_autotune.call_args_list}
-        self.assertEqual(called_keys, {(8, 128), (4, 128)})
+        self.assertEqual(
+            called_keys,
+            {(8, 128, torch.bfloat16), (4, 128, torch.bfloat16)},
+        )
 
 
 class TestKvCacheBudgetReader(unittest.TestCase):

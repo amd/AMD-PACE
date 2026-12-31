@@ -15,18 +15,20 @@ The PACE vLLM plugin brings PACE's CPU optimizations to vLLM with no application
 - **Fused MLP pass** - gated SwiGLU/GeGLU and ungated fc1->act->fc2 MLPs (silu / gelu-tanh / gelu-exact / relu) are rewritten into a single `pace::libxsmm_fused_mlp` call under compile mode.
 - **FusedMoE** - eligible gated, unquantized BF16 layers use PACE's TPP expert engine; unsupported shapes and non-gated layers fall back to vLLM's CPU path.
 - **Prefix caching** - complete prefix blocks are retained through PACE's SlabPool connector while at least one prompt token is recomputed, subject to the compatibility limits in the [internals guide](https://github.com/amd/amd-pace/blob/main/packages/pace_vllm/docs/Internals.md#prefix-caching).
+- **Encoder / pooling models** - BERT/ModernBERT embeddings, sequence classification and token classification (NER / PII) run on PACE's linear and LayerNorm kernels.
+- **vLLM-SR classifier endpoint** - an opt-in `pace_vllm_sr` endpoint plugin answers vLLM-SR's `http_classify` requests on `/classify`, with no adapter process. See the [README](https://github.com/amd/amd-pace/blob/main/packages/pace_vllm/README.md#vllm-sr-classifier-endpoint).
 
 ## Requirements
 
 - Linux x86_64 with AVX512F + AVX512_BF16 (AMD Zen4 / EPYC 5th Gen or newer)
 - Python 3.10 – 3.14
-- vLLM 0.28.x – 0.30.0 (CPU build)
+- vLLM 0.34.0 (CPU build)
 
 ## Install
 
 ```bash
 # 1. vLLM CPU build (pace-vllm is a plugin; it no-ops without vllm).
-pip install https://github.com/vllm-project/vllm/releases/download/v0.30.0/vllm-0.30.0+cpu-cp38-abi3-manylinux_2_39_x86_64.whl --extra-index-url https://download.pytorch.org/whl/cpu
+pip install https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_x86_64.whl --extra-index-url https://download.pytorch.org/whl/cpu
 
 # 2. pace-vllm
 pip install pace-vllm
@@ -57,6 +59,16 @@ if __name__ == "__main__":
 ```
 
 > The `if __name__ == "__main__":` guard is **required**: vLLM v1's engine spawns a subprocess for the worker, and without the guard the subprocess re-imports the script and recursively spawns until the OS refuses.
+
+## vLLM-SR classifier endpoint
+
+`/classify` is a vLLM route, not an OpenAI one, and vLLM-SR's `http_classify` backend sends a different request and expects a different reply. To serve vLLM-SR's classifier signals directly from vLLM, name the endpoint plugin next to the platform plugin and run one pooling server per classifier:
+
+```bash
+VLLM_PLUGINS=pace,pace_vllm_sr vllm serve <classifier> --runner pooling --max-model-len 512
+```
+
+Endpoint plugins load only when named in `VLLM_PLUGINS`. The request and reply formats, the vLLM-SR configuration and the requirements are in the [README](https://github.com/amd/amd-pace/blob/main/packages/pace_vllm/README.md#vllm-sr-classifier-endpoint).
 
 ## Support
 

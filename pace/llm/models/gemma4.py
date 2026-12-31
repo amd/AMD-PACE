@@ -518,10 +518,12 @@ class Gemma4Base(BaseModelForCausalLM):
     """Common weight-loading and forward for Gemma4 causal-LM variants.
 
     Both the text-only ``Gemma4ForCausalLM`` (keys ``model.*`` + ``lm_head``)
-    and the multimodal ``Gemma4ForConditionalGeneration`` (text weights nested
-    under ``model.language_model.*``) load through the same normalization, which
-    maps the multimodal nesting onto our ``model.*`` submodule while leaving
-    plain causal-LM keys untouched.
+    and the multimodal ``Gemma4ForConditionalGeneration`` /
+    ``Gemma4UnifiedForConditionalGeneration`` (text weights nested under
+    ``model.language_model.*``) load through the same normalization, which maps
+    the multimodal nesting onto our ``model.*`` submodule while leaving plain
+    causal-LM keys untouched. Unified vision/audio embedders are skipped; only
+    text autoregressive execution is supported.
     """
 
     rename_layers = {
@@ -538,6 +540,9 @@ class Gemma4Base(BaseModelForCausalLM):
         "multi_modal_projector",
         "embed_vision",
         "embed_audio",
+        # Gemma4 Unified encoder-free multimodal projectors (text path only).
+        "vision_embedder",
+        "audio_embedder",
     )
 
     def rename_fused_params(self, param_name: str) -> str:
@@ -687,11 +692,12 @@ class Gemma4ForCausalLM(Gemma4Base):
 
 
 class Gemma4ForConditionalGeneration(Gemma4Base):
-    """Gemma4 multimodal checkpoints (text-only execution in PACE).
+    """Gemma4 / Gemma4 Unified multimodal checkpoints (text-only in PACE).
 
-    The published Gemma 4 checkpoints declare ``Gemma4ForConditionalGeneration``
-    and nest the text model under ``model.language_model.``. Vision/audio towers
-    are skipped at load time; only text inputs are supported.
+    Standard Gemma 4 and Gemma 4 Unified (e.g. ``google/gemma-4-12B-it``)
+    checkpoints nest the text model under ``model.language_model.``. Vision and
+    audio towers/embedders are skipped at load time; only text inputs are
+    supported.
     """
 
     def __init__(self, config: PretrainedConfig, opconfig: OperatorConfig):
@@ -699,7 +705,7 @@ class Gemma4ForConditionalGeneration(Gemma4Base):
         super().__init__(text_config)
 
         PACE_LLM_WARNING(
-            "Gemma4ForConditionalGeneration currently only supports text inputs. "
+            "Gemma4 multimodal checkpoints currently only support text inputs. "
             "Vision/audio inputs are not implemented."
         )
 

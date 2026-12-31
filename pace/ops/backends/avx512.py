@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -7,6 +7,7 @@
 from typing import Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 import pace  # noqa: F401
 from pace.ops.base import BackendBase
@@ -20,62 +21,53 @@ from pace.ops.enum import (
 
 
 @backend_registry.register(
-    OperatorType.LINEAR, BackendType.JIT, [DataType.FLOAT32, DataType.BFLOAT16]
-)
-class JITLinear(BackendBase):
-
-    def execute(
-        self,
-        input: torch.Tensor,
-        weight: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        return torch.ops.pace.linear(input, weight, bias)
-
-
-@backend_registry.register(
     OperatorType.RMSNORM,
-    BackendType.JIT,
-    [DataType.BFLOAT16],
+    BackendType.AVX512,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
-class JITRMSNorm(BackendBase):
+class AVX512RMSNorm(BackendBase):
 
     def execute(
         self,
         input: torch.Tensor,
-        _normalized_shape,
+        normalized_shape,
         weight: torch.Tensor,
         eps: float = 1e-5,
     ) -> torch.Tensor:
+        if len(normalized_shape) != 1:
+            return F.rms_norm(input, normalized_shape, weight=weight, eps=eps)
         return torch.ops.pace.rmsnorm(input, weight, eps)
 
 
 @backend_registry.register(
     OperatorType.LAYERNORM,
-    BackendType.JIT,
-    [DataType.BFLOAT16],
+    BackendType.AVX512,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
-class JITLayerNorm(BackendBase):
+class AVX512LayerNorm(BackendBase):
 
     def execute(
         self,
         input: torch.Tensor,
-        _normalized_shape,
+        normalized_shape,
         weight: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
         eps: float = 1e-5,
     ) -> torch.Tensor:
         if bias is None:
             bias = torch.zeros_like(weight)
+        # C++ kernel normalizes the last dim only; multi-dim shapes use PyTorch.
+        if len(normalized_shape) != 1:
+            return F.layer_norm(input, normalized_shape, weight, bias, eps)
         return torch.ops.pace.layernorm(input, weight, bias, eps)
 
 
 @backend_registry.register(
     FusedOperatorType.FUSED_LAYERNORM_RESIDUAL,
-    BackendType.JIT,
-    [DataType.BFLOAT16],
+    BackendType.AVX512,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
-class JITFusedLayerNormResidual(BackendBase):
+class AVX512FusedLayerNormResidual(BackendBase):
 
     def execute(
         self,
@@ -87,15 +79,21 @@ class JITFusedLayerNormResidual(BackendBase):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if bias is None:
             bias = torch.zeros_like(weight)
+        if weight.dim() != 1:
+            residual_out = x + residual
+            return (
+                F.layer_norm(residual_out, tuple(weight.shape), weight, bias, eps),
+                residual_out,
+            )
         return torch.ops.pace.fused_add_layernorm(x, residual, weight, bias, eps)
 
 
 @backend_registry.register(
     FusedOperatorType.FUSED_RMSNORM_RESIDUAL,
-    BackendType.JIT,
-    [DataType.BFLOAT16],
+    BackendType.AVX512,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
-class JITFusedRMSNormResidual(BackendBase):
+class AVX512FusedRMSNormResidual(BackendBase):
 
     def execute(
         self,
@@ -104,15 +102,21 @@ class JITFusedRMSNormResidual(BackendBase):
         weight: torch.Tensor,
         eps: float = 1e-6,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if weight.dim() != 1:
+            residual_out = x + residual
+            return (
+                F.rms_norm(residual_out, tuple(weight.shape), weight=weight, eps=eps),
+                residual_out,
+            )
         return torch.ops.pace.fused_add_rmsnorm(x, residual, weight, eps)
 
 
 @backend_registry.register(
     OperatorType.RMSNORM_GATED,
-    BackendType.JIT,
-    [DataType.BFLOAT16],
+    BackendType.AVX512,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
-class JITRMSNormGated(BackendBase):
+class AVX512RMSNormGated(BackendBase):
     """Fused RMSNorm + SiLU gate: ``(weight * rmsnorm(x)) * silu(gate)``."""
 
     def execute(
@@ -127,11 +131,30 @@ class JITRMSNormGated(BackendBase):
 
 
 @backend_registry.register(
+    OperatorType.ROTARYEMBEDDING,
+    BackendType.AVX512,
+    [DataType.BFLOAT16, DataType.FLOAT16],
+)
+class AVX512RotaryEmbedding(BackendBase):
+    """Fused C++ Neox-style RoPE apply for a query/key pair."""
+
+    def execute(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        unsqueeze_dim: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return torch.ops.pace.fused_rope_apply(query, key, cos, sin, unsqueeze_dim)
+
+
+@backend_registry.register(
     OperatorType.GATED_DELTANET_RECURRENCE,
-    BackendType.JIT,
+    BackendType.AVX512,
     [DataType.BFLOAT16],
 )
-class JITGatedDeltaRecurrence(BackendBase):
+class AVX512GatedDeltaRecurrence(BackendBase):
     """Gated delta recurrence on the AVX-512 kernels.
 
     Dispatches like the NATIVE backend: a cached state plus a single query
@@ -175,10 +198,10 @@ class JITGatedDeltaRecurrence(BackendBase):
 
 @backend_registry.register(
     OperatorType.GATED_DELTANET_CONV1D,
-    BackendType.JIT,
+    BackendType.AVX512,
     [DataType.BFLOAT16],
 )
-class JITCausalConv1dUpdate(BackendBase):
+class AVX512CausalConv1dUpdate(BackendBase):
     """Depthwise causal conv1d + SiLU.
 
     A cached state plus a single token runs the in-place decode update;

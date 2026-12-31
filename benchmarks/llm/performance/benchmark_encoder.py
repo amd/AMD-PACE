@@ -11,7 +11,7 @@ quantify where PACE acceleration comes from:
 
     1. fp32 + NATIVE      (pure PyTorch baseline)
     2. bf16 + NATIVE      (dtype-only effect, no PACE kernels)
-    3. bf16 + accelerated (TPP linear + JIT LayerNorm + JIT attention)
+    3. bf16 + accelerated (TPP linear + AVX512 LayerNorm + ONEDNN attention)
 
 By default it builds a randomly-initialized BERT-base-sized model (no network
 / checkpoint needed) so the numbers reflect kernel throughput, not weight

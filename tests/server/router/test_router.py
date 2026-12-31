@@ -11,15 +11,41 @@ import unittest
 from unittest.mock import Mock, AsyncMock, patch
 from pydantic import ValidationError
 from pace.server.router.scheduler import IterativeScheduler
-from pace.server.router.protocol import ChatCompletionRequest
-from pace.server.router.utils import CompletionRequest, RequestStatus
+from pace.server.router.chat_completion.protocol import ChatCompletionRequest
+from pace.server.router.completion.protocol import CompletionRequest
+from pace.server.router.utils import RequestStatus
 
-import pace.server.router.request_handler as request_handler
 import pace.server.engine.frontend as engine_frontend
-from pace.server.router.streaming import set_scheduler
-from pace.server.model_list import SUPPORTED_MODEL_LIST
+import pace.server.router.request_handler as request_handler
+from pace.server.router.admin import serving as admin_api
+from pace.server.router.chat_completion import serving as chat_api
+from pace.server.router.completion import serving as completion_api
+from pace.server.router.embeddings.protocol import EmbeddingRequest
+from pace.server.router.embeddings import serving as embeddings_serving
+import pace.server.router.encoder_runtime as encoder_runtime
+from pace.server.router.stream_drain import set_scheduler
 
 os.environ["PACE_LOG_LEVEL"] = "none"
+
+
+class EncoderAliasTests(unittest.TestCase):
+    def test_full_names_are_lowercased(self):
+        self.assertEqual(
+            encoder_runtime.encoder_aliases(["Org/Intent"])["org/intent"], "org/intent"
+        )
+
+    def test_unique_basename_is_an_alias(self):
+        aliases = encoder_runtime.encoder_aliases(["org/intent", "org/pii"])
+        self.assertEqual(aliases["pii"], "org/pii")
+        self.assertEqual(aliases["intent"], "org/intent")
+
+    def test_shared_basename_gets_no_alias(self):
+        aliases = encoder_runtime.encoder_aliases(["org/pii", "other/pii"])
+        self.assertNotIn("pii", aliases)
+
+    def test_alias_never_shadows_a_full_name(self):
+        aliases = encoder_runtime.encoder_aliases(["pii", "org/pii"])
+        self.assertEqual(aliases["pii"], "pii")
 
 
 class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
@@ -28,12 +54,15 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
     This eliminates the need to start a separate server process.
     """
 
+    ENCODER = "llm-semantic-router/PII_bert"
+
     async def asyncSetUp(self):
         """Set up test fixtures."""
         self.mock_args = Mock()
         self.mock_args.model = "facebook/opt-6.7b"
         self.mock_args.server_host = "localhost"
         self.mock_args.server_port = 3000
+        self.mock_args.enable_auto_tool_choice = False
 
         self.engine_url = "http://localhost:3000"
         self.scheduler = IterativeScheduler(
@@ -56,6 +85,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
 
         request_handler.set_dependencies(self.scheduler, self.mock_args, mock_tokenizer)
         set_scheduler(self.scheduler)
+        self._register_encoder_clients(self.ENCODER)
 
         await self.scheduler.start()
 
@@ -63,6 +93,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
         """Clean up after tests."""
         if self.scheduler and self.scheduler.is_running:
             await self.scheduler.stop()
+        await encoder_runtime.close_encoder_backends()
 
     def _setup_engine_mock(
         self, mock_session, prefill_token_id=100, decode_token_id=200
@@ -151,7 +182,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_health_check(self):
         """Test the health check function by calling it directly."""
-        response = await request_handler.health_check()
+        response = await admin_api.health_check()
 
         data = json.loads(response.body.decode())
 
@@ -164,7 +195,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_queue_status(self):
         """Test the queue status function by calling it directly."""
-        data = await request_handler.get_queue_status()
+        data = await admin_api.get_queue_status()
 
         self.assertIn("queue_size", data)
         self.assertIn("active_requests", data)
@@ -175,7 +206,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_server_metrics(self):
         """Test the server metrics function by calling it directly."""
-        data = await request_handler.get_server_wide_metrics()
+        data = await admin_api.get_server_wide_metrics()
 
         self.assertIsInstance(data, dict)
         for key, value in data.items():
@@ -186,55 +217,41 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             )
 
     def test_get_models(self):
-        """Test the models endpoint by calling backend function directly."""
+        """The endpoint reports the single model this engine loaded."""
+        from pace.server.engine import server as engine_state
+        from pace.server.engine.server import DecodeExecutor
+
+        executor = DecodeExecutor()
+        executor.name = self.mock_args.model
+        executor.dtype_name = "bfloat16"
+        engine_state.set_executor(executor)
+        self.addCleanup(engine_state.reset_executor)
+
         data = engine_frontend.list_models()
 
-        self.assertIn("data", data)
-        self.assertIn("object", data)
         self.assertEqual(data["object"], "list")
-
         models_list = data["data"]
-        self.assertIsInstance(
-            models_list, list, "Expected list of models in 'data' field"
-        )
-        self.assertGreater(len(models_list), 0, "Expected at least one available model")
+        self.assertEqual(len(models_list), 1)
 
-        supported_model_ids = {model["id"] for model in SUPPORTED_MODEL_LIST}
+        model = models_list[0]
+        for key in ("id", "object", "created", "owned_by", "dtypes"):
+            self.assertIn(key, model)
+        self.assertEqual(model["id"], self.mock_args.model)
+        self.assertEqual(model["object"], "model")
+        self.assertEqual(model["owned_by"], "local")
+        self.assertIsInstance(model["created"], int)
+        self.assertEqual(model["dtypes"], ["bfloat16"])
 
-        for model in models_list:
-            self.assertIn("id", model)
-            self.assertIn("object", model)
-            self.assertIn("created", model)
-            self.assertIn("owned_by", model)
-            self.assertIn("dtypes", model)
+    def test_get_models_before_model_loaded(self):
+        """No loaded model yields an empty list rather than an error."""
+        from pace.server.engine import server as engine_state
 
-            self.assertEqual(model["object"], "model")
-            self.assertEqual(model["owned_by"], "local")
-            self.assertIsInstance(model["created"], int)
-            self.assertIsInstance(model["dtypes"], list)
+        engine_state.reset_executor()
+        self.addCleanup(engine_state.reset_executor)
 
-            model_id = model["id"]
-            self.assertIn(
-                model_id,
-                supported_model_ids,
-                f"Model {model_id} not found in supported model list",
-            )
+        data = engine_frontend.list_models()
 
-            supported_model = next(
-                m for m in SUPPORTED_MODEL_LIST if m["id"] == model_id
-            )
-            self.assertEqual(
-                model["dtypes"],
-                supported_model["dtypes"],
-                f"Model {model_id} dtypes don't match supported configuration",
-            )
-
-        available_model_ids = {model["id"] for model in models_list}
-        self.assertEqual(
-            available_model_ids,
-            supported_model_ids,
-            "Available models should match supported model list exactly",
-        )
+        self.assertEqual(data, {"data": [], "object": "list"})
 
     @patch("pace.server.router.scheduler.aiohttp.ClientSession")
     async def test_completion_non_streaming_basic(self, mock_session):
@@ -247,7 +264,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             temperature=0.8,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
 
         data = json.loads(response.body.decode())
 
@@ -277,7 +294,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             stream=True,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
 
         self.assertEqual(response.media_type, "text/event-stream")
         self.assertIn("X-Request-ID", response.headers)
@@ -304,7 +321,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             prompt="Hello world",
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
 
         self.assertEqual(response.status_code, 404)
         data = json.loads(response.body.decode())
@@ -315,7 +332,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
         non_existent_id = "non-existent-request-id"
 
         with self.assertRaises(Exception):
-            await request_handler.get_request_status(non_existent_id)
+            await admin_api.get_request_status(non_existent_id)
 
     @patch("pace.server.router.scheduler.aiohttp.ClientSession")
     async def test_completion_non_streaming_custom_params(self, mock_session):
@@ -329,7 +346,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             top_p=0.85,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
         data = json.loads(response.body.decode())
 
         self.assertIn("id", data)
@@ -352,7 +369,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             temperature=0.6,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
 
         self.assertEqual(response.media_type, "text/event-stream")
 
@@ -396,7 +413,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             stream=True,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
         self.assertIsNotNone(
             response.headers.get("X-Request-ID"),
             "Request ID should be present in headers",
@@ -406,7 +423,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(len(active_ids) > 0, "Should have at least one active request")
         request_id = active_ids[0]
 
-        status_response = await request_handler.get_request_status(request_id)
+        status_response = await admin_api.get_request_status(request_id)
 
         self.assertIn("status", status_response.model_dump())
         self.assertIn(
@@ -421,6 +438,191 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("message", status_response.model_dump())
         self.assertIn("created_at", status_response.model_dump())
 
+    def _register_encoder_clients(self, encoder_model=None):
+        """Point encoder APIs at a mock engine URL (unit tests only)."""
+        with patch(
+            "pace.server.router.encoder_runtime.load_tokenizer",
+            return_value=self.mock_tokenizer,
+        ):
+            if encoder_model:
+                encoder_runtime.set_engine_instances(
+                    encoder_model,
+                    ["http://localhost:3001"],
+                    is_encoder=True,
+                )
+            else:
+                encoder_runtime.set_engine_instances(
+                    self.mock_args.model, [], is_encoder=False
+                )
+
+    def _setup_proxy_mock(self, engine_result, status=200):
+        """Mock the encoder engine to answer every call with ``engine_result``.
+
+        Injects a mock session directly into the encoder client and returns
+        the mock session so callers can inspect ``post.call_args`` etc.
+        """
+
+        def create_mock_post(url, json=None):
+            async def mock_json():
+                return {"status": "success", "result": engine_result}
+
+            mock_response = AsyncMock()
+            mock_response.status = status
+            mock_response.json = mock_json
+            mock_response.text = AsyncMock(return_value="engine says no")
+            mock_context = AsyncMock()
+            mock_context.__aenter__ = AsyncMock(return_value=mock_response)
+            mock_context.__aexit__ = AsyncMock(return_value=None)
+            return mock_context
+
+        mock_session = AsyncMock()
+        mock_session.closed = False
+        mock_session.post = Mock(side_effect=create_mock_post)
+        for client in encoder_runtime.runtime.clients:
+            client._session = mock_session
+        return mock_session
+
+    async def test_embeddings_basic(self):
+        """Test the /v1/embeddings endpoint with a mocked encoder engine."""
+        mock_session = self._setup_proxy_mock(
+            {
+                "embeddings": [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]],
+                "prompt_tokens": 7,
+                "dim": 3,
+            },
+        )
+
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.ENCODER, input=["hello world", "how are you"])
+        )
+        data = json.loads(response.body.decode())
+
+        self.assertEqual(data["object"], "list")
+        self.assertEqual(data["model"], self.ENCODER)
+        self.assertEqual(len(data["data"]), 2)
+        self.assertEqual(data["data"][0]["object"], "embedding")
+        self.assertEqual(data["data"][0]["index"], 0)
+        self.assertEqual(data["data"][1]["index"], 1)
+        self.assertEqual(data["data"][0]["embedding"], [0.1, 0.2, 0.3])
+        self.assertEqual(data["usage"]["prompt_tokens"], 7)
+        self.assertEqual(data["usage"]["total_tokens"], 7)
+        _, kwargs = mock_session.post.call_args
+        self.assertEqual(kwargs["json"]["input"], [[1, 2, 3, 4, 5], [1, 2, 3, 4, 5]])
+
+    async def test_embeddings_rejects_the_dimensions_field(self):
+        """`dimensions` cannot be honoured, so it must be refused rather than
+        answered with full-width vectors under a 200 the client cannot detect.
+        """
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.ENCODER, input="hello", dimensions=8)
+        )
+        self.assertEqual(response.status_code, 400)
+        data = json.loads(response.body.decode())
+        self.assertEqual(data["error"]["param"], "dimensions")
+
+    async def test_embeddings_rejects_base64_encoding_format(self):
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(
+                model=self.ENCODER, input="hello", encoding_format="base64"
+            )
+        )
+        self.assertEqual(response.status_code, 400)
+        data = json.loads(response.body.decode())
+        self.assertEqual(data["error"]["param"], "encoding_format")
+
+    async def test_unknown_model_404s_on_every_encoder_endpoint(self):
+        for call in (
+            embeddings_serving.create_embedding(
+                EmbeddingRequest(model="non-existent-model", input="hello")
+            ),
+        ):
+            response = await call
+            self.assertEqual(response.status_code, 404)
+            data = json.loads(response.body.decode())
+            self.assertEqual(data["error"]["code"], "model_not_found")
+
+    async def test_decoder_model_is_not_an_encoder_target(self):
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.mock_args.model, input="hi")
+        )
+        self.assertEqual(response.status_code, 404)
+
+    async def test_no_encoder_instances_404s(self):
+        self._register_encoder_clients()
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.ENCODER, input="hi")
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertIn(
+            "No encoder model is loaded",
+            json.loads(response.body.decode())["error"]["message"],
+        )
+
+    async def test_engine_receives_the_canonical_model_name(self):
+        mock_session = self._setup_proxy_mock(
+            {"embeddings": [[0.1]], "prompt_tokens": 1, "dim": 1}
+        )
+        await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.ENCODER.upper(), input="hello")
+        )
+        _, kwargs = mock_session.post.call_args
+        self.assertEqual(kwargs["json"]["model"], self.ENCODER)
+
+    async def test_unambiguous_short_name_is_canonicalized(self):
+        """``pii_bert`` routes to ``llm-semantic-router/PII_bert`` and the engine
+        sees the full name, since it validates the name against its own model."""
+        mock_session = self._setup_proxy_mock(
+            {"embeddings": [[0.2]], "prompt_tokens": 1, "dim": 1}
+        )
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model="pii_bert", input="hi")
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(json.loads(response.body.decode())["model"], "pii_bert")
+        _, kwargs = mock_session.post.call_args
+        self.assertEqual(kwargs["json"]["model"], self.ENCODER)
+
+    async def test_engine_session_is_reused_across_requests(self):
+        mock_session = self._setup_proxy_mock(
+            {"embeddings": [[0.2]], "prompt_tokens": 1, "dim": 1}
+        )
+        for _ in range(3):
+            await embeddings_serving.create_embedding(
+                EmbeddingRequest(model=self.ENCODER, input="hi")
+            )
+        self.assertEqual(mock_session.post.call_count, 3)
+
+    async def test_engine_error_is_an_api_error(self):
+        self._setup_proxy_mock({}, status=500)
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.ENCODER, input="hi")
+        )
+        self.assertEqual(response.status_code, 500)
+        error = json.loads(response.body.decode())["error"]
+        self.assertEqual(error["type"], "api_error")
+        self.assertIn("Backend error", error["message"])
+
+    async def test_unreachable_engine_is_a_502(self):
+        import aiohttp
+
+        mock_session = self._setup_proxy_mock({})
+        mock_session.post = Mock(side_effect=aiohttp.ClientConnectionError("refused"))
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.ENCODER, input="hi")
+        )
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(
+            json.loads(response.body.decode())["error"]["type"], "api_error"
+        )
+
+    async def test_empty_input_list_is_rejected_before_batching(self):
+        mock_session = self._setup_proxy_mock({})
+        response = await embeddings_serving.create_embedding(
+            EmbeddingRequest(model=self.ENCODER, input=[])
+        )
+        self.assertEqual(response.status_code, 400)
+        mock_session.post.assert_not_called()
+
     @patch("pace.server.router.scheduler.aiohttp.ClientSession")
     async def test_concurrent_requests(self, mock_session):
         """Test handling of concurrent completion requests using direct calls."""
@@ -431,7 +633,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
                 prompt=f"Request {request_num}: What is AI?",
                 max_tokens=5,
             )
-            return await request_handler.completions(request_data)
+            return await completion_api.create_completion(request_data)
 
         tasks = [make_request(i) for i in range(3)]
         results = await asyncio.gather(*tasks)
@@ -449,7 +651,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
 
         request_data = self._create_chat_request(max_tokens=5)
 
-        response = await request_handler.chat_completions(request_data)
+        response = await chat_api.create_chat_completion(request_data)
 
         data = json.loads(response.body.decode())
 
@@ -471,7 +673,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
 
         request_data = self._create_chat_request(max_tokens=5, stream=True)
 
-        response = await request_handler.chat_completions(request_data)
+        response = await chat_api.create_chat_completion(request_data)
 
         self.assertEqual(response.media_type, "text/event-stream")
         self.assertIn("X-Request-ID", response.headers)
@@ -499,7 +701,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
         """Test chat completion request with invalid model."""
         request_data = self._create_chat_request(model="non-existent-model")
 
-        response = await request_handler.chat_completions(request_data)
+        response = await chat_api.create_chat_completion(request_data)
 
         self.assertEqual(response.status_code, 404)
         data = json.loads(response.body.decode())
@@ -510,7 +712,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
         original_template = self.mock_tokenizer.chat_template
         self.mock_tokenizer.chat_template = None
         try:
-            response = await request_handler.chat_completions(
+            response = await chat_api.create_chat_completion(
                 self._create_chat_request()
             )
         finally:
@@ -573,7 +775,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             stream_options={"include_usage": True},
         )
 
-        response = await request_handler.chat_completions(request_data)
+        response = await chat_api.create_chat_completion(request_data)
 
         usage_chunks = []
         done_received = False
@@ -672,7 +874,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             logprobs=1,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
         data = json.loads(response.body.decode())
 
         self.assertIn("choices", data)
@@ -705,7 +907,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             stream=True,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
         self.assertEqual(response.media_type, "text/event-stream")
 
         chunks = []
@@ -760,7 +962,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             stop=["how"],
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
 
         chunks = []
         async for chunk in response.body_iterator:
@@ -809,7 +1011,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             max_tokens=5,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
         data = json.loads(response.body.decode())
 
         choice = data["choices"][0]
@@ -826,7 +1028,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             echo=True,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
         data = json.loads(response.body.decode())
 
         choice = data["choices"][0]
@@ -922,7 +1124,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
             logprobs=1,
         )
 
-        response = await request_handler.completions(request_data)
+        response = await completion_api.create_completion(request_data)
         data = json.loads(response.body.decode())
 
         choice = data["choices"][0]
@@ -946,7 +1148,7 @@ class RouterDirectTests(unittest.IsolatedAsyncioTestCase):
         self.mock_args.kv_cache_type = "BMC"
         self.mock_args.op_config = '{"attention_backend": "JIT"}'
 
-        response = await request_handler.get_config()
+        response = await admin_api.get_config()
         data = json.loads(response.body.decode())
 
         self.assertIn("model", data)
@@ -968,9 +1170,9 @@ class EngineLogprobsBuilderTests(unittest.TestCase):
         import torch  # noqa: F401
 
         self.torch = torch
-        from pace.server.engine.server import ModelExecutor
+        from pace.server.engine.server import DecodeExecutor
 
-        self.ModelExecutor = ModelExecutor
+        self.DecodeExecutor = DecodeExecutor
 
     def test_build_logprobs_object_numeric_shape(self):
         torch = self.torch
@@ -978,7 +1180,7 @@ class EngineLogprobsBuilderTests(unittest.TestCase):
         row = torch.log_softmax(logits, dim=-1, dtype=torch.float32)
         tid = 2
 
-        obj = self.ModelExecutor._build_logprobs_object([tid], row, logprobs_n=3)
+        obj = self.DecodeExecutor._build_logprobs_object([tid], row, logprobs_n=3)
 
         self.assertEqual(obj["token_ids"], [tid])
         self.assertEqual(len(obj["token_logprobs"]), 1)
@@ -996,7 +1198,7 @@ class EngineLogprobsBuilderTests(unittest.TestCase):
     def test_build_logprobs_object_no_topk(self):
         torch = self.torch
         row = torch.log_softmax(torch.tensor([[1.0, 2.0, 3.0]]), dim=-1)
-        obj = self.ModelExecutor._build_logprobs_object([1], row, logprobs_n=0)
+        obj = self.DecodeExecutor._build_logprobs_object([1], row, logprobs_n=0)
         self.assertEqual(obj["top_logprobs"], [[]])
 
     def test_build_prompt_logprobs_object(self):
@@ -1015,7 +1217,7 @@ class EngineLogprobsBuilderTests(unittest.TestCase):
             logprobs_n=2,
             backend_state=SimpleNamespace(prompt_start=0),
         )
-        obj = self.ModelExecutor()._prompt_logprobs_from_tensor(state, input_logprobs)
+        obj = self.DecodeExecutor()._prompt_logprobs_from_tensor(state, input_logprobs)
 
         self.assertEqual(obj["token_ids"], prompt_ids)
         # First prompt token has no predecessor -> None logprob, empty top.
@@ -1058,7 +1260,7 @@ class ContinuousBatchLogprobsForwardingTests(unittest.IsolatedAsyncioTestCase):
         return items
 
     async def test_prefill_step_forwards_logprobs_and_prompt_logprobs(self):
-        from pace.server.router import engine_client
+        from pace.server.router import decode_client
 
         req_id = "req-1"
         req = self._fake_req()
@@ -1083,7 +1285,7 @@ class ContinuousBatchLogprobsForwardingTests(unittest.IsolatedAsyncioTestCase):
             }
         }
         decode_queue = {}
-        await engine_client.process_mixed_step_prefills(
+        await decode_client.process_mixed_step_prefills(
             result,
             prefill_req_map={req_id: req},
             decode_queue=decode_queue,
@@ -1103,7 +1305,7 @@ class ContinuousBatchLogprobsForwardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(req_id, decode_queue)
 
     async def test_decode_step_forwards_logprobs(self):
-        from pace.server.router import engine_client
+        from pace.server.router import decode_client
 
         req_id = "req-2"
         req = self._fake_req()
@@ -1121,7 +1323,7 @@ class ContinuousBatchLogprobsForwardingTests(unittest.IsolatedAsyncioTestCase):
                 }
             }
         }
-        await engine_client.process_mixed_step_decodes(
+        await decode_client.process_mixed_step_decodes(
             result,
             decode_queue={req_id: req},
             session=AsyncMock(),
@@ -1135,7 +1337,7 @@ class ContinuousBatchLogprobsForwardingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(items[0]["logprobs"], sample_lp)
 
     async def test_decode_step_without_logprobs_streams_plain_tokens(self):
-        from pace.server.router import engine_client
+        from pace.server.router import decode_client
 
         req_id = "req-3"
         req = self._fake_req()
@@ -1147,7 +1349,7 @@ class ContinuousBatchLogprobsForwardingTests(unittest.IsolatedAsyncioTestCase):
                 }
             }
         }
-        await engine_client.process_mixed_step_decodes(
+        await decode_client.process_mixed_step_decodes(
             result,
             decode_queue={req_id: req},
             session=AsyncMock(),

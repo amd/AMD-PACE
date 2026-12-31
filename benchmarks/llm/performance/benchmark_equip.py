@@ -91,9 +91,9 @@ def _opconfig(
     operators: dict, attention_override: Optional[str] = None
 ) -> OperatorConfig:
     ops = {
-        LLMOperatorType.Norm: _backend(operators.get("Norm", "JIT")),
+        LLMOperatorType.Norm: _backend(operators.get("Norm", "AVX512")),
         LLMOperatorType.QKVProjection: _backend(operators.get("QKVProjection", "TPP")),
-        LLMOperatorType.Attention: _attn_backend(operators.get("Attention", "JIT")),
+        LLMOperatorType.Attention: _attn_backend(operators.get("Attention", "ONEDNN")),
         LLMOperatorType.OutProjection: _backend(operators.get("OutProjection", "TPP")),
         LLMOperatorType.MLP: _backend(operators.get("MLP", "TPP")),
         LLMOperatorType.LMHead: _backend(operators.get("LMHead", "TPP")),
@@ -114,9 +114,9 @@ def load_config(path: Path) -> dict:
     model_args.setdefault(
         "llm_operators",
         {
-            "Norm": "JIT",
+            "Norm": "AVX512",
             "QKVProjection": "TPP",
-            "Attention": "JIT",
+            "Attention": "ONEDNN",
             "OutProjection": "TPP",
             "MLP": "TPP",
             "LMHead": "TPP",

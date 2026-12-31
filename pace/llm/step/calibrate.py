@@ -8,23 +8,25 @@ import itertools
 import tempfile
 import threading
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from contextlib import contextmanager
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 from tqdm import tqdm
-from transformers import AutoConfig, AutoTokenizer, modeling_utils
+from transformers import modeling_utils
 from transformers.utils import logging as hf_logging
 
 from pace.llm.attention.specs import resolve_text_config
-from pace.llm.step.budget import GIB
+from pace.llm.models.hf_utils import load_tokenizer
+from pace.llm.step.budget import GIB, use_expandable_segments
 from pace.llm.step.config import StepCalibrationConfig
-from pace.llm.step.hf_modules import find_decoder_layers, find_gated_mlps
+from pace.llm.step.hf_modules import find_decoder_layers, find_ffn_blocks
 from pace.llm.step.loading import load_model, on_device
 from pace.llm.step.saliency import SaliencyAccumulator, channel_order
+from pace.llm.step.support import check_dtype, check_tokenizer, supported_config
 from pace.utils.device import require_gpu
 from pace.utils.inference_dataset import CalibrationDataset
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_INFO
@@ -37,12 +39,12 @@ def permuted_channels(
     weight: torch.Tensor, order: torch.Tensor, columns: bool
 ) -> torch.Tensor:
     """
-    Copy an FFN projection weight with its intermediate channels in `order`.
+    Copy an FFN projection weight or bias with its intermediate channels in `order`.
 
-    The FFN output sums over channels, so permuting `gate` and `up` rows and `down` columns by a common index leaves the block mathematically unchanged. Only the storage order changes, allowing the runtime to take a contiguous prefix as its GPU shard.
+    The FFN output sums over channels, so permuting `gate` and `up` rows and biases and `down` columns by a common index leaves the block mathematically unchanged. Only the storage order changes, allowing the runtime to take a contiguous prefix as its GPU shard.
 
     Args:
-        weight: A gate_proj or up_proj weight [channels, d_model], or a down_proj weight [d_model, channels].
+        weight: A gate_proj or up_proj weight [channels, d_model] or bias [channels], or a down_proj weight [d_model, channels].
         order: Permutation of the intermediate channels.
         columns: Whether the channels are the weight's columns, as in down_proj.
 
@@ -50,7 +52,7 @@ def permuted_channels(
         torch.Tensor: The permuted weight, contiguous.
     """
     # index_select is far slower along columns for bf16 on the CPU.
-    return (weight[:, order] if columns else weight[order, :]).contiguous()
+    return (weight[:, order] if columns else weight[order]).contiguous()
 
 
 _shard_writer = threading.local()
@@ -97,28 +99,38 @@ def save_reordered(
     model: nn.Module, orders: Dict[int, torch.Tensor], output_dir: str
 ) -> None:
     """
-    Save a model with each gated FFN block's channels permuted, one shard at a time.
+    Save a model with each FFN block's channels permuted, one shard at a time.
 
-    FFN weights are recognised by memory address, which survives the key renaming transformers applies on save. Nothing is written unless a dry run sees every FFN weight reach the shard writer exactly once.
+    FFN weights and biases are recognised by memory address, which survives the key renaming transformers applies on save. Nothing is written unless a dry run sees every one reach the shard writer exactly once. The down bias is not per channel and is left as it is.
 
     Args:
         model: Model on the host, its FFN channels in their original order.
         orders: Block index to channel permutation.
         output_dir: Directory to write into.
     """
-    blocks = find_gated_mlps(model)
+    blocks = find_ffn_blocks(model)
     PACE_LLM_ASSERT(
         len(blocks) == len(orders),
         f"got {len(orders)} permutations for {len(blocks)} FFN blocks",
     )
     weights = {}
     for index, (_, block) in enumerate(blocks):
-        for name, columns in (
-            ("gate_proj", False),
-            ("up_proj", False),
-            ("down_proj", True),
-        ):
-            weights[getattr(block, name).weight.data_ptr()] = (orders[index], columns)
+        order = orders[index]
+        if hasattr(block, "gate_up_proj"):
+            # The fused weight's gate rows come first and its up rows second, each in channel order.
+            rows = {"gate_up_proj": torch.cat([order, order + len(order)])}
+        else:
+            rows = {
+                name: order
+                for name in ("gate_proj", "up_proj")
+                if getattr(block, name, None) is not None
+            }
+        for name, permutation in rows.items():
+            projection = getattr(block, name)
+            weights[projection.weight.data_ptr()] = (permutation, False)
+            if projection.bias is not None:
+                weights[projection.bias.data_ptr()] = (permutation, False)
+        weights[block.down_proj.weight.data_ptr()] = (order, True)
 
     seen = Counter()
 
@@ -219,6 +231,62 @@ def _same(first, second) -> bool:
     return first == second
 
 
+def _shared_where_equal(new, old):
+    """
+    A batch's layer arguments, with each part equal to the earlier batch's replaced by the earlier copy.
+
+    Batches of one shape usually get the same masks and position embeddings, so later batches need not hold copies. Parts computed from the tokens, such as Gemma 4's per-layer inputs, differ and stay the batch's own. So does any mapping but a plain dict, since layers may write into it: Gemma 4 passes the keys and values its later layers reuse in a `UserDict`.
+
+    Args:
+        new: The batch's (args, kwargs).
+        old: The earlier batch's.
+
+    Returns:
+        The batch's arguments, sharing what they can.
+    """
+    if isinstance(new, torch.Tensor):
+        return old if _same(new, old) else new
+    if type(new) in (tuple, list) and type(new) is type(old) and len(new) == len(old):
+        return type(new)(_shared_where_equal(a, b) for a, b in zip(new, old))
+    if type(new) is dict and type(old) is dict and new.keys() == old.keys():
+        return {key: _shared_where_equal(new[key], old[key]) for key in new}
+    if isinstance(new, Mapping):
+        return new
+    return old if _same(new, old) else new
+
+
+def _moved(value, device, copies: Optional[Dict[int, tuple]] = None):
+    """
+    `value` with its tensors on `device`, through tuples, lists and plain dicts.
+
+    With `copies`, a tensor moved before is reused, so an attention mask every layer receives is copied once. Entries hold their source, since Python reuses a freed object's id.
+    """
+    if isinstance(value, torch.Tensor):
+        if copies is None:
+            return value.to(device)
+        if id(value) not in copies:
+            copies[id(value)] = (value, value.to(device))
+        return copies[id(value)][1]
+    if type(value) in (tuple, list):
+        return type(value)(_moved(item, device, copies) for item in value)
+    if type(value) is dict:
+        return {key: _moved(item, device, copies) for key, item in value.items()}
+    return value
+
+
+def _shared_moved(value, device) -> None:
+    """Move the tensors held in the mappings layers write into, such as Gemma 4's shared keys and values, to `device` in place, so the layers sharing a mapping keep sharing it."""
+    if type(value) in (tuple, list):
+        for item in value:
+            _shared_moved(item, device)
+    elif type(value) is dict:
+        for item in value.values():
+            _shared_moved(item, device)
+    elif isinstance(value, MutableMapping):
+        for key, item in list(value.items()):
+            value[key] = _moved(item, device)
+
+
 def _resident_bytes(module: nn.Module) -> int:
     """
     Bytes held by a module's parameters and buffers.
@@ -258,10 +326,6 @@ def layerwise_saliency(
         "calibration runs the text decoder one layer at a time, but found no decoder layer list",
     )
     text_config = resolve_text_config(model.config)
-    PACE_LLM_ASSERT(
-        not getattr(text_config, "num_kv_shared_layers", 0),
-        "this model's later layers reuse keys and values computed by earlier ones, so its layers cannot be calibrated one at a time",
-    )
     real = list(layers)
 
     itemsize = next(model.parameters()).element_size()
@@ -272,10 +336,11 @@ def layerwise_saliency(
         free = torch.cuda.mem_get_info(device)[0]
         layer_bytes = [_resident_bytes(layer) for layer in real]
         others = _resident_bytes(model) - sum(layer_bytes)
+        widest = max(block.down_proj.in_features for _, block in find_ffn_blocks(model))
         # The FFN's gate, up and product activations, and the attention projections, for the largest batch.
         activations = (
             max(batch.numel() for batch in batches)
-            * (3 * text_config.intermediate_size + 6 * text_config.hidden_size)
+            * (3 * widest + 6 * text_config.hidden_size)
             * itemsize
         )
         # Beside the hidden states the device holds the embeddings and head while recording, then one layer at a time.
@@ -287,25 +352,24 @@ def layerwise_saliency(
     )
 
     hidden: List[torch.Tensor] = []
-    arguments: Dict[int, Dict[int, tuple]] = {}
-    checked = set()
+    # Per batch, each decoder layer's arguments, on the host: some, such as Gemma 4's per-layer inputs, differ by batch, and the fit check above leaves no room for them.
+    arguments: List[Dict[int, tuple]] = []
+    first_of_size: Dict[int, int] = {}
+    # Host copies made by the current recording forward, which its layers share.
+    copies: Dict[int, tuple] = {}
 
     def recorder(index):
         def record(states, args, kwargs):
-            size = states.shape[0]
             if index == 0:
                 hidden.append(states if hidden_on_device else states.cpu())
-            seen = arguments.setdefault(size, {})
-            if index not in seen:
-                seen[index] = (args, kwargs)
-            elif size not in checked:
-                # A second batch of the same shape must be given the same arguments, or recording them once per shape is wrong.
-                PACE_LLM_ASSERT(
-                    _same((args, kwargs), seen[index]),
-                    f"decoder layer {index} receives arguments that change from batch to batch, so its layers cannot be calibrated one at a time",
-                )
-                if index == len(real) - 1:
-                    checked.add(size)
+                arguments.append({})
+                copies.clear()
+            batch = len(arguments) - 1
+            recorded = _moved((args, kwargs), "cpu", copies)
+            earlier = first_of_size.setdefault(states.shape[0], batch)
+            if earlier != batch and index in arguments[earlier]:
+                recorded = _shared_where_equal(recorded, arguments[earlier][index])
+            arguments[batch][index] = recorded
 
         return record
 
@@ -321,30 +385,71 @@ def layerwise_saliency(
     finally:
         for index, layer in enumerate(real):
             layers[index] = layer
+    copies.clear()
+
+    ran = set(arguments[0])
+    PACE_LLM_ASSERT(
+        all(set(seen) == ran for seen in arguments),
+        "the model runs different decoder layers for different batches, so its layers cannot be calibrated one at a time",
+    )
+    skipped = [index for index in range(len(real)) if index not in ran]
+    if skipped:
+        PACE_LLM_INFO(
+            f"decoder layers {skipped} do not run on text, so their FFN channels keep their order"
+        )
 
     scores = {}
     with SaliencyAccumulator(model) as accumulator:
         PACE_LLM_ASSERT(
             len(accumulator.blocks) == len(real),
-            f"found {len(accumulator.blocks)} gated FFN blocks in {len(real)} decoder layers; calibration needs one per layer",
+            f"found {len(accumulator.blocks)} FFN blocks in {len(real)} decoder layers; calibration needs one per layer",
         )
         for index, layer in enumerate(
             tqdm(real, desc="Calibrating decoder layers", unit="layer")
         ):
             PACE_LLM_ASSERT(
                 any(
-                    module is accumulator.blocks[index][1] for module in layer.modules()
+                    module is accumulator.blocks[index][1].down_proj
+                    for module in layer.modules()
                 ),
                 f"{accumulator.blocks[index][0]} is not in decoder layer {index}",
             )
+            if index not in ran:
+                continue
             with on_device(layer, device):
                 for batch, states in enumerate(hidden):
-                    args, kwargs = arguments[states.shape[0]][index]
+                    args, kwargs = _moved(arguments[batch][index], device)
+                    _shared_moved((args, kwargs), device)
                     output = layer(states.to(device), *args, **kwargs)
+                    # Shared keys and values wait on the host between replays, so the device holds one batch's at a time.
+                    _shared_moved((args, kwargs), "cpu")
                     output = output[0] if isinstance(output, tuple) else output
                     hidden[batch] = output if hidden_on_device else states.copy_(output)
                 scores[index] = accumulator.score(index)
     return scores
+
+
+def channel_orders(
+    blocks: List[tuple], scores: Dict[int, torch.Tensor]
+) -> Dict[int, torch.Tensor]:
+    """
+    Each block's channel order: most salient first, or unchanged for a block in a layer that never ran.
+
+    Args:
+        blocks: The model's FFN blocks, as `find_ffn_blocks` returns them.
+        scores: Block index to saliency scores, from `layerwise_saliency`.
+
+    Returns:
+        dict: Block index to channel permutation.
+    """
+    return {
+        index: (
+            channel_order(scores[index])
+            if index in scores
+            else torch.arange(block.down_proj.in_features)
+        )
+        for index, (_, block) in enumerate(blocks)
+    }
 
 
 def calibrate(config: StepCalibrationConfig) -> str:
@@ -360,34 +465,30 @@ def calibrate(config: StepCalibrationConfig) -> str:
         str: The output directory.
     """
     require_gpu("STeP calibration")
+    use_expandable_segments()
     device = torch.device(config.device)
     if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
+    source = supported_config(config.model_name_or_path)
     PACE_LLM_INFO(f"loading {config.model_name_or_path}")
 
     # The tokenizer saved with the checkpoint keeps the corrected pre-tokenizer.
-    tokenizer = AutoTokenizer.from_pretrained(
-        config.model_name_or_path, fix_mistral_regex=True
-    )
-    source = AutoConfig.from_pretrained(config.model_name_or_path)
+    tokenizer = load_tokenizer(config.model_name_or_path)
+    check_tokenizer(tokenizer, source)
     dtype = getattr(resolve_text_config(source), "dtype", None) or torch.bfloat16
+    check_dtype(source, dtype)
     model = load_model(config.model_name_or_path, dtype)
     model.eval()
 
-    blocks = find_gated_mlps(model)
+    blocks = find_ffn_blocks(model)
     PACE_LLM_ASSERT(
         len(blocks) > 0,
-        "found no dense gate/up/down FFN blocks to calibrate. Mixture-of-experts and non-gated FFNs are not supported by STeP calibration.",
+        "found no dense FFN blocks to calibrate; mixture-of-experts FFNs are not supported by STeP calibration",
     )
-    for name, block in blocks:
-        for projection in ("gate_proj", "up_proj", "down_proj"):
-            PACE_LLM_ASSERT(
-                getattr(block, projection).bias is None,
-                f"{name}.{projection} has a bias, which STeP cannot split",
-            )
-    channels = blocks[0][1].up_proj.out_features
+    widths = sorted({block.down_proj.in_features for _, block in blocks})
+    channels = str(widths[0]) if len(widths) == 1 else f"{widths[0]} to {widths[-1]}"
     PACE_LLM_INFO(
-        f"{len(blocks)} FFN blocks, {channels} channels each, calibrating on {device}"
+        f"{len(blocks)} FFN blocks of {channels} channels, calibrating on {device}"
     )
 
     dataset = CalibrationDataset(
@@ -402,11 +503,7 @@ def calibrate(config: StepCalibrationConfig) -> str:
     torch.cuda.empty_cache()
 
     PACE_LLM_INFO(f"writing reordered checkpoint to {config.output_dir}")
-    save_reordered(
-        model,
-        {index: channel_order(scores[index]) for index in range(len(blocks))},
-        config.output_dir,
-    )
+    save_reordered(model, channel_orders(blocks, scores), config.output_dir)
     tokenizer.save_pretrained(config.output_dir)
 
     return config.output_dir

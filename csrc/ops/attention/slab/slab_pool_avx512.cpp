@@ -11,9 +11,12 @@
  ******************************************************************************/
 
 #include <omp.h>
+#include <ops/attention/slab/attn_dispatch.h>
 #include <ops/attention/slab/dpbf16_kernels.h>
+#include <ops/attention/slab/dpfp16_kernels.h>
 #include <ops/attention/slab/slab_kernels.h>
 #include <ops/attention/slab/slab_pool.h>
+#include <utils/utils.h>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -31,7 +34,6 @@
 namespace pace {
 namespace kernels {
 
-// L2 Cache Detection
 namespace {
 
 int64_t read_sysfs_cache_size(const char* path) {
@@ -91,7 +93,10 @@ void check_pool_block_indices(
 
 } // namespace
 
-int64_t autotune_block_size(int64_t num_kv_heads, int64_t head_dim) {
+int64_t autotune_block_size(
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    int64_t elem_size) {
   if (const char* env_block_size = std::getenv("SLAB_BLOCK_SIZE")) {
     char* end = nullptr;
     const int64_t block_size = std::strtoll(env_block_size, &end, 10);
@@ -101,6 +106,7 @@ int64_t autotune_block_size(int64_t num_kv_heads, int64_t head_dim) {
         "SLAB_BLOCK_SIZE must be a positive multiple of 16 no greater than 256");
     return block_size;
   }
+  TORCH_CHECK(elem_size > 0, "autotune_block_size: elem_size must be > 0");
   int64_t l2_size =
       read_sysfs_cache_size("/sys/devices/system/cpu/cpu0/cache/index2/size");
 #ifdef __x86_64__
@@ -109,7 +115,7 @@ int64_t autotune_block_size(int64_t num_kv_heads, int64_t head_dim) {
 #endif
   if (l2_size == 0)
     return 64;
-  int64_t bytes_per_token = 2 * num_kv_heads * head_dim * sizeof(at::BFloat16);
+  int64_t bytes_per_token = 2 * num_kv_heads * head_dim * elem_size;
   int64_t target_bytes = l2_size / 4;
 
   for (int64_t block_size : {256, 128, 64, 32}) {
@@ -122,12 +128,12 @@ int64_t autotune_block_size(int64_t num_kv_heads, int64_t head_dim) {
   return 32;
 }
 
-// Constructor
 SlabPool::SlabPool(
     int64_t total_blocks,
     int64_t num_kv_heads,
     int64_t head_dim,
-    int64_t block_size) {
+    int64_t block_size,
+    at::ScalarType dtype) {
   TORCH_CHECK(
       total_blocks > 0,
       "SlabPool: total_blocks=",
@@ -152,18 +158,29 @@ SlabPool::SlabPool(
       head_dim,
       " exceeds PartialSoftmax buffer size (512) and is currently not supported");
 
+  TORCH_CHECK(
+      dtype == at::kBFloat16 || dtype == at::kHalf,
+      "SlabPool: dtype must be bfloat16 or float16, got ",
+      dtype);
+  if (dtype == at::kHalf) {
+    TORCH_CHECK(
+        cpu_has_avx512fp16(),
+        "SlabPool: float16 requires AVX512_FP16 on this CPU");
+  }
+
   this->total_blocks = total_blocks;
   this->block_size = block_size;
   this->num_kv_heads = num_kv_heads;
   this->head_dim = head_dim;
   this->allocated_blocks = 0;
+  this->pool_dtype = dtype;
 
   const char* layout_env = std::getenv("SLAB_LAYOUT");
   this->block_major =
       (layout_env != nullptr && std::string(layout_env) == "block_major");
 
   auto options = at::TensorOptions()
-                     .dtype(at::kBFloat16)
+                     .dtype(this->pool_dtype)
                      .device(at::kCPU)
                      .requires_grad(false);
 
@@ -180,6 +197,8 @@ SlabPool::SlabPool(
   }
   this->pool_kv_offset = block_size * head_dim;
 
+  // Default cap lets a single decode sequence's num_kv_heads groups fill all
+  // threads; attention() lowers sp further as more sequences decode.
   {
     int64_t num_threads = omp_get_max_threads();
     const char* env_ms = std::getenv("SLAB_MAX_SPLITS");
@@ -192,12 +211,13 @@ SlabPool::SlabPool(
       this->splitk_max_splits = 2;
   }
 
-  // Pre-allocate Split-K partials: num_threads * SLAB_MAX_REP entries.
-  // Avoids 1MB heap allocation per attention call.
-  // Invariant: the Split-K heuristic (sp >= 4, gqa_items < num_threads)
-  // ensures total_partials <= num_threads * n_rep <= num_threads *
+  // Pre-allocate Split-K partials: num_threads * SLAB_MAX_REP entries, so
+  // attention() does no per-call heap allocation for them.
+  // Invariant: attention() takes Split-K only when gqa_items < num_threads / 2
+  // and caps sp at floor(num_threads / gqa_items), so total_partials <=
+  // gqa_items * sp * n_rep <= num_threads * n_rep <= num_threads *
   // SLAB_MAX_REP. The TORCH_CHECK in attention() catches overflow at runtime.
-  // If splitk_max_splits or the sp threshold changes, re-evaluate this sizing.
+  // If the Split-K dispatch in attention() changes, re-evaluate this sizing.
   {
     int64_t num_threads = omp_get_max_threads();
     this->splitk_partials_buf.resize(
@@ -214,13 +234,11 @@ SlabPool::SlabPool(
   }
 }
 
-// Pool Query
 int64_t SlabPool::get_free_block_count() {
   std::lock_guard<std::mutex> lock(pool_mutex);
   return static_cast<int64_t>(free_list.size());
 }
 
-// Sequence Management
 void SlabPool::create_sequence(int64_t seq_id, int64_t max_seq_len) {
   int64_t blocks_needed = (max_seq_len + block_size - 1) / block_size;
 
@@ -320,7 +338,6 @@ int64_t SlabPool::get_sequence_length(int64_t sequence_id) {
   return it->second.seq_len;
 }
 
-// Block Allocation (private)
 int64_t SlabPool::allocate_block(int64_t sequence_id, int64_t block_index) {
   std::lock_guard<std::mutex> lock(pool_mutex);
 
@@ -337,7 +354,6 @@ int64_t SlabPool::allocate_block(int64_t sequence_id, int64_t block_index) {
   return block_idx;
 }
 
-// Expose block indices for prefix caching
 std::vector<int64_t> SlabPool::get_block_indices(int64_t sequence_id) {
   std::lock_guard<std::mutex> lock(sequence_mutex);
   auto it = sequences.find(sequence_id);
@@ -360,7 +376,6 @@ void SlabPool::reserve_blocks(int64_t sequence_id, int64_t num_blocks) {
   }
 }
 
-// Zero-copy prefix assignment: reference existing pool blocks
 void SlabPool::assign_prefix_blocks(
     int64_t dst_sequence_id,
     const std::vector<int64_t>& pool_block_indices,
@@ -428,7 +443,6 @@ void SlabPool::assign_prefix_blocks(
   dst.seq_len = num_tokens;
 }
 
-// Repoint one logical block of a sequence at another physical pool block.
 void SlabPool::reassign_block(
     int64_t sequence_id,
     int64_t block_pos,
@@ -448,7 +462,6 @@ void SlabPool::reassign_block(
   seq.block_indices[block_pos] = new_pool_block;
 }
 
-// Mark blocks as retained (not freed on remove_sequence)
 int64_t SlabPool::retain_blocks(
     const std::vector<int64_t>& pool_block_indices) {
   check_pool_block_indices(pool_block_indices, total_blocks);
@@ -467,7 +480,6 @@ int64_t SlabPool::retain_blocks(
   return newly_retained;
 }
 
-// Release previously retained blocks
 void SlabPool::release_retained_blocks(
     const std::vector<int64_t>& pool_block_indices) {
   check_pool_block_indices(pool_block_indices, total_blocks);
@@ -482,23 +494,21 @@ void SlabPool::release_retained_blocks(
   }
 }
 
-// Unified Cache Update -- handles 3D [T, KV, D] and 4D [B, S, KV, D]
-void SlabPool::cache_update(
+template <typename scalar_t>
+void SlabPool::cache_update_typed(
     const std::vector<int64_t>& sequence_ids,
     const at::Tensor& keys,
     const at::Tensor& values,
     const std::vector<int64_t>& token_counts) {
+  SlabPool* self = this;
   const int64_t n_seq = static_cast<int64_t>(sequence_ids.size());
-  const int64_t bsize = this->block_size;
+  const int64_t bsize = self->block_size;
 
-  // Detect input layout and extract dimensions
   const bool is_4d = (keys.dim() == 4);
   const int64_t n_kv_heads = is_4d ? keys.size(2) : keys.size(1);
   const int64_t hdim = is_4d ? keys.size(3) : keys.size(2);
-  const int64_t new_tokens_max =
-      is_4d ? keys.size(1) : 0; // only meaningful for 4D
+  const int64_t new_tokens_max = is_4d ? keys.size(1) : 0;
 
-  // Detect single-token decode: check tensor shape (4D) or token_counts (3D)
   bool all_single = false;
   if (is_4d && new_tokens_max == 1) {
     all_single = true;
@@ -510,7 +520,6 @@ void SlabPool::cache_update(
   }
 
   if (all_single) {
-    // DECODE FAST-PATH: single token per sequence
     struct DecodeInfo {
       SequenceState* seq;
       int64_t pool_blk;
@@ -519,17 +528,18 @@ void SlabPool::cache_update(
     std::vector<DecodeInfo> dinfos(static_cast<size_t>(n_seq));
 
     {
-      std::lock_guard<std::mutex> lock(sequence_mutex);
+      std::lock_guard<std::mutex> lock(self->sequence_mutex);
       for (int64_t i = 0; i < n_seq; ++i) {
-        auto it = sequences.find(sequence_ids[i]);
-        TORCH_CHECK(it != sequences.end(), "SlabPool: sequence not found");
+        auto it = self->sequences.find(sequence_ids[i]);
+        TORCH_CHECK(
+            it != self->sequences.end(), "SlabPool: sequence not found");
         SequenceState& seq = it->second;
         TORCH_CHECK(
             seq.seq_len + 1 <= seq.max_seq_len,
             "SlabPool: sequence would exceed max_seq_len");
         int64_t target_blk = seq.seq_len / bsize;
         if (target_blk >= static_cast<int64_t>(seq.block_indices.size())) {
-          int64_t new_block = allocate_block(sequence_ids[i], target_blk);
+          int64_t new_block = self->allocate_block(sequence_ids[i], target_blk);
           seq.block_indices.push_back(new_block);
         }
         dinfos[i].seq = &seq;
@@ -538,13 +548,13 @@ void SlabPool::cache_update(
       }
     }
 
-    const at::BFloat16* key_ptr = keys.data_ptr<at::BFloat16>();
-    const at::BFloat16* val_ptr = values.data_ptr<at::BFloat16>();
-    at::BFloat16* pool_ptr = pool_tensor.data_ptr<at::BFloat16>();
+    const scalar_t* key_ptr = keys.data_ptr<scalar_t>();
+    const scalar_t* val_ptr = values.data_ptr<scalar_t>();
+    scalar_t* pool_ptr = self->pool_tensor.data_ptr<scalar_t>();
 
-    const int64_t ph = this->pool_head_stride;
-    const int64_t pb = this->pool_blk_stride;
-    const int64_t pvo = this->pool_kv_offset;
+    const int64_t ph = self->pool_head_stride;
+    const int64_t pb = self->pool_blk_stride;
+    const int64_t pvo = self->pool_kv_offset;
 
     const int64_t key_batch_stride = is_4d ? keys.stride(0) : n_kv_heads * hdim;
     const int64_t key_head_stride = is_4d ? keys.stride(2) : hdim;
@@ -554,7 +564,7 @@ void SlabPool::cache_update(
 
     const int64_t total_work = n_seq * n_kv_heads;
     const int64_t total_bytes =
-        total_work * hdim * int64_t(sizeof(at::BFloat16)) * 2;
+        total_work * hdim * int64_t(sizeof(scalar_t)) * 2;
 
 #pragma omp parallel for schedule(static) if (total_bytes > 64 * 1024)
     for (int64_t wi = 0; wi < total_work; ++wi) {
@@ -562,29 +572,27 @@ void SlabPool::cache_update(
       const int64_t h = wi % n_kv_heads;
       const DecodeInfo& di = dinfos[i];
 
-      at::BFloat16* dst_k =
+      scalar_t* dst_k =
           pool_ptr + h * ph + di.pool_blk * pb + di.pos_in_blk * hdim;
-      at::BFloat16* dst_v = dst_k + pvo;
+      scalar_t* dst_v = dst_k + pvo;
 
-      const at::BFloat16* src_k =
+      const scalar_t* src_k =
           key_ptr + i * key_batch_stride + h * key_head_stride;
-      const at::BFloat16* src_v =
+      const scalar_t* src_v =
           val_ptr + i * val_batch_stride + h * val_head_stride;
 
-      dpbf16::copy_bf16_avx512(dst_k, src_k, hdim);
-      dpbf16::copy_bf16_avx512(dst_v, src_v, hdim);
+      attn::copy_avx512<scalar_t>(dst_k, src_k, hdim);
+      attn::copy_avx512<scalar_t>(dst_v, src_v, hdim);
     }
 
     {
-      std::lock_guard<std::mutex> lock(sequence_mutex);
+      std::lock_guard<std::mutex> lock(self->sequence_mutex);
       for (int64_t i = 0; i < n_seq; ++i)
         dinfos[i].seq->seq_len += 1;
     }
     return;
   }
 
-  // GENERAL MULTI-TOKEN PATH
-  // Derive per-sequence token counts
   const int64_t uniform_tokens = is_4d ? keys.size(1) : 0;
   const bool use_uniform = is_4d && token_counts.empty();
 
@@ -607,10 +615,10 @@ void SlabPool::cache_update(
   std::vector<SeqInfo> infos(static_cast<size_t>(n_seq));
 
   {
-    std::lock_guard<std::mutex> lock(sequence_mutex);
+    std::lock_guard<std::mutex> lock(self->sequence_mutex);
     for (int64_t i = 0; i < n_seq; ++i) {
-      auto it = sequences.find(sequence_ids[i]);
-      TORCH_CHECK(it != sequences.end(), "SlabPool: sequence not found");
+      auto it = self->sequences.find(sequence_ids[i]);
+      TORCH_CHECK(it != self->sequences.end(), "SlabPool: sequence not found");
       SequenceState* seq = &it->second;
       int64_t nt = use_uniform   ? uniform_tokens
           : token_counts.empty() ? (keys.size(is_4d ? 1 : 0) / n_seq)
@@ -629,22 +637,21 @@ void SlabPool::cache_update(
       int64_t last_blk = (new_seq_len - 1) / bsize;
       for (int64_t blk = first_blk; blk <= last_blk; ++blk) {
         if (blk >= static_cast<int64_t>(seq->block_indices.size())) {
-          int64_t new_block = allocate_block(sequence_ids[i], blk);
+          int64_t new_block = self->allocate_block(sequence_ids[i], blk);
           seq->block_indices.push_back(new_block);
         }
       }
     }
   }
 
-  const at::BFloat16* key_ptr = keys.data_ptr<at::BFloat16>();
-  const at::BFloat16* val_ptr = values.data_ptr<at::BFloat16>();
-  at::BFloat16* pool_ptr = pool_tensor.data_ptr<at::BFloat16>();
+  const scalar_t* key_ptr = keys.data_ptr<scalar_t>();
+  const scalar_t* val_ptr = values.data_ptr<scalar_t>();
+  scalar_t* pool_ptr = self->pool_tensor.data_ptr<scalar_t>();
 
-  const int64_t ph = this->pool_head_stride;
-  const int64_t pb = this->pool_blk_stride;
-  const int64_t pvo = this->pool_kv_offset;
+  const int64_t ph = self->pool_head_stride;
+  const int64_t pb = self->pool_blk_stride;
+  const int64_t pvo = self->pool_kv_offset;
 
-  // Source strides: use tensor strides for 4D, computed for 3D
   const int64_t src_batch_stride = is_4d ? keys.stride(0) : 0;
   const int64_t src_seq_stride = is_4d ? keys.stride(1) : n_kv_heads * hdim;
   const int64_t src_head_stride = is_4d ? keys.stride(2) : hdim;
@@ -652,7 +659,6 @@ void SlabPool::cache_update(
   const int64_t vsrc_seq_stride = is_4d ? values.stride(1) : n_kv_heads * hdim;
   const int64_t vsrc_head_stride = is_4d ? values.stride(2) : hdim;
 
-  // For 3D, compute per-sequence source token offsets via prefix sum
   std::vector<int64_t> seq_tok_offset(static_cast<size_t>(n_seq), 0);
   if (!is_4d) {
     int64_t off = 0;
@@ -666,7 +672,7 @@ void SlabPool::cache_update(
   for (int64_t i = 0; i < n_seq; ++i)
     total_tokens += infos[i].new_tokens;
   const int64_t prefill_bytes =
-      total_tokens * n_kv_heads * hdim * int64_t(sizeof(at::BFloat16)) * 2;
+      total_tokens * n_kv_heads * hdim * int64_t(sizeof(scalar_t)) * 2;
 
 #pragma omp parallel for schedule(static) if (prefill_bytes > 64 * 1024)
   for (int64_t wi = 0; wi < n_seq * n_kv_heads; ++wi) {
@@ -674,13 +680,11 @@ void SlabPool::cache_update(
     const int64_t h = wi % n_kv_heads;
     const auto& info = infos[i];
 
-    // Source base pointer for this sequence and head.
-    // src_offset skips left-padding tokens in 4D input.
-    const at::BFloat16* k_seq_base = is_4d
+    const scalar_t* k_seq_base = is_4d
         ? (key_ptr + i * src_batch_stride + info.src_offset * src_seq_stride +
            h * src_head_stride)
         : (key_ptr + seq_tok_offset[i] * src_seq_stride + h * src_head_stride);
-    const at::BFloat16* v_seq_base = is_4d
+    const scalar_t* v_seq_base = is_4d
         ? (val_ptr + i * vsrc_batch_stride + info.src_offset * vsrc_seq_stride +
            h * vsrc_head_stride)
         : (val_ptr + seq_tok_offset[i] * vsrc_seq_stride +
@@ -692,19 +696,31 @@ void SlabPool::cache_update(
       int64_t pos_in_blk = global_pos % bsize;
       int64_t pool_blk = info.seq->block_indices[blk_idx];
 
-      at::BFloat16* dst_k =
-          pool_ptr + h * ph + pool_blk * pb + pos_in_blk * hdim;
-      at::BFloat16* dst_v = dst_k + pvo;
+      scalar_t* dst_k = pool_ptr + h * ph + pool_blk * pb + pos_in_blk * hdim;
+      scalar_t* dst_v = dst_k + pvo;
 
-      dpbf16::copy_bf16_avx512(dst_k, k_seq_base + t * src_seq_stride, hdim);
-      dpbf16::copy_bf16_avx512(dst_v, v_seq_base + t * vsrc_seq_stride, hdim);
+      attn::copy_avx512<scalar_t>(dst_k, k_seq_base + t * src_seq_stride, hdim);
+      attn::copy_avx512<scalar_t>(
+          dst_v, v_seq_base + t * vsrc_seq_stride, hdim);
     }
   }
 
   {
-    std::lock_guard<std::mutex> lock(sequence_mutex);
+    std::lock_guard<std::mutex> lock(self->sequence_mutex);
     for (int64_t i = 0; i < n_seq; ++i)
       infos[i].seq->seq_len += infos[i].new_tokens;
+  }
+}
+
+void SlabPool::cache_update(
+    const std::vector<int64_t>& sequence_ids,
+    const at::Tensor& keys,
+    const at::Tensor& values,
+    const std::vector<int64_t>& token_counts) {
+  if (this->pool_dtype == at::kHalf) {
+    cache_update_typed<at::Half>(sequence_ids, keys, values, token_counts);
+  } else {
+    cache_update_typed<at::BFloat16>(sequence_ids, keys, values, token_counts);
   }
 }
 

@@ -241,6 +241,15 @@ def _compute_pad_lens(positions: torch.Tensor, seq_len: int) -> torch.Tensor:
     return seq_len - (positions[:, -1] + 1)
 
 
+def _dtype_ok_for_brgemm_prefill(dtype: torch.dtype) -> bool:
+    """BF16 always; FP16 only when the host has AVX512_FP16."""
+    if dtype == torch.bfloat16:
+        return True
+    if dtype == torch.float16:
+        return bool(torch.ops.pace.cpu_has_avx512fp16())
+    return False
+
+
 def _can_use_brgemm_prefill(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -252,10 +261,10 @@ def _can_use_brgemm_prefill(
     Padding is handled inside the C++ op via per-sequence query_lens,
     so no padding check is needed here.
     """
-    # Take batched SDPA path for smaller inputs, non-bf16, sinks, sliding window
+    # Batched SDPA for short prompts, unsupported dtypes, sinks, sliding window
     if (
         query.size(2) < 512
-        or query.dtype != torch.bfloat16
+        or not _dtype_ok_for_brgemm_prefill(query.dtype)
         or sinks is not None
         or sliding_window > 0
         or query.size(1) % key.size(1) != 0
@@ -313,7 +322,7 @@ class ContiguousAttentionBackend(AttentionBackend):
     ):
         super().__init__()
         use_gqa = num_heads != num_kv_heads
-        self._use_jit = attn_backend == AttentionBackendType.JIT
+        self._use_onednn = attn_backend == AttentionBackendType.ONEDNN
         self._has_sliding = sliding_window is not None and sliding_window > 0
         self._has_chunk = chunk_size is not None and chunk_size > 0
         self._has_sinks = sinks is not None
@@ -326,9 +335,11 @@ class ContiguousAttentionBackend(AttentionBackend):
         )
         self._mask_cache = MaskCache()
 
-        if self._use_jit:
-            self._attn_fn = self._jit_gqa if use_gqa else self._jit_mha
-            self._attn_list_fn = self._jit_gqa_list if use_gqa else self._jit_mha_list
+        if self._use_onednn:
+            self._attn_fn = self._onednn_gqa if use_gqa else self._onednn_mha
+            self._attn_list_fn = (
+                self._onednn_gqa_list if use_gqa else self._onednn_mha_list
+            )
         else:
             self._enable_gqa = use_gqa
             self._attn_fn = self._native_sdpa
@@ -366,7 +377,7 @@ class ContiguousAttentionBackend(AttentionBackend):
             or self._has_sliding
             or self._has_chunk
             or self._has_sinks
-            or (q_len > 1 and (self._use_jit or kv_len > q_len))
+            or (q_len > 1 and (self._use_onednn or kv_len > q_len))
         )
         if not needs_mask:
             return None
@@ -598,18 +609,18 @@ class ContiguousAttentionBackend(AttentionBackend):
 
         return self._attn_list_fn(Q_list, K_list, V_list, mask_list)
 
-    # Only `_native_sdpa` consults `self._is_causal`. The JIT kernels take
+    # Only `_native_sdpa` consults `self._is_causal`. The ONEDNN kernels take
     # no causal flag at all -- `multi_head_attention` is always called with
     # False and `grouped_query_attention` has no such parameter -- so on those
     # paths causality is carried entirely by the explicit mask `_get_mask`
     # builds. SDPA is the exception because it offers an `is_causal` shortcut
     # that applies a triangular mask of its own, which an encoder must not get.
-    def _jit_mha(self, Q, K, V, mask):
+    def _onednn_mha(self, Q, K, V, mask):
         return torch.ops.pace.multi_head_attention(
             Q.contiguous(), K.contiguous(), V.contiguous(), mask, False
         )
 
-    def _jit_gqa(self, Q, K, V, mask):
+    def _onednn_gqa(self, Q, K, V, mask):
         return torch.ops.pace.grouped_query_attention(
             Q.contiguous(), K.contiguous(), V.contiguous(), mask
         )
@@ -629,7 +640,7 @@ class ContiguousAttentionBackend(AttentionBackend):
             enable_gqa=self._enable_gqa,
         )
 
-    def _jit_mha_list(self, Q_list, K_list, V_list, mask_list):
+    def _onednn_mha_list(self, Q_list, K_list, V_list, mask_list):
         resolved = self._resolve_list_masks(Q_list, mask_list)
         return torch.ops.pace.multi_head_attention_list(
             [q.contiguous() for q in Q_list],
@@ -639,7 +650,7 @@ class ContiguousAttentionBackend(AttentionBackend):
             False,
         )
 
-    def _jit_gqa_list(self, Q_list, K_list, V_list, mask_list):
+    def _onednn_gqa_list(self, Q_list, K_list, V_list, mask_list):
         resolved = self._resolve_list_masks(Q_list, mask_list)
         return torch.ops.pace.grouped_query_attention_list(
             [q.contiguous() for q in Q_list],

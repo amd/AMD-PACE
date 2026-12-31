@@ -21,20 +21,33 @@ from pace.ops.moe import MoEConfig  # noqa: F401 — re-exported for model files
 
 from pace.llm.ops import LLMOperatorType, BackendType
 from pace.llm.attention import AttentionBackendType, KVCacheType
-from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_WARNING
+from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_DEBUG, PACE_LLM_WARNING
 
 CACHE_COMPATIBLE_ATTENTION = {
-    KVCacheType.DYNAMIC: {AttentionBackendType.JIT, AttentionBackendType.NATIVE},
-    KVCacheType.BMC: {AttentionBackendType.JIT, AttentionBackendType.NATIVE},
+    KVCacheType.DYNAMIC: {AttentionBackendType.ONEDNN, AttentionBackendType.NATIVE},
+    KVCacheType.BMC: {AttentionBackendType.ONEDNN, AttentionBackendType.NATIVE},
     KVCacheType.SLAB_POOL: {AttentionBackendType.SLAB},
     KVCacheType.PAGED: {AttentionBackendType.PAGED},
 }
 
 CACHE_DEFAULT_ATTENTION = {
-    KVCacheType.DYNAMIC: AttentionBackendType.JIT,
-    KVCacheType.BMC: AttentionBackendType.JIT,
+    KVCacheType.DYNAMIC: AttentionBackendType.ONEDNN,
+    KVCacheType.BMC: AttentionBackendType.ONEDNN,
     KVCacheType.SLAB_POOL: AttentionBackendType.SLAB,
     KVCacheType.PAGED: AttentionBackendType.PAGED,
+}
+
+# Default operator backends. OperatorConfig.finalize() fills any unset
+# operator from this mapping.
+DEFAULT_LLM_BACKENDS = {
+    LLMOperatorType.QKVProjection: BackendType.TPP,
+    LLMOperatorType.OutProjection: BackendType.TPP,
+    LLMOperatorType.LMHead: BackendType.TPP,
+    LLMOperatorType.MLP: BackendType.TPP,
+    LLMOperatorType.Norm: BackendType.AVX512,
+    LLMOperatorType.RoPE: BackendType.AVX512,
+    LLMOperatorType.Attention: AttentionBackendType.SLAB,
+    LLMOperatorType.GatedDeltaNet: BackendType.NATIVE,
 }
 
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4/vllm/model_executor/sampling_metadata.py#L13
@@ -379,6 +392,15 @@ class SamplingConfig(object):
             math.isfinite(self.frequency_penalty),
             f"frequency_penalty must be finite, got: {self.frequency_penalty}",
         )
+        if self.sampling_seed is not None:
+            PACE_LLM_ASSERT(
+                isinstance(self.sampling_seed, int),
+                f"seed should be of type int, got: {type(self.sampling_seed)}",
+            )
+            PACE_LLM_ASSERT(
+                0 <= self.sampling_seed <= 2**64 - 1,
+                f"seed should be between 0 and 2**64 - 1, got: {self.sampling_seed}",
+            )
 
         # https://github.com/vllm-project/vllm/blob/v0.6.4/vllm/model_executor/sampling_metadata.py#L413
         # NOTE: Zero temperature means deterministic sampling
@@ -399,7 +421,9 @@ class SamplingConfig(object):
             or all(isinstance(item, int) for item in self.eos_token_id),
             f"eos_token_id should be an integer, list of integers or a tensor, got: {type(self.eos_token_id)}",
         )
-        self.eos_token_id = torch.tensor(self.eos_token_id)
+        self.eos_token_id = torch.as_tensor(
+            self.eos_token_id, dtype=torch.long
+        ).flatten()
 
         if self.pad_token_id is not None:
             if isinstance(self.pad_token_id, list):
@@ -487,6 +511,21 @@ class SamplingConfig(object):
         super().__setattr__(name, value)
 
 
+class WeightFormat(Enum):
+    """
+    Format a model keeps its weights in.
+
+    DENSE: every weight in the runtime dtype; quantized checkpoints are
+        dequantized at load.
+    MXFP4: MoE expert weights stay MXFP4 codes and run in the fused MoE engine;
+        everything else is BF16. Selected by dtype="auto" on models that support
+        it (see BaseModel.auto_weight_format).
+    """
+
+    DENSE = "dense"
+    MXFP4 = "mxfp4"
+
+
 # Holds a config for operator to backend mapping like a dictionary
 # e.g. {LLMOperatorType: BackendType}
 class OperatorConfig(UserDict):
@@ -509,6 +548,8 @@ class OperatorConfig(UserDict):
         """
         super().__init__(**kwargs)
         self._finalized = False
+        # Set per model by init_model from its dtype argument.
+        self.weight_format = WeightFormat.DENSE
 
     def finalize(self, cache_type=None):
         """
@@ -547,6 +588,14 @@ class OperatorConfig(UserDict):
                     f"Valid values are: {list(BackendType)}",
                 )
 
+        for key in LLMOperatorType:
+            if key not in self.keys():
+                self[key] = DEFAULT_LLM_BACKENDS[key]
+                PACE_LLM_DEBUG(
+                    f"{key} is not set in the OperatorConfig. "
+                    f"Defaulting to {self[key]}."
+                )
+
         if cache_type is not None:
             user_attn = self.get(LLMOperatorType.Attention)
             compatible = CACHE_COMPATIBLE_ATTENTION.get(cache_type, set())
@@ -559,16 +608,14 @@ class OperatorConfig(UserDict):
                     )
                 self[LLMOperatorType.Attention] = forced
 
-        self.qkv_projection = self.pop(LLMOperatorType.QKVProjection, BackendType.TPP)
-        self.rope = self.pop(LLMOperatorType.RoPE, BackendType.NATIVE)
-        self.attention = self.pop(LLMOperatorType.Attention, AttentionBackendType.SLAB)
-        self.gated_deltanet = self.pop(
-            LLMOperatorType.GatedDeltaNet, BackendType.NATIVE
-        )
-        self.out_projection = self.pop(LLMOperatorType.OutProjection, BackendType.TPP)
-        self.mlp = self.pop(LLMOperatorType.MLP, BackendType.TPP)
-        self.norm = self.pop(LLMOperatorType.Norm, BackendType.JIT)
-        self.lm_head = self.pop(LLMOperatorType.LMHead, BackendType.TPP)
+        self.qkv_projection = self.pop(LLMOperatorType.QKVProjection)
+        self.rope = self.pop(LLMOperatorType.RoPE)
+        self.attention = self.pop(LLMOperatorType.Attention)
+        self.gated_deltanet = self.pop(LLMOperatorType.GatedDeltaNet)
+        self.out_projection = self.pop(LLMOperatorType.OutProjection)
+        self.mlp = self.pop(LLMOperatorType.MLP)
+        self.norm = self.pop(LLMOperatorType.Norm)
+        self.lm_head = self.pop(LLMOperatorType.LMHead)
 
         # These are the extra keys that might not be in the LLMOperatorType
         # but are still valid keys, so make sure they are valid
@@ -609,6 +656,7 @@ class PardSpecDecodeConfig(SpecDecodeConfig):
     pard_token: Optional[torch.Tensor] = None
     num_speculative_tokens: int = 12
     draft_kv_cache_memory_gb: Optional[float] = None
+    pard2_mode: str = "auto"
 
     def merge_and_verify(
         self,
@@ -628,6 +676,10 @@ class PardSpecDecodeConfig(SpecDecodeConfig):
             and self.num_speculative_tokens > 0,
             f"num_speculative_tokens should be a positive integer, got: {self.num_speculative_tokens} "
             f"of type {type(self.num_speculative_tokens)}",
+        )
+        PACE_LLM_ASSERT(
+            self.pard2_mode in {"auto", "independent", "dependent"},
+            "pard2_mode must be 'auto', 'independent', or 'dependent'.",
         )
 
     def __str__(self):

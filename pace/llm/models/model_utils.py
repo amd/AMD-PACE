@@ -1,10 +1,11 @@
 # *******************************************************************************
-# Modifications Copyright (c) 2025 Advanced Micro Devices, Inc. All rights
+# Modifications Copyright (c) 2026 Advanced Micro Devices, Inc. All rights
 # reserved. Notified per clause 4(b) of the license.
 # Portions of this file consist of AI-generated content
 # *******************************************************************************
 
 import os
+import copy
 import json
 import contextlib
 from typing import Union, Optional
@@ -14,7 +15,7 @@ import torch
 import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedTokenizerBase
-from transformers import AutoConfig, AutoTokenizer
+from transformers import AutoConfig
 from transformers.utils import (
     WEIGHTS_NAME,
     WEIGHTS_INDEX_NAME,
@@ -22,10 +23,33 @@ from transformers.utils import (
     SAFE_WEIGHTS_INDEX_NAME,
 )
 
-from pace.llm.configs import OperatorConfig
+from pace.llm.configs import OperatorConfig, WeightFormat
+from pace.llm.models.hf_utils import load_tokenizer
 from pace.llm.models.model_list import get_encoder_model_class, get_model_class
 from pace.llm.models.base_model import BaseModel
+from pace.utils.dtype import is_auto_dtype, runtime_dtype
 from pace.utils.logging import PACE_LLM_INFO
+
+
+def _release_freed_heap() -> None:
+    """Return heap pages freed during weight load/preprocess to the OS.
+
+    The allocator otherwise keeps the large transient load buffers cached, e.g.
+    ~27 GB for gpt-oss-20b with MXFP4 experts under tcmalloc.
+    """
+    import ctypes
+
+    try:
+        glob = ctypes.CDLL(None)
+        if hasattr(glob, "MallocExtension_ReleaseFreeMemory"):
+            glob.MallocExtension_ReleaseFreeMemory()
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 # The set_default_torch_dtype and no_init_weights (slightly modified)
@@ -175,12 +199,13 @@ def load_weights(
     )
     model.load_weights(weight_iterator)
     model.preprocess_weights()
+    _release_freed_heap()
     return model
 
 
 def init_model(
     model_path: Union[str, os.PathLike],
-    dtype: Optional[torch.dtype] = torch.bfloat16,
+    dtype: Union[torch.dtype, str] = torch.bfloat16,
     opconfig: Optional[OperatorConfig] = None,
     disable_tqdm: Optional[bool] = False,
     encoder: bool = False,
@@ -191,7 +216,10 @@ def init_model(
 
     Args:
         model_path: Path to the model checkpoint.
-        dtype: Data type to initialize the model with.
+        dtype: Data type to initialize the model with. "auto" runs in bfloat16
+            and keeps weights in a compact format when the model supports one
+            for this checkpoint (BaseModel.auto_weight_format), e.g. MXFP4
+            experts for gpt-oss. An explicit dtype dequantizes everything.
         encoder: If True, resolve ``architectures[0]`` against the encoder
             table (``EmbeddingModel``). If False, against the decoder table
             (``LLMModel`` / generation backend).
@@ -205,6 +233,20 @@ def init_model(
     PACE_LLM_INFO(f"Creating the model: {model_arch}")
     resolver = get_encoder_model_class if encoder else get_model_class
     model_class = resolver(model_arch)
+
+    weight_format = WeightFormat.DENSE
+    if is_auto_dtype(dtype) and opconfig is not None:
+        weight_format = model_class.auto_weight_format(model_config, opconfig)
+        PACE_LLM_INFO(
+            f"dtype 'auto': {model_arch} runs in bfloat16"
+            + (" with MXFP4 MoE experts" if weight_format == WeightFormat.MXFP4 else "")
+        )
+    if opconfig is not None:
+        # Copied: the caller's OperatorConfig may also build other models, such
+        # as a speculative draft model.
+        opconfig = copy.copy(opconfig)
+        opconfig.weight_format = weight_format
+    dtype = runtime_dtype(dtype)
 
     with set_default_torch_dtype(dtype):
         with no_init_weights():
@@ -230,17 +272,11 @@ def get_tokenizer(
         Tokenizer.
     """
 
-    # fix_mistral_regex only changes Mistral tokenizers saved with the faulty pre-tokenizer regex.
     try:
         # If tokenizer path is specificed, it gets priority
-        if tokenizer_path is not None:
-            tokenizer = AutoTokenizer.from_pretrained(
-                tokenizer_path, fix_mistral_regex=True
-            )
-        else:
-            tokenizer = AutoTokenizer.from_pretrained(
-                model_path, fix_mistral_regex=True
-            )
+        tokenizer = load_tokenizer(
+            tokenizer_path if tokenizer_path is not None else model_path
+        )
     except OSError:
         error_message = "Tokenizer not found at {model_path}"
         if tokenizer_path is not None:

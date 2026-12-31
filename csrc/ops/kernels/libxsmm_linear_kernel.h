@@ -1,5 +1,5 @@
 /******************************************************************************
- * Copyright (c) 2025 Advanced Micro Devices, Inc.
+ * Copyright (c) 2026 Advanced Micro Devices, Inc.
  * All rights reserved.
  * Portions of this file consist of AI-generated content
  ******************************************************************************/
@@ -13,18 +13,12 @@
 namespace pace {
 namespace kernels {
 
-class NoOpActivation {
+template <typename T>
+class NoOpActivationT {
  public:
-  NoOpActivation(long BSb, long Hk, long K, long K2) {}
-
-  template <typename T>
-  void operator()(T* in, T* out) const {}
+  NoOpActivationT(long, long, long, long) {}
+  void operator()(T* /*in*/, T* /*out*/) const {}
 };
-
-using ReLUActivation = ReLUFwdTPP<at::BFloat16>;
-using GeluActivation = GeluFwdTPP<at::BFloat16>;
-using SiLUActivation = SiLUFwdTPP<at::BFloat16>;
-using MulActivation = MulTPP<at::BFloat16, at::BFloat16>;
 
 /**
  * @brief Performs a fully connected layer operation with multiplication.

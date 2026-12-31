@@ -50,7 +50,8 @@ def create_cache(cache_type: KVCacheType, model_config=None, **kwargs) -> Cache:
     Args:
         cache_type: Which KV cache implementation to use.
         model_config: PretrainedConfig (required for SLAB_POOL/PAGED, ignored otherwise).
-        **kwargs: Forwarded to the backend constructor (e.g. kv_cache_memory_gb).
+        **kwargs: Forwarded to the backend constructor (e.g. kv_cache_memory_gb,
+            dtype).
     """
     if cache_type in (KVCacheType.DYNAMIC, KVCacheType.BMC):
         return ContiguousCache(cache_type)
@@ -97,7 +98,7 @@ class Attention(nn.Module):
                 f"(got chunk_size={chunk_size}, sliding_window={sliding_window})."
             )
 
-        if attn_backend in (AttentionBackendType.JIT, AttentionBackendType.NATIVE):
+        if attn_backend in (AttentionBackendType.ONEDNN, AttentionBackendType.NATIVE):
             self._backend = ContiguousAttentionBackend(
                 num_heads,
                 num_kv_heads,

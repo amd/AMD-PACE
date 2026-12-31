@@ -4,7 +4,7 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from functools import partial
 
@@ -33,6 +33,48 @@ _ACT_LINEAR_OPS = {
     "relu": "libxsmmlinear_relu",
 }
 
+# The kernels allocate their intermediate and output buffers on every call. glibc serves an allocation of 32 MiB or
+# more with a new mmap each time, so every thread page-faults the whole buffer again. On a long prompt that costs
+# more than the multiply itself, so the rows are processed in chunks that keep each buffer under that size.
+_CALL_BYTES = 32 * 1024 * 1024
+_CALL_ROWS_MULTIPLE = 128
+
+
+class ChannelWeights(NamedTuple):
+    """
+    The weights of FFN channels moving between the GPU and the CPU.
+
+    Args:
+        gate: Gate rows [channels, d_model], or None for an FFN without a gate.
+        up: Up rows [channels, d_model].
+        down: Down columns [d_model, channels].
+        gate_bias: The gate bias of those channels, or None.
+        up_bias: The up bias of those channels, or None.
+    """
+
+    gate: Optional[torch.Tensor]
+    up: torch.Tensor
+    down: torch.Tensor
+    gate_bias: Optional[torch.Tensor] = None
+    up_bias: Optional[torch.Tensor] = None
+
+
+def rows_per_call(channels: int, d_model: int, dtype: torch.dtype) -> int:
+    """
+    Rows to give the kernels at once, so that no buffer they allocate reaches 32 MiB.
+
+    Args:
+        channels: Residual channels.
+        d_model: Hidden size.
+        dtype: Weight and activation dtype.
+
+    Returns:
+        int: A multiple of 128 rows.
+    """
+    widest = max(channels, d_model) * dtype.itemsize
+    rows = (_CALL_BYTES - 1) // widest // _CALL_ROWS_MULTIPLE * _CALL_ROWS_MULTIPLE
+    return max(_CALL_ROWS_MULTIPLE, rows)
+
 
 def unpack_weight(packed: torch.Tensor) -> torch.Tensor:
     """
@@ -52,11 +94,15 @@ def unpack_weight(packed: torch.Tensor) -> torch.Tensor:
     return restored.reshape(blocks_out * block_size, blocks_in * rows * pair)
 
 
+def _cpu_has_avx512fp16() -> bool:
+    return bool(torch.ops.pace.cpu_has_avx512fp16())
+
+
 class ResidualFFN:
     """
-    The CPU-resident residual of a partitioned gated FFN.
+    The CPU-resident residual of a partitioned FFN.
 
-    Holds the channels that did not fit on the GPU and computes `down(act(gate(x)) * up(x))` over them. Weights are packed into the TPP 5D VNNI layout when their dimensions permit, which is the requirement for the fused `libxsmm_fused_mlp` path.
+    Holds the channels that did not fit on the GPU and computes `down(act(gate(x)) * up(x))` over them, or `down(act(up(x)))` for an FFN without a gate, with the gate and up biases of those channels. The down bias belongs to the whole FFN, so the GPU side adds it. Weights are packed into the TPP 5D VNNI layout when their dimensions permit, which is the requirement for the fused `libxsmm_fused_mlp` path.
 
     The layout is owned by `pace.ops.backends.tpp`; this class reuses it rather than restating it.
     """
@@ -69,6 +115,8 @@ class ResidualFFN:
         activation: str = "silu",
         backend: str = "auto",
         block_size: int = _TPP_BLOCK_SIZE,
+        gate_bias: Optional[torch.Tensor] = None,
+        up_bias: Optional[torch.Tensor] = None,
     ):
         """
         Args:
@@ -78,6 +126,8 @@ class ResidualFFN:
             activation: Activation name from the model config.
             backend: "pace", "torch", or "auto".
             block_size: TPP packing block size.
+            gate_bias: Gate bias [channels], or None.
+            up_bias: Up bias [channels], or None.
         """
         PACE_LLM_ASSERT(
             up.shape == down.T.shape,
@@ -96,11 +146,14 @@ class ResidualFFN:
         self.dtype = up.dtype
         self._channels = up.shape[0]
 
-        kernels_usable = backend != "torch" and self.dtype == torch.bfloat16
+        pace_dtype_ok = self.dtype == torch.bfloat16 or (
+            self.dtype == torch.float16 and _cpu_has_avx512fp16()
+        )
+        kernels_usable = backend != "torch" and pace_dtype_ok
         if backend == "pace":
             PACE_LLM_ASSERT(
-                self.dtype == torch.bfloat16,
-                f"the PACE residual kernels are bfloat16 only, got {self.dtype}",
+                pace_dtype_ok,
+                f"the PACE residual kernels need bfloat16, or float16 with AVX512_FP16, got {self.dtype}",
             )
             PACE_LLM_ASSERT(
                 self.activation in _ACT_LINEAR_OPS,
@@ -113,6 +166,7 @@ class ResidualFFN:
         self.use_kernels = kernels_usable and self.activation in _ACT_LINEAR_OPS
 
         self.gate, self.up, self.down = self._store(gate, up, down)
+        self.gate_bias, self.up_bias = gate_bias, up_bias
 
     def _store(self, gate, up, down):
         if not self.use_kernels:
@@ -151,41 +205,72 @@ class ResidualFFN:
             path = "torch"
         return f"{self._channels} channels on {self.up.device}, {path}"
 
-    def forward(self, hidden: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, hidden: torch.Tensor, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         """
         Compute the residual contribution for a batch of hidden states.
 
         Args:
-            hidden: [batch, tokens, d_model] on CPU, matching the weight dtype.
+            hidden: [batch, tokens, d_model] or [tokens, d_model] on CPU, matching the weight dtype.
+            out: Where to write the result, shaped like `hidden`, or None to allocate it.
 
         Returns:
-            torch.Tensor: [batch, tokens, d_model] to be added to the GPU prefix's output.
+            torch.Tensor: Shaped like `hidden`, to be added to the GPU prefix's output.
         """
         if self._channels == 0:
-            return torch.zeros_like(hidden)
+            return torch.zeros_like(hidden) if out is None else out.zero_()
+        rows = rows_per_call(self._channels, hidden.shape[-1], self.dtype)
+        # One kernel call takes every sequence in the batch, so its buffers scale with the rows of the whole batch.
+        if hidden.numel() // hidden.shape[-1] <= rows:
+            result = self._forward_rows(hidden)
+            return result if out is None else out.copy_(result)
+        out = torch.empty_like(hidden) if out is None else out
+        sequences = hidden if hidden.dim() == 3 else hidden.unsqueeze(0)
+        results = out if out.dim() == 3 else out.unsqueeze(0)
+        for sequence, result in zip(sequences, results):
+            for start in range(0, sequence.shape[0], rows):
+                piece = sequence[None, start : start + rows].contiguous()
+                result[start : start + rows] = self._forward_rows(piece)[0]
+        return out
+
+    def _forward_rows(self, hidden):
         if self.fused:
             return torch.ops.pace.libxsmm_fused_mlp(
-                hidden, self.gate, self.up, self.down, None, None, None, self.activation
+                hidden,
+                self.gate,
+                self.up,
+                self.down,
+                self.gate_bias,
+                self.up_bias,
+                None,
+                self.activation,
             )
         if self.use_kernels:
             return self._forward_kernels(hidden)
         return self._forward_torch(hidden)
 
     def _forward_kernels(self, hidden):
+        # The unpacked kernels take only [batch, tokens, d_model], and an FFN inlined in its decoder layer passes [tokens, d_model].
+        if hidden.dim() == 2:
+            return self._forward_kernels(hidden.unsqueeze(0)).squeeze(0)
         act_op = getattr(torch.ops.pace, _ACT_LINEAR_OPS[self.activation])
         if self.gate is None:
-            inter = act_op(hidden, self.up, None)
+            inter = act_op(hidden, self.up, self.up_bias)
         else:
-            gate_out = act_op(hidden, self.gate, None)
-            inter = torch.ops.pace.libxsmmlinear_mul(hidden, gate_out, self.up, None)
+            gate_out = act_op(hidden, self.gate, self.gate_bias)
+            inter = torch.ops.pace.libxsmmlinear_mul(
+                hidden, gate_out, self.up, self.up_bias
+            )
         return torch.ops.pace.libxsmmlinear_plain(inter, self.down, None)
 
     def _forward_torch(self, hidden):
         act = self.act_fn
+        up = F.linear(hidden, self.up, self.up_bias)
         if self.gate is None:
-            inter = act(F.linear(hidden, self.up))
+            inter = act(up)
         else:
-            inter = act(F.linear(hidden, self.gate)) * F.linear(hidden, self.up)
+            inter = act(F.linear(hidden, self.gate, self.gate_bias)) * up
         return F.linear(inter, self.down)
 
     def weights_2d(self):
@@ -204,7 +289,12 @@ class ResidualFFN:
         return flat(self.gate), flat(self.up), flat(self.down)
 
     def absorb(
-        self, gate: Optional[torch.Tensor], up: torch.Tensor, down: torch.Tensor
+        self,
+        gate: Optional[torch.Tensor],
+        up: torch.Tensor,
+        down: torch.Tensor,
+        gate_bias: Optional[torch.Tensor] = None,
+        up_bias: Optional[torch.Tensor] = None,
     ) -> None:
         """
         Prepend channels evicted from the GPU, keeping saliency order.
@@ -213,6 +303,8 @@ class ResidualFFN:
             gate: Gate rows for the evicted channels, or None.
             up: Up rows for the evicted channels.
             down: Down columns for the evicted channels.
+            gate_bias: Gate bias of the evicted channels, or None.
+            up_bias: Up bias of the evicted channels, or None.
         """
         own_gate, own_up, own_down = self.weights_2d()
         merged_up = torch.cat([up, own_up], dim=0)
@@ -226,8 +318,10 @@ class ResidualFFN:
 
         self._channels = merged_up.shape[0]
         self.gate, self.up, self.down = self._store(merged_gate, merged_up, merged_down)
+        self.gate_bias = _prepended(gate_bias, self.gate_bias)
+        self.up_bias = _prepended(up_bias, self.up_bias)
 
-    def release(self, channels: int):
+    def release(self, channels: int) -> ChannelWeights:
         """
         Remove the leading channels, the most salient the CPU holds, and return them.
 
@@ -237,17 +331,19 @@ class ResidualFFN:
             channels: How many to remove.
 
         Returns:
-            tuple: (gate, up, down) for the removed channels, gate None for a plain MLP.
+            ChannelWeights: The removed channels, gate None for a plain MLP.
         """
         PACE_LLM_ASSERT(
             0 <= channels <= self._channels,
             f"cannot release {channels} of {self._channels} residual channels",
         )
         own_gate, own_up, own_down = self.weights_2d()
-        released = (
+        released = ChannelWeights(
             own_gate[:channels].contiguous() if own_gate is not None else None,
             own_up[:channels].contiguous(),
             own_down[:, :channels].contiguous(),
+            _leading(self.gate_bias, channels),
+            _leading(self.up_bias, channels),
         )
         self._channels -= channels
         # Row slices are views, so the kept rows are cloned or the torch path holds on to the released ones.
@@ -256,4 +352,22 @@ class ResidualFFN:
             own_up[channels:].clone(),
             own_down[:, channels:].contiguous(),
         )
+        self.gate_bias = _trailing(self.gate_bias, channels)
+        self.up_bias = _trailing(self.up_bias, channels)
         return released
+
+
+def _prepended(head: Optional[torch.Tensor], tail: Optional[torch.Tensor]):
+    PACE_LLM_ASSERT(
+        (head is None) == (tail is None),
+        "the channels given and the channels held disagree on whether they have biases",
+    )
+    return None if tail is None else torch.cat([head, tail])
+
+
+def _leading(bias: Optional[torch.Tensor], channels: int):
+    return None if bias is None else bias[:channels].clone()
+
+
+def _trailing(bias: Optional[torch.Tensor], channels: int):
+    return None if bias is None else bias[channels:].clone()

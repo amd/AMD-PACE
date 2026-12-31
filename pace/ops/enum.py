@@ -52,15 +52,18 @@ class FusedOperatorType(StrEnum):
 
 class BackendType(StrEnum):
     NATIVE = auto()
-    JIT = auto()
+    ONEDNN = auto()
+    AVX512 = auto()
     TPP = auto()
     IMBPS = auto()
     AOCLDLP = auto()
+    CUSTOM = auto()
 
 
 class DataType(StrEnum):
     FLOAT32 = auto()
     BFLOAT16 = auto()
+    FLOAT16 = auto()
 
     @classmethod
     def from_torch(self, dtype):
@@ -68,6 +71,8 @@ class DataType(StrEnum):
             return DataType.FLOAT32
         elif dtype == torch.bfloat16:
             return DataType.BFLOAT16
+        elif dtype == torch.float16:
+            return DataType.FLOAT16
         else:
             raise ValueError(f"Unsupported dtype: {dtype}")
 
@@ -76,6 +81,8 @@ class DataType(StrEnum):
             return torch.float32
         elif self == DataType.BFLOAT16:
             return torch.bfloat16
+        elif self == DataType.FLOAT16:
+            return torch.float16
         else:
             raise ValueError(f"Unsupported dtype: {self}")
 
@@ -84,9 +91,9 @@ class DataType(StrEnum):
 # The order of the backends in this list is important. The first backend that
 # supports the operator will be used.
 FALLBACK_BACKEND: List[BackendType] = [
-    BackendType.NATIVE,
-    BackendType.JIT,
+    BackendType.AVX512,
     BackendType.TPP,
-    BackendType.IMBPS,
+    BackendType.ONEDNN,
     BackendType.AOCLDLP,
+    BackendType.NATIVE,
 ]

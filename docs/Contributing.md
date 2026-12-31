@@ -236,7 +236,7 @@ The directory structure should look like:
 ## Logging in AMD PACE
 There is a logging module that is available in AMD PACE to be used with both C++ and Python. The logging module is available in the `csrc/core/logging.h` file. There are 6 levels of logging available in AMD PACE -> `DEBUG`, `PROFILE`,  `INFO`, `WARNING`, `ERROR`, `NONE`.
 
-The logging can be controlled by setting the environment variable `PACE_LOG_LEVEL`. Refer to [README](../README.md#verbose) for more details.
+The logging can be controlled by setting the environment variable `PACE_LOG_LEVEL`. Refer to the [Performance Guide](PerformanceGuide.md#profiling) for more details.
 
 To make use of Logger in C++, include the `logging.h` file in the file where you want to log the information, and can be called using the following macros:
 

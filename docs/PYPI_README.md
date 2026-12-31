@@ -1,74 +1,57 @@
 # AMD PACE
 
-High-performance LLM inference and serving on AMD EPYC CPUs. PACE combines a PyTorch C++ extension, CPU-native KV-cache backends, fused operators, and a production-ready serving stack. Check out the [GitHub repository](https://github.com/amd/amd-pace) for more information.
-
-
-## Highlights
-
-- **Inference server** - `pace-server` provides a router/engine serving stack with a `continuous_batch` scheduler that combines chunked prefills and decodes, multi-instance NUMA-aware execution, and built-in Prometheus and scheduler metrics.
-- **FusedMoE** - BF16 routed and shared Mixture-of-Experts execution with an optimized TPP expert backend.
-- **Automatic prefix caching** - `pace-server` reuses complete prompt-prefix blocks across requests with `SLAB_POOL` and `PAGED`.
-- **Broad model support** - Llama 3 and text-only Llama 4, Qwen2/2.5/3 (including Qwen3 MoE), Phi3/4, Gemma 3 and text-only Gemma 4, GPT-J, OPT, and GPT-OSS under one operator and backend framework.
-- **Speculative decoding (PARD)** - built-in parallel-draft speculation for greedy decoding.
-- **PACE Agent** - the repository also includes a LangGraph-based runtime for profiling, deterministic replay, and optimization of non-model agent work. See the [PACE Agent README](https://github.com/amd/amd-pace/tree/main/packages/pace_agent).
+AMD PACE is an open-source LLM inference engine. Serve models through an OpenAI-compatible API with `pace-server`, or generate text directly from Python with `pace.llm.LLMModel`.
 
 ## Requirements
 
-- Linux x86_64 with AVX512F + AVX512_BF16 (AMD Zen4 or newer)
-- Python 3.10 – 3.14
+- Linux x86-64 with AVX-512 for optimized CPU inference.
+- Python 3.10–3.14.
+- `numactl` to run `pace-server` (`conda install conda-forge::numactl` in a Conda environment or `sudo apt install numactl` on Ubuntu).
 
-## Install
+## Install for CPU
 
 ```bash
-# 1. CPU PyTorch (the +cpu build is not on PyPI; needs PyTorch's index).
 pip install --extra-index-url https://download.pytorch.org/whl/cpu torch==2.13.0+cpu
-
-# 2. amd-pace
 pip install amd-pace
 ```
 
-## GPU
+For ROCm, CUDA, or source builds, see the [Installation guide](https://github.com/amd/amd-pace/blob/main/docs/Installation.md).
 
-PACE runs on CPU by default. For the features that use a GPU alongside it, install PyTorch for your accelerator and add the `gpu` extra, instead of steps 1 and 2 above.
+## Serve Qwen3 8B
 
-AMD (ROCm):
-
-```bash
-pip install --extra-index-url https://download.pytorch.org/whl/rocm7.2 torch==2.13.0+rocm7.2
-pip install "amd-pace[gpu]"
-```
-
-NVIDIA (CUDA):
+Start the server:
 
 ```bash
-pip install torch==2.13.0
-pip install "amd-pace[gpu]"
+pace-server --server_model Qwen/Qwen3-8B --dtype bfloat16
 ```
 
-To check what a given environment has:
+When the router is ready, send a chat request from another terminal:
 
 ```bash
-python -c "from pace.utils import describe_device; print(describe_device())"
+curl -sS http://localhost:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "Qwen/Qwen3-8B",
+    "messages": [{"role": "user", "content": "Explain CPU inference in one sentence."}],
+    "chat_template_kwargs": {"enable_thinking": false},
+    "max_completion_tokens": 64
+  }'
 ```
 
-## Quick example
+Read the reply in `choices[0].message.content`.
 
-Inference server (router + engine, OpenAI-compatible endpoint):
+## Documentation
 
-```bash
-pace-server --server_model meta-llama/Llama-3.1-8B --kv_cache_type SLAB_POOL --serve_type continuous_batch
-```
+- [Inference server](https://github.com/amd/amd-pace/blob/main/docs/InferenceServer.md) — server flags, batching, and API reference.
+- [PACE LLM](https://github.com/amd/amd-pace/blob/main/docs/LLM.md) — generate text from Python.
+- [Model and feature support](https://github.com/amd/amd-pace/blob/main/docs/ModelSupport.md) — supported checkpoints and precision.
+- [PARD2 setup](https://github.com/amd/amd-pace/blob/main/docs/SpeculativeDecoding.md#serve-qwen3-8b-with-pard2) — add speculative decoding to the Qwen3 server.
 
-For offline programmatic generation, `pace.llm.LLMModel` resolves the tokenizer
-and applies default operator backends unless they are explicitly overridden.
-See the runnable scripts at
-[`examples/`](https://github.com/amd/amd-pace/tree/main/examples) --
-[`pace_llm_basic.py`](https://github.com/amd/amd-pace/blob/main/examples/pace_llm_basic.py)
-is the smallest starting point.
+The [GitHub repository](https://github.com/amd/amd-pace) also includes the [vLLM plugin](https://github.com/amd/amd-pace/tree/main/packages/pace_vllm) and [PACE Agent](https://github.com/amd/amd-pace/tree/main/packages/pace_agent).
 
 ## Support
 
-We welcome feedback, suggestions, and bug reports. Should you have any of these, please kindly file an issue on the PACE GitHub page [here](https://github.com/amd/amd-pace/issues).
+Report bugs or request features in [GitHub Issues](https://github.com/amd/amd-pace/issues).
 
 ## License
 

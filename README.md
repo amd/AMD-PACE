@@ -1,241 +1,193 @@
-# AMD PACE - AMD Platform Aware Compute Engine
+<p align="center">
+  <img src="docs/assets/amd-pace-banner.svg" width="100%" alt="AMD PACE: Fast LLM Inference and Agentic AI">
+</p>
 
-AMD PACE is a high-performance LLM inference engine and agentic AI runtime built from the ground up for AMD EPYC CPUs. It combines a PyTorch C++ extension, CPU-native KV cache management, a production-ready serving stack, and PACE Agent's LangGraph orchestration and profiling tools.
+<p align="center">
+  <a href="https://pypi.org/project/amd-pace/"><img src="https://img.shields.io/pypi/v/amd-pace?color=FF5A1F&label=PyPI" alt="PyPI version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1F2328" alt="MIT license"></a>
+  <a href="https://github.com/amd/amd-pace/stargazers"><img src="https://img.shields.io/github/stars/amd/amd-pace?style=social" alt="GitHub stars"></a>
+</p>
 
-🔥 **Check out our latest blog post: [Agentic Flow with AMD PACE](https://www.amd.com/en/developer/resources/technical-articles/2026/agentic-flow-with-amd-pace.html)** — how PACE extends from optimized LLM inference into a LangGraph-based runtime for deterministic agent execution, local/remote model deployment, custom agent graphs, and optimized tool execution.
+<p align="center">
+  <a href="#quickstart"><b>Quickstart</b></a> &nbsp;·&nbsp;
+  <a href="packages/pace_vllm/"><b>vLLM plugin</b></a> &nbsp;·&nbsp;
+  <a href="packages/pace_agent/"><b>PACE Agent</b></a> &nbsp;·&nbsp;
+  <a href="#examples"><b>Examples</b></a> &nbsp;·&nbsp;
+  <a href="#benchmarks"><b>Benchmarks</b></a> &nbsp;·&nbsp;
+  <a href="#documentation"><b>Documentation</b></a>
+</p>
 
-📦 **Now available on PyPI** — `pip install amd-pace` (and `pip install pace-vllm` for the [vLLM plugin](packages/pace_vllm/README.md)). Pre-built **manylinux wheels** support Python 3.10 – 3.14; no compiler required.
+**AMD PACE** is an open-source LLM inference engine and serving stack built for AMD EPYC™ CPUs.
 
-> NOTE: AMD PACE is designed and tested for systems with AVX512 or higher support. On systems lacking AVX512, performance may degrade significantly due to fallback to slower reference implementations, or the library might not function as intended.
+Serving an LLM involves more than running its model layers. The runtime must schedule requests, manage the KV cache, batch work, and expose an API for applications. PACE brings these pieces together with CPU-native operators and an OpenAI-compatible server. It can run directly, integrate with vLLM through `pace-vllm`, or support LangGraph workflow profiling through PACE Agent.
 
 ## Highlights
 
-* **vLLM Plugin (`pace-vllm`)** — A drop-in [vLLM platform plugin](https://docs.vllm.ai/en/latest/design/plugin_system.html) that routes vLLM's CPU worker through PACE's attention, SlabPool KV cache, Linear/RMSNorm, and eligible unquantized FusedMoE implementations. Compile mode also fuses eligible MLP blocks, and vLLM prefix caching is integrated through `PaceSlabConnector`. More in [packages/pace_vllm/README.md](packages/pace_vllm/README.md).
+- **Inference server** — OpenAI-compatible text and chat APIs with continuous batching, NUMA-aware execution, prefix caching, and Prometheus metrics.
+- **[PARD2 speculative decoding](docs/SpeculativeDecoding.md#serve-qwen3-8b-with-pard2)** — Runs a smaller draft model ahead of the target model, then verifies proposed tokens in parallel for greedy requests.
+- **vLLM plugin** — `pace-vllm` keeps the vLLM CLI and Python API while routing eligible CPU work through PACE. See the [vLLM plugin guide](packages/pace_vllm/).
+- **PACE Agent** — Profiles, replays, and optimizes non-model work in LangGraph agents. See the [PACE Agent guide](packages/pace_agent/).
 
-* **FusedMoE** — A routed Mixture-of-Experts operator with configurable routing, shared experts, and optimized TPP execution. It supports the MoE model paths used by Llama 4, Qwen3 MoE, Qwen3.5 MoE, Gemma 4, and GPT-OSS, and is integrated into `pace-vllm`.
+## Quickstart
 
-* **Inference Server** — `pace-server` provides a router/engine serving stack with a `continuous_batch` scheduler that combines chunked prefills and decodes, multi-instance NUMA-aware execution, OpenAI-shaped text and chat completion endpoints, and built-in Prometheus and scheduler metrics. More in [InferenceServer.md](docs/InferenceServer.md).
+PACE supports Python 3.10–3.14. Python 3.12 is the most thoroughly tested version.
 
-* **Automatic Prefix Caching** — `pace-server` reuses complete prompt-prefix blocks across requests with its `SLAB_POOL` and `PAGED` KV caches. It is enabled by default and can be disabled with `PACE_PREFIX_CACHE=0`.
-
-* **Broad Model Support** — Llama 3 and text-only Llama 4, Qwen2/2.5/3 (including Qwen3 MoE), Qwen3.5 and Qwen3.5 MoE (hybrid Gated DeltaNet), Phi3/4, Gemma 3 and text-only Gemma 4, GPT-J, OPT, and GPT-OSS, with shared operator and backend infrastructure. See [LLM.md](docs/LLM.md).
-
-* **PACE Agent** — A LangGraph-based agent runtime for deterministic replay, profiling, and optimization of non-model work such as retrieval, serialization, context assembly, orchestration, and tool I/O. It includes WebVoyager and GAIA workflows and supports local or remote OpenAI-compatible model endpoints. See [packages/pace_agent/README.md](packages/pace_agent/README.md).
-
-* **Speculative Decoding (PARD)** — Built-in PARallel Draft Model Adaptation that runs a smaller draft model ahead of the target and verifies speculated tokens in parallel. More in [SpeculativeDecoding.md](docs/SpeculativeDecoding.md).
-
-* **STeP (Speculative Tensor Parallelism)**: A lossless, training-free, self-speculative decoding method for serving a model whose weights exceed available VRAM. STeP partitions each FFN's channels between a GPU and the CPU and uses the GPU-resident prefix as its own draft model, with the CPU residual running on PACE's fused AVX512 FFN kernel. More in [STeP.md](docs/STeP.md).
-
-## Contents
-
-* [Installation](#installation)
-* [vLLM Plugin (`pace-vllm`)](packages/pace_vllm/README.md)
-* [PACE Agent (`pace-agent`)](packages/pace_agent/README.md)
-* [Inference Server](docs/InferenceServer.md)
-* [More about AMD PACE](docs/Plugin.md)
-* [Models Supported](#models-supported)
-* [Examples](#examples)
-* [Performance Guide](docs/PerformanceGuide.md)
-* [Benchmarks](#benchmarks)
-* [SlabPool Attention](docs/SlabAttention.md)
-* [Contributing to AMD PACE](#contributing)
-* [Tests](tests/README.md)
-* [Known Limitations](#known-limitations)
-* [External Dependencies](#external-dependencies)
-* [Resources](#resources)
-* [Citation](#citation)
-
-## Installation
-
-AMD PACE provides pre-built **manylinux wheels** on PyPI — the simplest install path, no compiler needed. Building from source is supported for developers and bleeding-edge users.
-
-### From PyPI (recommended)
-
-1. **Create a Python 3.12 env with miniforge.** Install miniforge from [here](https://conda-forge.org/miniforge/), then:
-   ```
-   conda create -n pace-env-py3.12 python=3.12 -y
-   conda activate pace-env-py3.12
-   ```
-
-   > AMD PACE is tested on Python 3.10 – 3.14; Python 3.12 is the most thoroughly exercised version.
-
-2. **Install CPU PyTorch.** The `+cpu` build is not published on PyPI, so it needs PyTorch's index:
-   ```
-   pip install --extra-index-url https://download.pytorch.org/whl/cpu torch==2.13.0+cpu
-   ```
-
-3. **Install amd-pace:**
-   ```
-   pip install amd-pace
-   ```
-
-### GPU
-
-AMD PACE runs on CPU by default. The `gpu` extra adds what its GPU features need alongside the CPU, on AMD or NVIDIA hardware. Install PyTorch for your accelerator first, so these replace steps 2 and 3:
-
-AMD (ROCm):
-```
-pip install --extra-index-url https://download.pytorch.org/whl/rocm7.2 torch==2.13.0+rocm7.2
-pip install "amd-pace[gpu]"
-```
-
-NVIDIA (CUDA):
-```
-pip install torch==2.13.0
-pip install "amd-pace[gpu]"
-```
-
-To check what a given environment has:
-
-```
-python -c "from pace.utils import describe_device; print(describe_device())"
-```
-
-### From source (developers)
-
-> NOTE: Building from source requires gcc>=12 and make. On Ubuntu: `sudo apt install build-essential gcc-12 g++-12`.
-
-1. **Create an env** — see [From PyPI](#from-pypi-recommended) above.
-
-2. **Install the required dependencies:**
-    ```
-    pip install -r requirements.txt
-    ```
-
-3. **Build and install AMD PACE from source:**
-    ```
-    pip install -r build_requirements.txt
-    pip install --no-build-isolation -v .
-    ```
-    This builds AMD PACE and installs it in the current environment.
-
-    > NOTE: It uses the new way of building packages with `pip`, for more details refer to [PEP 517](https://peps.python.org/pep-0517/). The `build_requirements.txt` should be passed in during installation to ensure that the build environment is set up correctly, please refer to [PEP 518](https://peps.python.org/pep-0518/) for more details.
-
-    For developers who need to build AMD PACE frequently, using pip with `--no-build-isolation` is recommended to avoid unnecessary overhead of creating isolated environments for each build. This speeds up the build process significantly. Make sure to have all the required dependencies installed in your environment before using this option.
-    ```
-    pip install --no-build-isolation [-v] .
-    ```
-
-    > NOTE: Building AMD PACE, especially the oneDNN component, can require significant memory. If your system does not have enough RAM, the build process may fail or your machine may run out of memory.
-
-4. **For a GPU build**, install PyTorch for your accelerator first — see [GPU](#gpu) — then build without isolation, so the build does not replace it with the CPU PyTorch:
-    ```
-    pip install -r gpu_requirements.txt
-    pip install --no-build-isolation [-v] ".[gpu]"
-    ```
-
-## PACE Agent
-
-PACE Agent profiles and optimizes the CPU work around LLM calls in agentic workflows. It
-supports LangGraph agents, deterministic record/replay, benchmark reporting, provider
-comparisons, WebVoyager, and GAIA workflows.
-
-Install it from the repository:
+### Install for CPU
 
 ```bash
-pip install --no-build-isolation ./packages/pace_agent
-pace-agent check
+pip install --extra-index-url https://download.pytorch.org/whl/cpu torch==2.13.0+cpu
+pip install amd-pace
 ```
 
-See the [PACE Agent README](packages/pace_agent/README.md) for configuration, browser,
-GAIA, and sandbox setup.
+### Start a server
 
-## Models Supported
-The following models are supported by AMD PACE:
-1. [Large Language Models](docs/LLM.md)
-    1. [Speculative Decoding](docs/SpeculativeDecoding.md)
-    1. [STeP: GPU/CPU speculative decoding](docs/STeP.md)
-    1. [LLM Benchmarks](benchmarks/llm/performance/README.md)
-    1. [LLM Evaluation](benchmarks/llm/accuracy/README.md)
-    1. [MLPerf LLM Inference (Server scenario)](docs/MLPerf.md)
+Follow the [server prerequisites](docs/Installation.md#run-the-inference-server) before starting `pace-server`.
+
+```bash
+pace-server --server_model Qwen/Qwen3-8B --dtype bfloat16
+```
+
+### Send a request
+
+```bash
+curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen3-8B",
+    "messages": [
+      {"role": "user", "content": "Explain CPU inference in one sentence."}
+    ]
+  }'
+```
+
+> [!NOTE]
+> PACE is designed and tested for systems with AVX-512. Older CPUs may use slower reference implementations or may not support every path.
+
+For environment setup, GPU installation, source builds, and environment checks, see the [Installation guide](docs/Installation.md).
+
+## Documentation
+
+- **Serve a model:** [Inference server](docs/InferenceServer.md)
+- **Use vLLM:** [`pace-vllm`](packages/pace_vllm/)
+- **Profile agents:** [PACE Agent](packages/pace_agent/)
+- **Add speculative decoding:** [PARD1 and PARD2](docs/SpeculativeDecoding.md)
+- **Split a model across CPU and GPU:** [STeP](docs/STeP.md)
+- **Check model and feature compatibility:** [Model support guide](docs/ModelSupport.md)
+- **Install for GPU or build from source:** [Installation guide](docs/Installation.md)
+- **Tune and profile performance:** [Performance guide](docs/PerformanceGuide.md)
+- **Monitor a server:** [Inference server monitoring](docs/InferenceServerMonitoring.md)
+- **Understand SlabPool attention:** [SlabPool attention](docs/SlabAttention.md)
 
 ## Examples
-The `examples/` directory contains runnable scripts and notebooks to get started with PACE:
 
-* [PACE LLM Basic](examples/pace_llm_basic.py) - basic offline generation example
-* [PACE LLM Streamer](examples/pace_llm_streamer.py) - streaming text generation example
-* [PACE GPT-OSS Chat Notebook](examples/pace_gpt-oss_chat.ipynb) - offline GPT-OSS chat workflow with chat templating and final-answer extraction
-* [PACE Sarvam Translate Quickstart](examples/pace_sarvam_translate_quickstart.ipynb) - offline translation notebook for Sarvam Translate
-* [PACE STeP](examples/pace_step.py) - GPU/CPU speculative decoding with STeP, streaming accepted tokens in green
-* [PACE Server Basic](examples/pace_server_basic.py) - minimal inference server example
-* [Server Playbook](examples/playbook_server.ipynb) - end-to-end inference server notebook
-* [Speculative Server Playbook](examples/playbook_server_speculative.ipynb) - speculative decoding server notebook
+- [Offline generation](examples/pace_llm_basic.py)
+- [Streaming generation](examples/pace_llm_streamer.py)
+- [Minimal server client](examples/pace_server_basic.py)
+- [Server notebook](examples/playbook_server.ipynb)
+- [Speculative server notebook](examples/playbook_server_speculative.ipynb)
+- [STeP CPU/GPU inference](examples/pace_step.py)
+- [GPT-OSS chat notebook](examples/pace_gpt-oss_chat.ipynb)
+- [Sarvam Translate notebook](examples/pace_sarvam_translate_quickstart.ipynb)
 
 ## Benchmarks
-Benchmarks for AMD PACE are available in the `benchmarks` directory. The benchmarks include:
-* [LLM Performance](benchmarks/llm/performance/README.md)
-* [LLM Accuracy](benchmarks/llm/accuracy/README.md)
-* [MLPerf LLM Inference (Server scenario)](docs/MLPerf.md)
 
-## Verbose
-To enable verbose mode, set the environment variable `PACE_LOG_LEVEL`. The following levels are supported:
+- [LLM performance](benchmarks/llm/performance/README.md) — throughput, latency, and serving workloads.
+- [LLM accuracy](benchmarks/llm/accuracy/README.md) — model evaluation and accuracy checks.
+- [MLPerf LLM inference](docs/MLPerf.md) — server-scenario setup and results.
+- [vLLM-SR with PACE](docs/vLLM-SR.md) — signal-serving launcher and configuration.
 
-| Level   |  Environment Variable           |
-|---------|---------------------------------|
-| Debug   | `export PACE_LOG_LEVEL=debug`   |
-| Profile | `export PACE_LOG_LEVEL=profile` |
-| Info    | `export PACE_LOG_LEVEL=info`    |
-| Warning | `export PACE_LOG_LEVEL=warning` |
-| Error   | `export PACE_LOG_LEVEL=error`   |
-| None    | `export PACE_LOG_LEVEL=none`    |
+## Known limitations
 
-NOTE: By default, the log level is set to `info`.
+| Feature | Unsupported configuration | Use instead |
+|---|---|---|
+| GPT-OSS and Qwen2 | ONEDNN attention | `SLAB_POOL` with SLAB attention or `PAGED` with PAGED attention |
+| Llama 4 and Gemma 4 | Vision and audio inputs in native PACE | Text inputs |
+| `continuous_batch` | `BMC` or `DYNAMIC` KV cache | `SLAB_POOL` or `PAGED` |
+| PARD | Random sampling | Greedy decoding |
+| OpenAI Responses API | Background mode and multimodal input | Synchronous text input |
 
-## Contributing
-We welcome contributions to AMD PACE! Please see [docs/Contributing.md](docs/Contributing.md) for guidelines on adding operators, creating core functions, code style, testing, and submitting PRs.
-
-## Known Limitations
-
-The following limitations are enforced by the current implementation:
-
-| Feature | Unsupported Configuration | Supported Alternative |
-|---------|--------------------------|----------------------|
-| GPT-OSS | JIT attention backend | SLAB_POOL cache with SLAB or PAGED attention backend |
-| Qwen2 | JIT attention backend | SLAB_POOL cache with SLAB or PAGED attention backend |
-| Llama 4 / Gemma 4 | Vision and audio inputs | Only text inputs are supported |
-| `continuous_batch` scheduler | `BMC` or `DYNAMIC` KV cache | `SLAB_POOL` or `PAGED` KV cache |
-| PARD speculative decoding | Random sampling | Greedy decoding |
-
-## External Dependencies
-
-### Build-time (C++ libraries, built from source during installation)
-
-| Library  | Version | Description |
-|----------|---------|-------------|
-| PyTorch  | v2.13.0 | Core framework (also a runtime dependency) |
-| oneDNN   | v3.11   | JIT-compiled kernels for attention, norms, and linear ops |
-| libXSMM  | v2.0.0 | Tensor Processing Primitives (TPP) for MLPs and linear ops |
-| AOCL-DLP | [v5.3](https://github.com/amd/aocl-dlp/releases/tag/5.3) | AMD AOCL Deep Learning Primitives for GEMMs |
-
-### Runtime (Python packages)
-
-| Package | Version |
-|---------|---------|
-| transformers | 5.12.1 |
-| safetensors | >= 0.8.0 |
-| huggingface-hub | 1.21.0 |
-| fastapi | 0.138.2 |
-| uvicorn | 0.49.0 |
-| prometheus_client | 0.25.0 |
-
-See `runtime_requirements.txt` for the full list of runtime dependencies installed by `pip install amd-pace`; `requirements.txt` is the developer aggregator (runtime + build + bench/script + lint/test tools).
+Package-specific limits are documented in the [`pace-vllm`](packages/pace_vllm/) and [PACE Agent](packages/pace_agent/) guides.
 
 ## Resources
 
-* [AMD PACE Blog: Agentic Flow with AMD PACE](https://www.amd.com/en/developer/resources/technical-articles/2026/agentic-flow-with-amd-pace.html)
-* [AMD PACE Blog: A vLLM Plugin for CPU Inference](https://www.amd.com/en/developer/resources/technical-articles/2026/amd-pace-integrates-with-vllm.html)
-* [AMD PACE Blog: High-Performance Platform Aware Compute Engine](https://www.amd.com/en/developer/resources/technical-articles/2026/amd-pace---high-performance-platform-aware-compute-engine.html)
-* [PARD (Parallel Draft) Speculative Decoding](https://github.com/AMD-AGI/PARD)
+- [Agentic Flow with AMD PACE](https://www.amd.com/en/developer/resources/technical-articles/2026/agentic-flow-with-amd-pace.html)
+- [A vLLM Plugin for CPU Inference](https://www.amd.com/en/developer/resources/technical-articles/2026/amd-pace-integrates-with-vllm.html)
+- [High-Performance Platform Aware Compute Engine](https://www.amd.com/en/developer/resources/technical-articles/2026/amd-pace---high-performance-platform-aware-compute-engine.html)
+- [PARD speculative decoding](https://github.com/AMD-AGI/PARD)
 
 ## Citation
 
-If you use AMD PACE in your research, please cite it as:
+If AMD PACE helps your work, cite the project:
 
 ```bibtex
 @software{amd_pace,
   author  = {{Advanced Micro Devices, Inc.}},
-  title   = {{AMD PACE: AMD Platform Aware Compute Engine}},
+  title   = {{AMD PACE}: Platform Aware Compute Engine},
   year    = {2026},
-  url     = {https://github.com/amd/amd-pace}
+  url     = {https://github.com/amd/amd-pace},
+  license = {MIT}
 }
 ```
+
+<details>
+<summary><b>BibTeX for methods included in PACE</b></summary>
+
+### PARD
+
+```bibtex
+@inproceedings{an2026pard,
+  title     = {{PARD}: Accelerating {LLM} Inference with Low-Cost {PAR}allel Draft Model Adaptation},
+  author    = {An, Zihao and Bai, Huajun and Liu, Ziqiong and Li, Dong and Barsoum, Emad},
+  booktitle = {International Conference on Learning Representations},
+  year      = {2026},
+  url       = {https://openreview.net/forum?id=XbOyv7iVGL}
+}
+```
+
+### EQUIP
+
+```bibtex
+@inproceedings{ramachandran-etal-2026-equip,
+  title     = {{EQUIP}: {EQU}ivariant Preserving In-Place Updates for Efficient Token Pruning},
+  author    = {Ramachandran, Arun and Govindarajan, R and Annavaram, Murali and Raghavendra, Prakash},
+  booktitle = {Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics},
+  year      = {2026},
+  pages     = {26303--26323},
+  doi       = {10.18653/v1/2026.acl-long.1210},
+  url       = {https://aclanthology.org/2026.acl-long.1210/}
+}
+```
+
+### In STeP
+
+```bibtex
+@inproceedings{radhakrishnan2026instep,
+  title     = {In {STeP}: Speculative Tensor Parallelism for Concurrent Heterogeneous Inference of {LLMs}},
+  author    = {Radhakrishnan, Viren Luke and Kashyap, Dhruva and Nayak, Pranav K and Bhattacharyya, Chiranjib and Raghavendra, Prakash},
+  booktitle = {Advances in Neural Information Processing Systems},
+  year      = {2026},
+  url       = {https://neurips.cc/virtual/2026/loc/sydney/poster/155402}
+}
+```
+
+### IMBPS
+
+```bibtex
+@inproceedings{nagaraja2025imbps,
+  title     = {{IMBPS}: Iterative {MLP} Blocks with Parameter Splits for Improving {LLM} Inference},
+  author    = {Nagaraja, Ganesh Prasad and Ramachandran, Arun Coimbatore and Sharma, Shubhendu and Govindarajan, R. and Raghavendra, Prakash Sathyanath},
+  booktitle = {2025 IEEE 32nd International Conference on High Performance Computing, Data, and Analytics},
+  year      = {2025},
+  pages     = {183--193},
+  doi       = {10.1109/HiPC66333.2025.00027},
+  url       = {https://ieeexplore.ieee.org/document/11433372/}
+}
+```
+
+</details>
+
+## Contributing
+
+Contributions are welcome. Start with the [contributing guide](docs/Contributing.md).
+
+<sub>AMD PACE is released under the [MIT license](LICENSE). AMD, EPYC, Instinct, Radeon, and combinations thereof are trademarks of Advanced Micro Devices, Inc.</sub>

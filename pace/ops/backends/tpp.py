@@ -1,11 +1,11 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
 import os
-from typing import Optional
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -24,44 +24,73 @@ def _pack_weight_for_block_size(weight_2d, block_size):
     M, N = weight_2d.size(0), weight_2d.size(1)
     if M % block_size != 0 or N % 64 != 0:
         return None
-    w = weight_2d.reshape(M // block_size, block_size, N // 64, 32, 2)
+    if weight_2d.dtype == torch.float16:
+        w = weight_2d.reshape(M // block_size, block_size, N // 64, 64)
+        return torch.permute(w, (0, 2, 3, 1)).contiguous().unsqueeze(-1)
+    elif weight_2d.dtype == torch.bfloat16:
+        w = weight_2d.reshape(M // block_size, block_size, N // 64, 32, 2)
+        return torch.permute(w, (0, 2, 3, 1, 4)).contiguous()
+    else:
+        PACE_LLM_ASSERT(
+            weight_2d.dtype in (torch.bfloat16, torch.float16),
+            f"Unsupported dtype for TPP weight pack: {weight_2d.dtype}",
+        )
+
+
+def _pack_mxfp4_codes_for_block_size(codes_2d, block_size):
+    """Pack per-weight MXFP4 codes [M, N] (uint8 nibbles or scales) into the
+    BF16 VNNI layout, so each code lands where the BF16 weight it decodes to
+    would."""
+    PACE_LLM_ASSERT(
+        codes_2d.dtype == torch.uint8,
+        f"MXFP4 codes must be uint8, got {codes_2d.dtype}",
+    )
+    M, N = codes_2d.size(0), codes_2d.size(1)
+    if M % block_size != 0 or N % 64 != 0:
+        return None
+    w = codes_2d.reshape(M // block_size, block_size, N // 64, 32, 2)
     return torch.permute(w, (0, 2, 3, 1, 4)).contiguous()
 
 
-@backend_registry.register(OperatorType.LINEAR, BackendType.TPP, [DataType.BFLOAT16])
+@backend_registry.register(
+    OperatorType.LINEAR,
+    BackendType.TPP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
+)
 class TPPLinear(BackendBase):
 
     def preprocess(self, layer):
-        weight = layer.weight
         block_size = int(os.getenv("LIBXSMM_BLOCK_SIZE", 32))
-        # For the optimized path, the weight should be reshaped to 5D tensor
-        # with shape (M/block_size, block_size, N/64, 32, 2)
-        if weight.size(0) % block_size == 0 and weight.size(1) % 64 == 0:
-            weight = torch.reshape(
-                weight,
-                (weight.size(0) // block_size, block_size, weight.size(1) // 64, 32, 2),
-            )
-            layer.weight = nn.Parameter(
-                torch.permute(weight, (0, 2, 3, 1, 4)).contiguous()
-            )
+        # For the optimized path, the weight should be reshaped to 5D.
+        packed = _pack_weight_for_block_size(layer.weight.data, block_size)
+        if packed is not None:
+            layer.weight = nn.Parameter(packed)
 
-    def preprocess_input(self, input: torch.Tensor) -> torch.Tensor:
+    def preprocess_input(self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Size]:
         """
         Preprocess the input tensor to ensure it has the correct shape.
+
+        Returns the reshaped input together with the original leading dims.
+        The shape is returned rather than stored on the backend because one
+        backend instance is shared by every caller of its layer, so stashing
+        it here would let concurrent forwards of different sequence lengths
+        restore each other's shape.
         """
-        self.orig_shape = input.shape[:-1]
+        orig_shape = input.shape[:-1]
         if input.dim() < 3:
             for _ in range(3 - input.dim()):
                 input = input.unsqueeze(0)
         elif input.dim() > 3:
             input = input.reshape(-1, input.size(-1))
-        return input
+        return input, orig_shape
 
-    def postprocess_output(self, output: torch.Tensor) -> torch.Tensor:
+    def postprocess_output(
+        self, output: torch.Tensor, orig_shape: torch.Size
+    ) -> torch.Tensor:
         """
         Postprocess the output tensor to restore the original shape.
         """
-        output = output.reshape(*self.orig_shape, -1)
+        output = output.reshape(*orig_shape, -1)
         return output
 
     def execute(
@@ -70,13 +99,15 @@ class TPPLinear(BackendBase):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.libxsmmlinear_plain(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARRELU, BackendType.TPP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARRELU,
+    BackendType.TPP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class TPPFusedLinearRelu(TPPLinear):
 
@@ -89,13 +120,15 @@ class TPPFusedLinearRelu(TPPLinear):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.libxsmmlinear_relu(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARGELU, BackendType.TPP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARGELU,
+    BackendType.TPP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class TPPFusedLinearGelu(TPPLinear):
 
@@ -108,13 +141,15 @@ class TPPFusedLinearGelu(TPPLinear):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.libxsmmlinear_gelu(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARSILU, BackendType.TPP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARSILU,
+    BackendType.TPP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class TPPFusedLinearSilU(TPPLinear):
 
@@ -127,13 +162,15 @@ class TPPFusedLinearSilU(TPPLinear):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        input = self.preprocess_input(input)
+        input, orig_shape = self.preprocess_input(input)
         output = torch.ops.pace.libxsmmlinear_silu(input, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDLINEARMUL, BackendType.TPP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDLINEARMUL,
+    BackendType.TPP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class TPPFusedLinearMul(TPPLinear):
 
@@ -147,10 +184,10 @@ class TPPFusedLinearMul(TPPLinear):
         weight: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        input = self.preprocess_input(input)
-        mul = self.preprocess_input(mul)
+        input, orig_shape = self.preprocess_input(input)
+        mul, _ = self.preprocess_input(mul)
         output = torch.ops.pace.libxsmmlinear_mul(input, mul, weight, bias)
-        return self.postprocess_output(output)
+        return self.postprocess_output(output, orig_shape)
 
 
 _FUSED_MLP_ACTIVATIONS = {"silu", "gelu", "relu"}
@@ -189,7 +226,9 @@ def _try_pack(weight, block_size):
 
 
 @backend_registry.register(
-    FusedOperatorType.FUSEDMLPLINEAR, BackendType.TPP, [DataType.BFLOAT16]
+    FusedOperatorType.FUSEDMLPLINEAR,
+    BackendType.TPP,
+    [DataType.BFLOAT16, DataType.FLOAT16],
 )
 class TPPFusedMLP(BackendBase):
 
@@ -297,15 +336,20 @@ class TPPFusedMoE(BackendBase):
             )
             return packed
 
+        # MXFP4 experts have no BF16 weights; their codes are packed below.
+        mxfp4 = getattr(layer, "_mxfp4_tile", False)
         gate_packed, up_packed, down_packed = [], [], []
         gate_biases, up_biases, down_biases = [], [], []
         has_bias = layer.bias_available
 
         for e in range(layer.num_experts):
-            up_packed.append(_pack(layer.up_projs[e].weight.data, f"up[{e}]"))
-            down_packed.append(_pack(layer.down_projs[e].weight.data, f"down[{e}]"))
-            if layer.gate:
-                gate_packed.append(_pack(layer.gate_projs[e].weight.data, f"gate[{e}]"))
+            if not mxfp4:
+                up_packed.append(_pack(layer.up_projs[e].weight.data, f"up[{e}]"))
+                down_packed.append(_pack(layer.down_projs[e].weight.data, f"down[{e}]"))
+                if layer.gate:
+                    gate_packed.append(
+                        _pack(layer.gate_projs[e].weight.data, f"gate[{e}]")
+                    )
             if has_bias:
                 up_biases.append(layer.up_projs[e].bias.data)
                 down_biases.append(layer.down_projs[e].bias.data)
@@ -315,8 +359,10 @@ class TPPFusedMoE(BackendBase):
         # Fold same-shape shared experts into the stack as extra experts (indices
         # [num_experts, num_experts + num_shared_experts)). The operator emits
         # their (id, weight=1.0) routing entries. Shared MLPs are NATIVE, so
-        # their raw weights live in the sub-op linears.
-        if getattr(layer, "foldable_shared", False):
+        # their raw weights live in the sub-op linears. Skipped under MXFP4: the
+        # stack holds only MXFP4 codes while shared experts are BF16, so they
+        # stay unfolded and run separately (MoEExperts._run_shared_experts).
+        if getattr(layer, "foldable_shared", False) and not mxfp4:
             for s, mlp in enumerate(layer.shared_mlps):
                 up_packed.append(
                     _pack(mlp.up_proj.linear.weight.data, f"shared up[{s}]")
@@ -335,12 +381,62 @@ class TPPFusedMoE(BackendBase):
                         gate_biases.append(mlp.gate_proj.linear.bias.data)
             layer._folded_shared = True
 
-        layer._fused_wt_gate = torch.stack(gate_packed) if gate_packed else None
-        layer._fused_wt_up = torch.stack(up_packed)
-        layer._fused_wt_down = torch.stack(down_packed)
+        # MXFP4 experts run on their codes (below) and have no BF16 stack.
+        if mxfp4:
+            layer._fused_wt_gate = layer._fused_wt_up = layer._fused_wt_down = None
+        else:
+            layer._fused_wt_gate = torch.stack(gate_packed) if gate_packed else None
+            layer._fused_wt_up = torch.stack(up_packed)
+            layer._fused_wt_down = torch.stack(down_packed)
         layer._fused_gate_bias = torch.stack(gate_biases) if gate_biases else None
         layer._fused_up_bias = torch.stack(up_biases) if up_biases else None
         layer._fused_down_bias = torch.stack(down_biases) if down_biases else None
+
+        # MXFP4 codes: nibbles [E, Nk, Nc, 32, Hk] (two VNNI nibbles per byte) and
+        # scales [E, Nk, Nc, 2, Hk] (one per 32-row half of each VNNI block).
+        if mxfp4:
+
+            def _pack_codes(nib_list, exp_list, n):
+                nibs, exps = [], []
+                for e in range(n):
+                    npk = _pack_mxfp4_codes_for_block_size(nib_list[e], bs)
+                    epk = _pack_mxfp4_codes_for_block_size(exp_list[e], bs)
+                    PACE_LLM_ASSERT(
+                        npk is not None and epk is not None,
+                        "TPPFusedMoE: MXFP4 code packing failed (misaligned dims).",
+                    )
+                    nb = torch.bitwise_or(
+                        npk[..., 0] & 0xF,
+                        torch.bitwise_left_shift(npk[..., 1] & 0xF, 4),
+                    )
+                    e0 = epk[:, :, 0, :, 0]
+                    e1 = epk[:, :, 16, :, 0]
+                    PACE_LLM_ASSERT(
+                        bool((epk[:, :, :16] == e0[:, :, None, :, None]).all())
+                        and bool((epk[:, :, 16:] == e1[:, :, None, :, None]).all()),
+                        "TPPFusedMoE: MXFP4 scale not constant within 32-block "
+                        "(compact per-block scale invalid).",
+                    )
+                    nibs.append(nb)
+                    exps.append(torch.stack([e0, e1], dim=2))
+                nib = torch.stack(nibs)
+                torch.ops.pace.mxfp4_repack_codes_(nib)
+                return nib, torch.stack(exps)
+
+            ne = layer.num_experts
+            if layer.gate and getattr(layer, "_q_gate_nib", None) is not None:
+                layer._fused_nib_gate, layer._fused_exp_gate = _pack_codes(
+                    layer._q_gate_nib, layer._q_gate_exp, ne
+                )
+            layer._fused_nib_up, layer._fused_exp_up = _pack_codes(
+                layer._q_up_nib, layer._q_up_exp, ne
+            )
+            layer._fused_nib_down, layer._fused_exp_down = _pack_codes(
+                layer._q_down_nib, layer._q_down_exp, ne
+            )
+            layer._q_gate_nib = layer._q_gate_exp = None
+            layer._q_up_nib = layer._q_up_exp = None
+            layer._q_down_nib = layer._q_down_exp = None
 
         # Free the unpacked per-expert weights (now in the 6D stack).
         for e in range(layer.num_experts):
@@ -369,26 +465,53 @@ class TPPFusedMoE(BackendBase):
         gate_bias,
         up_bias,
         down_bias,
+        nib_gate=None,
+        exp_gate=None,
+        nib_up=None,
+        exp_up=None,
+        nib_down=None,
+        exp_down=None,
     ):
         """Run the expert engine over the packed weights. Routing is supplied as
         topk_ids / topk_weights; folded shared experts are already extra columns.
+        nib_*/exp_* are the compact codes of MXFP4 experts; when given they
+        replace the BF16 weights.
         """
         activation = _GELU_ALIASES.get(activation, activation)
-        # Void in-place op: writes into `output`; return that buffer.
-        torch.ops.pace.libxsmm_moe_engine(
-            output,
-            hidden_states.contiguous(),
-            topk_ids,
-            topk_weights,
-            wt_gate,
-            wt_up,
-            wt_down,
-            gate_bias,
-            up_bias,
-            down_bias,
-            activation,
-            num_experts,
-        )
+        # Void in-place ops: write into `output`; return that buffer.
+        if nib_up is not None:
+            torch.ops.pace.libxsmm_moe_engine_mxfp4(
+                output,
+                hidden_states.contiguous(),
+                topk_ids,
+                topk_weights,
+                nib_gate,
+                exp_gate,
+                nib_up,
+                exp_up,
+                nib_down,
+                exp_down,
+                gate_bias,
+                up_bias,
+                down_bias,
+                activation,
+                num_experts,
+            )
+        else:
+            torch.ops.pace.libxsmm_moe_engine(
+                output,
+                hidden_states.contiguous(),
+                topk_ids,
+                topk_weights,
+                wt_gate,
+                wt_up,
+                wt_down,
+                gate_bias,
+                up_bias,
+                down_bias,
+                activation,
+                num_experts,
+            )
         return output
 
 

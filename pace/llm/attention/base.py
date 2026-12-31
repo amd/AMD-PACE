@@ -29,7 +29,7 @@ class AttentionType(StrEnum):
 class AttentionBackendType(StrEnum):
     """Attention-specific backend selection."""
 
-    JIT = auto()
+    ONEDNN = auto()
     NATIVE = auto()
     SLAB = auto()
     PAGED = auto()

@@ -49,12 +49,12 @@ class FusedLinearActivation(OperatorBase):
             out_features=out_features,
             bias=bias,
             dtype=dtype,
-            backend_impl=backend_impl if self.backend is None else None,
+            backend_impl=(backend_impl if self.backend is None else BackendType.NATIVE),
         )
         self.activation = Activation(
             activation,
             dtype=dtype,
-            backend_impl=backend_impl if self.backend is None else None,
+            backend_impl=(backend_impl if self.backend is None else BackendType.NATIVE),
         )
 
         self._forward_impl = self._forward_impl_fallback
@@ -184,7 +184,7 @@ class FusedLinearMul(OperatorBase):
             out_features=out_features,
             bias=bias,
             dtype=dtype,
-            backend_impl=backend_impl if self.backend is None else None,
+            backend_impl=(backend_impl if self.backend is None else BackendType.NATIVE),
         )
 
         self._forward_impl = self._forward_impl_fallback

@@ -6,7 +6,7 @@
 
 """Mock-based tests for engine frontend endpoints.
 
-Uses FastAPI TestClient against the app object with model_executor methods
+Uses FastAPI TestClient against the app object with self.executor methods
 patched — no server process, no real model, fully offline.
 """
 
@@ -18,7 +18,9 @@ from unittest.mock import Mock, patch
 os.environ["PACE_LOG_LEVEL"] = "none"
 
 from fastapi.testclient import TestClient
-from pace.server.engine.frontend import app, model_executor
+from pace.server.engine import server as engine
+from pace.server.engine.decode_executor import DecodeExecutor
+from pace.server.engine.frontend import app
 
 
 def _uuid() -> str:
@@ -43,10 +45,13 @@ class TestStepEndpoint(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
+        self.executor = DecodeExecutor()
+        engine.set_executor(self.executor)
+        self.addCleanup(engine.reset_executor)
 
     def test_decode_step(self):
         result = {"seq-1": {"status": "DECODING_IN_PROGRESS", "token_ids": [42]}}
-        with patch.object(model_executor, "decode", return_value=result):
+        with patch.object(self.executor, "decode", return_value=result):
             resp = self.client.post("/step", json={"is_decode": True})
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
@@ -54,7 +59,7 @@ class TestStepEndpoint(unittest.TestCase):
         self.assertEqual(data["result"], result)
 
     def test_decode_empty_queue(self):
-        with patch.object(model_executor, "decode", return_value={}):
+        with patch.object(self.executor, "decode", return_value={}):
             resp = self.client.post("/step", json={"is_decode": True})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["result"], {})
@@ -62,7 +67,7 @@ class TestStepEndpoint(unittest.TestCase):
     def test_prefill_batch(self):
         rid = _uuid()
         prefill_result = {rid: {"token_ids": [99], "status": "PREFILL_COMPLETED"}}
-        with patch.object(model_executor, "prefill", return_value=prefill_result):
+        with patch.object(self.executor, "prefill", return_value=prefill_result):
             resp = self.client.post(
                 "/step", json={"prefill_batch": [_prefill_item(req_id=rid)]}
             )
@@ -87,7 +92,7 @@ class TestStepEndpoint(unittest.TestCase):
 
     def test_prefill_model_error_per_item(self):
         rid = _uuid()
-        with patch.object(model_executor, "prefill", side_effect=RuntimeError("OOM")):
+        with patch.object(self.executor, "prefill", side_effect=RuntimeError("OOM")):
             resp = self.client.post(
                 "/step", json={"prefill_batch": [_prefill_item(req_id=rid)]}
             )
@@ -96,7 +101,7 @@ class TestStepEndpoint(unittest.TestCase):
 
     def test_decode_model_crash_returns_500(self):
         with patch.object(
-            model_executor, "decode", side_effect=RuntimeError("kernel panic")
+            self.executor, "decode", side_effect=RuntimeError("kernel panic")
         ):
             resp = self.client.post("/step", json={"is_decode": True})
         self.assertEqual(resp.status_code, 500)
@@ -117,11 +122,14 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
-        model_executor.prefill_queue = {}
-        model_executor.decode_queue = {}
-        model_executor.model_config = Mock()
-        model_executor._tokenizer = Mock()
-        model_executor._model = Mock()
+        self.executor = DecodeExecutor()
+        engine.set_executor(self.executor)
+        self.addCleanup(engine.reset_executor)
+        self.executor.prefill_queue = {}
+        self.executor.decode_queue = {}
+        self.executor.model_config = Mock()
+        self.executor._tokenizer = Mock()
+        self.executor._model = Mock()
 
     def test_empty_batch_no_decodes(self):
         resp = self.client.post("/step_auto_mixed", json={"prefill_batch": []})
@@ -133,9 +141,9 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
         rid = _uuid()
         prefill_out = {rid: {"status": "PREFILL_COMPLETED", "token_ids": [42]}}
         with (
-            patch.object(model_executor, "create_sequence", side_effect=_fake_sequence),
+            patch.object(self.executor, "create_sequence", side_effect=_fake_sequence),
             patch.object(
-                model_executor,
+                self.executor,
                 "prefill_decode_mixed_batch",
                 return_value=(prefill_out, {}),
             ),
@@ -152,10 +160,10 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
         rid = _uuid()
         seq = Mock()
         seq.id = uuid.UUID(rid)
-        model_executor.prefill_queue[uuid.UUID(rid)] = seq
+        self.executor.prefill_queue[uuid.UUID(rid)] = seq
 
         with patch.object(
-            model_executor,
+            self.executor,
             "prefill_decode_mixed_batch",
             return_value=({rid: {"status": "PREFILL_COMPLETED", "token_ids": [1]}}, {}),
         ):
@@ -164,16 +172,16 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
                 json={"prefill_batch": [_prefill_item(req_id=rid)]},
             )
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(len(model_executor.prefill_queue), 1)
+        self.assertEqual(len(self.executor.prefill_queue), 1)
 
     def test_decode_queue_included(self):
         seq = Mock()
         seq.id = uuid.uuid4()
-        model_executor.decode_queue[seq.id] = seq
+        self.executor.decode_queue[seq.id] = seq
 
         decode_out = {str(seq.id): {"status": "DECODING_IN_PROGRESS", "token_ids": [7]}}
         with patch.object(
-            model_executor,
+            self.executor,
             "prefill_decode_mixed_batch",
             return_value=({}, decode_out),
         ):
@@ -186,7 +194,7 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
         rid = _uuid()
         seq = Mock()
         seq.id = uuid.UUID(rid)
-        model_executor.prefill_queue[uuid.UUID(rid)] = seq
+        self.executor.prefill_queue[uuid.UUID(rid)] = seq
 
         captured = {}
 
@@ -198,7 +206,7 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
             )
 
         with patch.object(
-            model_executor, "prefill_decode_mixed_batch", side_effect=fake_mixed
+            self.executor, "prefill_decode_mixed_batch", side_effect=fake_mixed
         ):
             resp = self.client.post(
                 "/step_auto_mixed",
@@ -213,7 +221,7 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
 
     def test_prefill_creation_error_captured(self):
         with patch.object(
-            model_executor,
+            self.executor,
             "create_sequence",
             side_effect=RuntimeError("bad config"),
         ):
@@ -229,8 +237,8 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
     def test_duplicate_prefill_id_is_rejected(self):
         rid = _uuid()
         with (
-            patch.object(model_executor, "create_sequence") as create_sequence,
-            patch.object(model_executor, "prefill_decode_mixed_batch") as mixed_batch,
+            patch.object(self.executor, "create_sequence") as create_sequence,
+            patch.object(self.executor, "prefill_decode_mixed_batch") as mixed_batch,
         ):
             resp = self.client.post(
                 "/step_auto_mixed",
@@ -251,10 +259,10 @@ class TestStepAutoMixedEndpoint(unittest.TestCase):
         rid = _uuid()
         seq = Mock()
         seq.id = uuid.UUID(rid)
-        model_executor.prefill_queue[uuid.UUID(rid)] = seq
+        self.executor.prefill_queue[uuid.UUID(rid)] = seq
 
         with patch.object(
-            model_executor,
+            self.executor,
             "prefill_decode_mixed_batch",
             side_effect=RuntimeError("forward exploded"),
         ):
@@ -274,10 +282,13 @@ class TestRemoveSequenceEndpoint(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
+        self.executor = DecodeExecutor()
+        engine.set_executor(self.executor)
+        self.addCleanup(engine.reset_executor)
 
     def test_remove_single(self):
         rid = str(uuid.uuid4())
-        with patch.object(model_executor, "remove_sequences", return_value=None) as m:
+        with patch.object(self.executor, "remove_sequences", return_value=None) as m:
             resp = self.client.post("/remove_sequence", json={"sequence_ids": [rid]})
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
@@ -287,7 +298,7 @@ class TestRemoveSequenceEndpoint(unittest.TestCase):
 
     def test_remove_batch(self):
         rids = [str(uuid.uuid4()) for _ in range(3)]
-        with patch.object(model_executor, "remove_sequences", return_value=None) as m:
+        with patch.object(self.executor, "remove_sequences", return_value=None) as m:
             resp = self.client.post("/remove_sequence", json={"sequence_ids": rids})
         self.assertEqual(resp.status_code, 200)
         called_uuids = m.call_args[0][0]
@@ -317,9 +328,12 @@ class TestPydanticValidation(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
+        self.executor = DecodeExecutor()
+        engine.set_executor(self.executor)
+        self.addCleanup(engine.reset_executor)
 
     def test_step_rejects_extra_unknown_body(self):
-        with patch.object(model_executor, "decode", return_value={}):
+        with patch.object(self.executor, "decode", return_value={}):
             resp = self.client.post(
                 "/step", json={"is_decode": True, "bogus_field": 123}
             )

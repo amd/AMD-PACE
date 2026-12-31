@@ -40,8 +40,12 @@ from pace.utils.logging import PACE_LLM_INFO, PACE_LLM_WARNING
 _BF16_BYTES = 2
 
 
-def autotune_block_size(num_kv_heads: int, head_dim: int) -> int:
-    return int(torch.ops.pace.slab_autotune_block_size(num_kv_heads, head_dim))
+def autotune_block_size(
+    num_kv_heads: int, head_dim: int, dtype: torch.dtype = torch.bfloat16
+) -> int:
+    return int(
+        torch.ops.pace.slab_autotune_block_size(num_kv_heads, head_dim, dtype.itemsize)
+    )
 
 
 def kv_cache_bytes_per_token(num_kv_heads: int, head_dim: int) -> int:
@@ -53,6 +57,7 @@ def create_slab_pool(
     num_kv_heads: int,
     head_dim: int,
     block_size: int = 64,
+    dtype: torch.dtype = torch.bfloat16,
 ):
     """
     Create a SlabPool instance (C++ custom class).
@@ -62,11 +67,18 @@ def create_slab_pool(
         num_kv_heads: Number of KV heads
         head_dim: Dimension per head
         block_size: Tokens per block (default 64, must be > 0)
+        dtype: Pool element dtype; one of {torch.bfloat16, torch.float16}
 
     Returns:
         torch.classes.pace.SlabPool instance
     """
-    return torch.classes.pace.SlabPool(total_blocks, num_kv_heads, head_dim, block_size)
+    if dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(
+            f"SlabPool: unsupported dtype {dtype}; expected bfloat16 or float16"
+        )
+    return torch.classes.pace.SlabPool(
+        total_blocks, num_kv_heads, head_dim, block_size, dtype
+    )
 
 
 class SlabPoolLayerView:
@@ -233,6 +245,7 @@ class SlabPoolManager:
         max_total_tokens: Optional[int] = None,
         block_size: int = 0,
         default_max_seq_len: Optional[int] = None,
+        dtype: torch.dtype = torch.bfloat16,
     ):
         from pace.llm.attention.specs import (
             compute_layer_kv_specs,
@@ -250,8 +263,9 @@ class SlabPoolManager:
             text_config.hidden_size // text_config.num_attention_heads,
         )
         if block_size <= 0:
-            block_size = autotune_block_size(self.num_kv_heads, self.head_dim)
+            block_size = autotune_block_size(self.num_kv_heads, self.head_dim, dtype)
         self.block_size = block_size
+        self.dtype = dtype
 
         self._specs = compute_layer_kv_specs(config)
         self.num_layers = len(self._specs)
@@ -302,7 +316,11 @@ class SlabPoolManager:
             self._layer_num_kv_heads[layer_idx] = spec.num_kv_heads
             if spec.kv_sharing_target is None:
                 pool = create_slab_pool(
-                    total_blocks, spec.num_kv_heads, spec.head_dim, block_size
+                    total_blocks,
+                    spec.num_kv_heads,
+                    spec.head_dim,
+                    block_size,
+                    dtype=self.dtype,
                 )
                 self._pools[layer_idx] = pool
                 self._owned_pools.append(pool)
@@ -528,6 +546,7 @@ class SlabCache(PrefixCacheMixin, Cache):
         "max_total_tokens",
         "block_size",
         "default_max_seq_len",
+        "dtype",
     }
     supports_packing = True
 
@@ -603,7 +622,11 @@ class SlabCache(PrefixCacheMixin, Cache):
         )
         block_size = self._kwargs.get("block_size", 0)
         if block_size <= 0:
-            block_size = autotune_block_size(num_kv_heads, head_dim)
+            block_size = autotune_block_size(
+                num_kv_heads,
+                head_dim,
+                self._kwargs.get("dtype", torch.bfloat16),
+            )
         blocks_per_seq = (pool_seq_len + block_size - 1) // block_size
         needed_tokens = blocks_per_seq * block_size * batch_size * 2
 

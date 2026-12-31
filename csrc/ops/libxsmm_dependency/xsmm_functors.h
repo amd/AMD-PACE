@@ -1,5 +1,5 @@
 /**********************************************************************************************
- * Modifications Copyright (c) 2025 Advanced Micro Devices, Inc. All rights
+ * Modifications Copyright (c) 2026 Advanced Micro Devices, Inc. All rights
  * reserved. Notified per clause 4(b) of the license.
  **********************************************************************************************/
 
@@ -32,7 +32,10 @@
 // #include "pytorch_extension_wrapper.h"
 #endif
 #include <torch/csrc/distributed/c10d/comm.hpp>
+#include <utils/utils.h>
+#include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 
 #define TPP_ASSERT(cond, x...) \
@@ -292,31 +295,36 @@ inline int meqn_push_ternary_op(
 
 class BaseTPP {
  public:
+  // The kernel cache is process-global and shared by every TPP, so all access
+  // to it is serialized. Concurrent inserts corrupt the map's heap allocations
+  // and abort or segfault the process with no traceback -- reachable whenever
+  // two threads build the same cold shape. `build_kernel` runs outside the lock
+  // because it is a slow JIT compile; holding the lock across it would block
+  // threads building other, unrelated shapes. The second lookup then resolves
+  // the race when two threads built the same kernel.
   void* get_kernel() {
-    // auto t0 = __rdtsc();
     auto& kernel_cache = get_kernel_cache();
-    void* kernel = NULL;
-    if (hash == "")
-      hash = hash_str();
-    // auto t1 = __rdtsc();
-    auto search = kernel_cache.find(hash);
-    if (search != kernel_cache.end())
-      kernel = search->second;
-    if (kernel == NULL) {
-      kernel = build_kernel();
-      if (kernel == NULL) {
-        fprintf(stderr, "Unable to get JIT kernel for %s\n", hash.c_str());
-        exit(1);
-      }
-      // printf("TPP: %s @ %p\n", hash.c_str(), kernel);
-      kernel_cache[hash] = kernel;
-      // printf("Hash size = %ld\n", (long)kernel_cache.size());
+    auto& kernel_cache_mutex = get_kernel_cache_mutex();
+    {
+      std::lock_guard<std::mutex> lock(kernel_cache_mutex);
+      if (hash == "")
+        hash = hash_str();
+      auto search = kernel_cache.find(hash);
+      if (search != kernel_cache.end())
+        return search->second;
     }
-    // auto t2 = __rdtsc();
-    //  hsh_key += t1-t0;
-    //  hsh_ret += t2-t1;
-    // printf("%6lld  %6lld %6lld  get_kernel[%s]\n", t2-t0, (t1-t0), (t2-t1),
-    // hash.c_str());
+    void* kernel = build_kernel();
+    if (kernel == NULL) {
+      fprintf(stderr, "Unable to get JIT kernel for %s\n", hash.c_str());
+      exit(1);
+    }
+    {
+      std::lock_guard<std::mutex> lock(kernel_cache_mutex);
+      auto search = kernel_cache.find(hash);
+      if (search != kernel_cache.end())
+        return search->second;
+      kernel_cache[hash] = kernel;
+    }
     return kernel;
   }
   // We should make hash_str() public
@@ -336,6 +344,12 @@ class BaseTPP {
     return kernel_cache;
   }
 #endif
+  // Guards get_kernel_cache(). Must be the same instance for every TPP, hence
+  // a function-local static on this non-template base rather than a member.
+  std::mutex& get_kernel_cache_mutex() {
+    static std::mutex kernel_cache_mutex;
+    return kernel_cache_mutex;
+  }
   virtual std::string hash_str() = 0;
   virtual void* build_kernel() = 0;
   std::string hash = "";
@@ -1339,7 +1353,10 @@ class BrgemmTPP {
       l_shape.a_in_type = XsmmDtype<Tin>();
       l_shape.b_in_type = XsmmDtype<Tin>();
       l_shape.out_type = XsmmDtype<Tout>();
-      l_shape.comp_type = LIBXSMM_DATATYPE_F32;
+      l_shape.comp_type =
+          (std::is_same<Tin, at::Half>::value && pace::cpu_has_avx512fp16())
+          ? LIBXSMM_DATATYPE_F16
+          : LIBXSMM_DATATYPE_F32;
 
       if (config == 1 || config == 2) {
         // config 1: setup tile config only (no reset)

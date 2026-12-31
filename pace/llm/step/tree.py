@@ -4,13 +4,15 @@
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
 
+import itertools
+import operator
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
 from pace.llm.attention.specs import resolve_text_config
-from pace.llm.sampler import Sampler
+from pace.llm.sampler import BatchSamplingConfig, Sampler
 from pace.utils.logging import PACE_LLM_ASSERT
 
 
@@ -96,6 +98,24 @@ def level_widths(width: int, depth: int, mode: str) -> List[int]:
     return [max(1, width - level) for level in range(depth)]
 
 
+def round_queries(width: int, depth: int, mode: str) -> List[int]:
+    """
+    Number of tokens in each forward of a speculative round.
+
+    The draft first catches up on the tokens committed since its last forward, at most the accepted path plus the bonus token. It then runs one forward for each tree level that gets children. The verify forward comes last and takes the bonus token and the whole tree.
+
+    Args:
+        width: Base branching factor.
+        depth: Number of levels.
+        mode: "narrow" or "full", as for `level_widths`.
+
+    Returns:
+        list: Tokens per forward: every possible catch-up size, then the levels, then the verify.
+    """
+    levels = list(itertools.accumulate(level_widths(width, depth, mode), operator.mul))
+    return [*range(1, depth + 2), *levels[:-1], 1 + sum(levels)]
+
+
 def additive_mask(
     context_length: int,
     visible: Sequence[Sequence[int]],
@@ -158,60 +178,107 @@ def windowed(
     return mask.masked_fill(behind >= window, torch.finfo(mask.dtype).min)
 
 
+def chunked(
+    mask: torch.Tensor,
+    chunk: Optional[int],
+    query_entries: torch.Tensor,
+    key_entries: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Hide keys outside the query's attention chunk.
+
+    A key is inside when it is in the same run of `chunk` cache entries as the query, as in transformers' chunked masks.
+
+    Args:
+        mask: [1, 1, rows, keys] additive mask.
+        chunk: Chunk size, or None for full attention.
+        query_entries: [rows] cache entry of each row.
+        key_entries: [keys] cache entry of each key.
+
+    Returns:
+        torch.Tensor: The mask, unchanged when `chunk` is None.
+    """
+    if chunk is None:
+        return mask
+    elsewhere = (
+        query_entries.reshape(-1, 1) // chunk != key_entries.reshape(1, -1) // chunk
+    )
+    return mask.masked_fill(elsewhere, torch.finfo(mask.dtype).min)
+
+
 @dataclass(frozen=True)
 class AttentionWindows:
     """
-    The sliding windows of a model's layers, for the masks STeP builds itself.
+    The sliding windows and attention chunks of a model's layers, for the masks STeP builds itself.
 
-    transformers passes a prepared 4D mask to its layers unchanged, so each sliding-window layer's window has to be in the mask. Whether the model takes one mask, or one per layer type, follows `create_masks_for_generate`.
+    transformers passes a prepared 4D mask to its layers unchanged, so each layer's window or chunk has to be in the mask. Whether the model takes one mask, or one per layer type, follows `create_masks_for_generate`.
 
-    Windows are measured in cache entries, as transformers measures them. A tree node counts as the entry it would take if committed.
+    Windows and chunks are measured in cache entries, as transformers measures them. A tree node counts as the entry it would take if committed.
 
     Args:
-        window: Window of the single mask every layer takes, or None for full attention.
-        by_type: Window per layer type, None meaning full attention, for models that take one mask per type.
+        window: Window of the single mask every layer takes, or None.
+        chunk: Chunk of the single mask every layer takes, or None.
+        by_type: (window, chunk) per layer type, for models that take one mask per type.
     """
 
     window: Optional[int] = None
-    by_type: Optional[Dict[str, Optional[int]]] = None
+    chunk: Optional[int] = None
+    by_type: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None
 
     @classmethod
     def of(cls, config) -> "AttentionWindows":
         """
-        Read the windows from a model config.
+        Read the windows and chunks from a model config.
 
         Args:
             config: Model config. A multimodal config resolves to its text config.
 
         Returns:
-            AttentionWindows: The windows of the model's layers.
+            AttentionWindows: The windows and chunks of the model's layers.
         """
         text_config = resolve_text_config(config)
-        PACE_LLM_ASSERT(
-            getattr(text_config, "attention_chunk_size", None) is None,
-            "STeP does not support chunked attention",
-        )
         window = getattr(text_config, "sliding_window", None)
+        chunk = getattr(text_config, "attention_chunk_size", None)
         layer_types = getattr(text_config, "layer_types", None)
         if layer_types is None:
+            PACE_LLM_ASSERT(
+                chunk is None,
+                "STeP does not support chunked attention without layer types",
+            )
             return cls(window=window)
-        by_type = {
-            kind: window if kind == "sliding_attention" else None
-            for kind in dict.fromkeys(layer_types)
+        spans = {
+            "full_attention": (None, None),
+            "sliding_attention": (window, None),
+            "chunked_attention": (None, chunk),
         }
-        unsupported = sorted(set(by_type) - {"full_attention", "sliding_attention"})
+        kinds = list(dict.fromkeys(layer_types))
+        unsupported = sorted(set(kinds) - set(spans))
         PACE_LLM_ASSERT(
             not unsupported, f"STeP does not support {', '.join(unsupported)} layers"
         )
-        if len(by_type) == 1:
-            return cls(window=next(iter(by_type.values())))
-        return cls(by_type=by_type)
+        if len(kinds) == 1:
+            window, chunk = spans[kinds[0]]
+            return cls(window=window, chunk=chunk)
+        return cls(by_type={kind: spans[kind] for kind in kinds})
+
+    def _spans(self) -> List[Tuple[Optional[int], Optional[int]]]:
+        return (
+            list(self.by_type.values())
+            if self.by_type is not None
+            else [(self.window, self.chunk)]
+        )
 
     @property
-    def sliding(self) -> bool:
-        """Whether any layer attends through a window."""
-        windows = self.by_type.values() if self.by_type is not None else [self.window]
-        return any(window is not None for window in windows)
+    def narrows(self) -> bool:
+        """Whether any layer sees less than its whole causal context."""
+        return any(
+            window is not None or chunk is not None for window, chunk in self._spans()
+        )
+
+    @property
+    def chunked(self) -> bool:
+        """Whether any layer attends only within its chunk."""
+        return any(chunk is not None for _, chunk in self._spans())
 
     def apply(
         self,
@@ -220,7 +287,7 @@ class AttentionWindows:
         key_entries: torch.Tensor,
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """
-        Narrow an additive mask to each layer's window.
+        Narrow an additive mask to each layer's window or chunk.
 
         Args:
             mask: [1, 1, rows, keys] additive mask.
@@ -230,11 +297,16 @@ class AttentionWindows:
         Returns:
             The model's `attention_mask`: one mask, or a dict of masks keyed by layer type.
         """
+
+        def narrowed(window, chunk):
+            within = windowed(mask, window, query_entries, key_entries)
+            return chunked(within, chunk, query_entries, key_entries)
+
         if self.by_type is None:
-            return windowed(mask, self.window, query_entries, key_entries)
+            return narrowed(self.window, self.chunk)
         return {
-            kind: windowed(mask, window, query_entries, key_entries)
-            for kind, window in self.by_type.items()
+            kind: narrowed(window, chunk)
+            for kind, (window, chunk) in self.by_type.items()
         }
 
 
@@ -261,6 +333,38 @@ def draft_keep_indices(
     return list(range(sink)) + list(range(cached - tail, cached))
 
 
+def draft_prefill_plan(
+    seen: int, cached: int, length: int, budget: Optional[int], sink: int
+) -> Tuple[Optional[List[int]], List[int]]:
+    """
+    Plan a draft prefill that leaves the cache as windowed decoding would, without running the positions the window drops.
+
+    A windowed cache holds its leading `sink` positions and then a contiguous run ending at `seen`; an unwindowed one holds every position below `seen`.
+
+    Args:
+        seen: Positions the draft cache has consumed.
+        cached: Entries it holds.
+        length: Prompt length.
+        budget: Entries the draft may keep, or None for no cap.
+        sink: Leading entries to retain.
+
+    Returns:
+        tuple: (entry indices to keep, or None to keep them all; positions to run, in order).
+    """
+    if budget is None or length <= budget:
+        return None, list(range(seen, length))
+    sink = max(0, min(sink, budget - 1))
+    tail_start = length - (budget - sink)
+    held_sink = min(sink, cached)
+    run_start = seen - (cached - held_sink)
+    kept_from = max(run_start, tail_start)
+    keep = list(range(held_sink)) + [
+        held_sink + position - run_start for position in range(kept_from, seen)
+    ]
+    run = list(range(seen, sink)) + list(range(max(seen, tail_start), length))
+    return (None if len(keep) == cached else keep), run
+
+
 def gather_cache(cache, indices: Sequence[int]) -> None:
     """
     Reduce a cache to the given entries, in the order given.
@@ -274,7 +378,7 @@ def gather_cache(cache, indices: Sequence[int]) -> None:
     for layer in cache.layers:
         if not getattr(layer, "is_initialized", False) or layer.keys.numel() == 0:
             continue
-        chosen = torch.tensor(list(indices), device=layer.keys.device)
+        chosen = torch.tensor(list(indices), dtype=torch.long, device=layer.keys.device)
         layer.keys = layer.keys.index_select(2, chosen).contiguous()
         layer.values = layer.values.index_select(2, chosen).contiguous()
 
@@ -415,7 +519,7 @@ class TreeDrafter:
             visible = [[node] + tree.ancestors(node) for node in frontier]
             slots = max(frontier) + 1
             mask = additive_mask(base, visible, slots, self.model.dtype, device)
-            if self.attention_windows.sliding:
+            if self.attention_windows.narrows:
                 entries = torch.tensor(tree.depths[:slots], device=device) + base
                 mask = self.attention_windows.apply(
                     mask,
@@ -540,7 +644,7 @@ class TreeVerifier:
         mask = additive_mask(
             context_length, visible, lead + len(tree), self.model.dtype, device
         )
-        if self.attention_windows.sliding:
+        if self.attention_windows.narrows:
             # The verify cache holds every committed token, so a token's entry is its position.
             mask = self.attention_windows.apply(
                 mask,
@@ -557,8 +661,20 @@ class TreeVerifier:
             attention_mask=mask,
         )
         # Row 0 predicts the tree's root position, and row 1 + i the position after node i.
-        sampled = sampler.sample(history, outputs.logits[0, lead - 1 :].float())
-        predictions = sampled.next_tokens.reshape(-1).tolist()
+        logits = outputs.logits[0, lead - 1 :].float()
+        batch_config = BatchSamplingConfig.from_requests(
+            [sampler] * logits.shape[0],
+            [history] * logits.shape[0],
+            logits.device,
+        )
+        sampled, valid = Sampler.sample(
+            logits,
+            batch_config,
+        )
+        if not valid.all():
+            raise ValueError("invalid logits contain NaN")
+        sampled_tokens = torch.cat([output.next_tokens for output in sampled])
+        predictions = sampled_tokens.reshape(-1).tolist()
 
         children = tree.children()
         accepted: List[int] = []
@@ -579,11 +695,21 @@ class TreeVerifier:
 
         # Each committed token was drawn from the row of its parent.
         rows = [0] + [1 + node for node in accepted]
+        sampled_probs = (
+            torch.cat([sampled[row].probs for row in rows])
+            if sampled[0].probs is not None
+            else None
+        )
+        sampled_logprobs = (
+            torch.cat([sampled[row].logprobs for row in rows])
+            if sampled[0].logprobs is not None
+            else None
+        )
         return VerificationResult(
             committed=[tree.tokens[node] for node in accepted] + [target],
             accepted=len(accepted),
             context_length=context_length + len(keep),
             proposed=len(tree),
-            probs=sampled.probs[rows] if sampled.probs is not None else None,
-            logprobs=sampled.logprobs[rows] if sampled.logprobs is not None else None,
+            probs=sampled_probs,
+            logprobs=sampled_logprobs,
         )

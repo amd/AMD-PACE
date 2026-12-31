@@ -1,5 +1,5 @@
 /***********************************************************************************************
- * Modifications Copyright (c) 2025 Advanced Micro Devices, Inc. All rights
+ * Modifications Copyright (c) 2026 Advanced Micro Devices, Inc. All rights
  * reserved. Notified per clause 4(b) of the license.
  ***********************************************************************************************/
 
@@ -28,6 +28,7 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -87,15 +88,29 @@ class LoopingScheme {
   par_loop_kernel loop_kernel;
 };
 
+// The scheme cache is process-global, so access to it is serialized for the
+// same reason as BaseTPP's kernel cache: concurrent inserts corrupt the map and
+// take the process down with no traceback. Construction stays outside the lock
+// to keep the critical section short; if two threads build the same scheme, the
+// loser's copy is deleted rather than leaked.
 inline LoopingScheme* getLoopingScheme(std::string scheme) {
   static std::unordered_map<std::string, LoopingScheme*> kernel_cache;
+  static std::mutex kernel_cache_mutex;
 
-  LoopingScheme* kernel = NULL;
-  auto search = kernel_cache.find(scheme);
-  if (search != kernel_cache.end())
-    kernel = search->second;
-  if (kernel == NULL) {
-    kernel = new LoopingScheme(scheme);
+  {
+    std::lock_guard<std::mutex> lock(kernel_cache_mutex);
+    auto search = kernel_cache.find(scheme);
+    if (search != kernel_cache.end())
+      return search->second;
+  }
+  LoopingScheme* kernel = new LoopingScheme(scheme);
+  {
+    std::lock_guard<std::mutex> lock(kernel_cache_mutex);
+    auto search = kernel_cache.find(scheme);
+    if (search != kernel_cache.end()) {
+      delete kernel;
+      return search->second;
+    }
     kernel_cache[scheme] = kernel;
   }
   return kernel;

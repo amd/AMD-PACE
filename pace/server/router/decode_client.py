@@ -27,6 +27,8 @@ from pace.server.router.utils import (
     Request,
     RequestStatus,
     TokenStepResult,
+    engine_request_url,
+    engine_session,
     http_config,
 )
 from pace.utils.logging import PACE_DEBUG, PACE_ERROR, PACE_WARNING
@@ -75,7 +77,8 @@ async def clear_concluded_request(
         return
     try:
         async with session.post(
-            f"{engine_url}/remove_sequence", json={"sequence_ids": ids}
+            engine_request_url(engine_url, "/remove_sequence"),
+            json={"sequence_ids": ids},
         ) as response:
             if response.status != 200:
                 PACE_ERROR(
@@ -103,7 +106,7 @@ async def iterative_generate_tokens(
     The router handles all detokenization.
     """
     gen_config = req.engine_gen_config
-    prompt = req.req.prompt
+    prompt = req.prompt
     engine_req_id = req.request_id
     assigned_engine_url = req.assigned_engine_url or engine_url
 
@@ -112,7 +115,7 @@ async def iterative_generate_tokens(
         f"Prompt token count (req={engine_req_id}): {len(prompt) if isinstance(prompt, list) else 'N/A'}"
     )
 
-    async with aiohttp.ClientSession(timeout=_make_timeout()) as session:
+    async with engine_session(assigned_engine_url, timeout=_make_timeout()) as session:
         is_prefill = True
 
         while req.status not in (RequestStatus.COMPLETED, RequestStatus.ERROR):
@@ -145,7 +148,7 @@ async def iterative_generate_tokens(
                     payload = {"is_decode": True}
 
                 async with session.post(
-                    f"{assigned_engine_url}/step", json=payload
+                    engine_request_url(assigned_engine_url, "/step"), json=payload
                 ) as response:
                     response.raise_for_status()
                     result = await response.json()
@@ -216,7 +219,7 @@ async def perform_prefill(
 
     try:
         gen_config = req.engine_gen_config
-        prompt = req.req.prompt
+        prompt = req.prompt
         engine_req_id = req.request_id
         assigned_engine_url = req.assigned_engine_url or fallback_engine_url
 
@@ -227,7 +230,9 @@ async def perform_prefill(
             f"Prompt token count for prefill (req={engine_req_id}): {len(prompt) if isinstance(prompt, list) else 'N/A'}"
         )
 
-        async with aiohttp.ClientSession(timeout=_make_timeout()) as session:
+        async with engine_session(
+            assigned_engine_url, timeout=_make_timeout()
+        ) as session:
             payload = {
                 "prefill_batch": [
                     {
@@ -240,7 +245,7 @@ async def perform_prefill(
             }
 
             async with session.post(
-                f"{assigned_engine_url}/step", json=payload
+                engine_request_url(assigned_engine_url, "/step"), json=payload
             ) as response:
                 response.raise_for_status()
                 result = await response.json()
@@ -323,7 +328,9 @@ async def decode_step(
     )
 
     payload = {"is_decode": True}
-    async with session.post(f"{assigned_engine_url}/step", json=payload) as response:
+    async with session.post(
+        engine_request_url(assigned_engine_url, "/step"), json=payload
+    ) as response:
         response.raise_for_status()
         result = await response.json()
 
@@ -389,7 +396,7 @@ def build_mixed_step_payload(
         prefill_batch.append(
             {
                 "is_prefill": True,
-                "prompt": [] if is_continuation else req.req.prompt,
+                "prompt": [] if is_continuation else req.prompt,
                 "req_id": req.request_id,
                 "generation_config": req.engine_gen_config,
             }
@@ -416,7 +423,7 @@ async def mixed_batch_step(
     """
     try:
         async with session.post(
-            f"{engine_url}/step_auto_mixed", json=payload
+            engine_request_url(engine_url, "/step_auto_mixed"), json=payload
         ) as response:
             response.raise_for_status()
             result = await response.json()

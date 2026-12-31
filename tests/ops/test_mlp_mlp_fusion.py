@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -419,7 +419,7 @@ class test_imbps(TestCase):
         self.setUp(True)
         with self.assertRaisesRegex(
             RuntimeError,
-            "pace::mlp_mlp_fusion only support the dtypes Bfloat16 and Float types for output",
+            "pace::mlp_mlp_fusion only support the dtypes Bfloat16, Float and Half types for output",
         ):
             torch.ops.pace.mlp_mlp_fusion(
                 self.src.to(torch.float64),
@@ -433,7 +433,7 @@ class test_imbps(TestCase):
             )
         with self.assertRaisesRegex(
             RuntimeError,
-            "pace::mlp_mlp_fusion only support the dtypes Bfloat16 and Float types for output",
+            "pace::mlp_mlp_fusion only support the dtypes Bfloat16, Float and Half types for output",
         ):
             torch.ops.pace.mlp_mlp_fusion(
                 self.src.to(torch.int8),
@@ -457,7 +457,7 @@ class test_imbps(TestCase):
 
         with self.assertRaisesRegex(
             RuntimeError,
-            "pace::mlp_mlp_fusion only support the dtypes Bfloat16 and Float types for output",
+            "pace::mlp_mlp_fusion only support the dtypes Bfloat16, Float and Half types for output",
         ):
             torch.ops.pace.mlp_mlp_fusion(
                 self.src.to(torch.float64),
@@ -471,7 +471,7 @@ class test_imbps(TestCase):
             )
         with self.assertRaisesRegex(
             RuntimeError,
-            "pace::mlp_mlp_fusion only support the dtypes Bfloat16 and Float types for output",
+            "pace::mlp_mlp_fusion only support the dtypes Bfloat16, Float and Half types for output",
         ):
             torch.ops.pace.mlp_mlp_fusion(
                 self.src.to(torch.int8),

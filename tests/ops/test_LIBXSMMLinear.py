@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -12,11 +12,17 @@ from torch.testing._internal.common_utils import TestCase
 from hypothesis import given, settings
 import hypothesis.strategies as st
 
+from pace.ops.backends.tpp import _pack_weight_for_block_size
+
 
 def reshape_weights(weights: torch.Tensor, use_5D_weight: bool) -> torch.Tensor:
     """Reshape weights to align with PACE operations, adjusting for block sizes."""
     if not use_5D_weight:
         return weights
+    if weights.dtype == torch.float16:
+        packed = _pack_weight_for_block_size(weights, block_size=16)
+        assert packed is not None, "weight dims not divisible for 5D pack"
+        return packed
     else:
         block_size = 16
         reshaped = torch.reshape(
@@ -29,12 +35,20 @@ def reshape_weights(weights: torch.Tensor, use_5D_weight: bool) -> torch.Tensor:
 # For higher BS(input = (BS = 64, 64, 4096) and above ) 1e-3 is not providing accurate results
 threshold = 1e-2
 
+
+def _libxsmm_dtypes():
+    dtypes = [torch.bfloat16]
+    if torch.ops.pace.cpu_has_avx512fp16():
+        dtypes.append(torch.float16)
+    return dtypes
+
+
 # Common settings for hypothesis-based tests, adjusting input shapes and conditions.
 common_hypothesis = settings(deadline=None, max_examples=10)(
     given(
         input_shape=st.sampled_from([(128, 64, 128)]),
         weight_shape=st.sampled_from([(128, 128)]),
-        dtype=st.sampled_from([torch.bfloat16]),
+        dtype=st.sampled_from(_libxsmm_dtypes()),
         use_bias=st.booleans(),
         use_5D_weights=st.booleans(),
     )

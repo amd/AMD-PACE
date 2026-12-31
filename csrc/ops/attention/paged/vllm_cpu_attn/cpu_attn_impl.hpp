@@ -844,7 +844,7 @@ struct AttentionInput {
   int32_t* seq_lens;
   int32_t* block_table;
   float* alibi_slopes;
-  c10::BFloat16* s_aux;
+  void* s_aux; // Q/K/V dtype; cast back to query_t in the dispatched kernel
   float scale;
   bool causal;
   int32_t sliding_window_left;
@@ -1475,7 +1475,7 @@ class AttentionMainLoop {
       const float scale = input->scale;
       const float softcap_scale = input->softcap;
       const float* alibi_slopes = input->alibi_slopes;
-      const c10::BFloat16* s_aux = input->s_aux;
+      const query_t* s_aux = static_cast<const query_t*>(input->s_aux);
 
       const bool causal = input->causal;
       int32_t* const block_table = input->block_table;
@@ -1684,7 +1684,7 @@ class AttentionMainLoop {
               const float* curr_alibi_slopes =
                   (alibi_slopes != nullptr ? alibi_slopes + q_head_start_idx
                                            : nullptr);
-              const c10::BFloat16* curr_s_aux =
+              const query_t* curr_s_aux =
                   (s_aux != nullptr ? s_aux + q_head_start_idx : nullptr);
 
               // copy the Q tile to q_buffer, the logical layout of q_buffer is
@@ -1702,8 +1702,9 @@ class AttentionMainLoop {
 
               if (use_sink) {
                 alignas(64) float s_aux_fp32[16];
-                vec_op::BF16Vec16 vec_bf16(curr_s_aux);
-                vec_op::FP32Vec16 vec_fp32(vec_bf16);
+                using SinkVec = typename VecTypeTrait<query_t>::vec_t;
+                SinkVec vec_native(curr_s_aux);
+                vec_op::FP32Vec16 vec_fp32(vec_native);
                 vec_fp32.save(s_aux_fp32);
 
                 float* __restrict__ curr_sum_buffer = sum_buffer;

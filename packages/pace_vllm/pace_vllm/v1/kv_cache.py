@@ -36,7 +36,28 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:  # pragma: no cover
     from vllm.config import VllmConfig
-    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+
+
+def is_slab_attention_spec(spec: KVCacheSpec) -> bool:
+    """True for causal-decode attention that SlabPool owns.
+
+    ``EncoderOnlyAttentionSpec`` and ``CrossAttentionSpec`` are both
+    ``AttentionSpec`` subclasses, but ``PacePlatform.get_attn_backend_cls``
+    sends every non-``DECODER`` type to vLLM's native CPU backend. Their KV
+    must stay on that allocator: encoder-only layers are cacheless, and
+    cross-attention stores encoder states.
+    """
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        CrossAttentionSpec,
+        EncoderOnlyAttentionSpec,
+    )
+
+    return isinstance(spec, AttentionSpec) and not isinstance(
+        spec, (EncoderOnlyAttentionSpec, CrossAttentionSpec)
+    )
+
 
 logger = init_logger("pace_vllm.v1.kv_cache")
 
@@ -57,9 +78,14 @@ class PaceLayerSpec:
 
     @property
     def bytes_per_block(self) -> int:
-        # K + V; bf16 only (enforced in PaceKVCache.__init__) so dtype
-        # element size is 2 bytes.
-        return 2 * self.num_kv_heads * self.block_size * self.head_dim * 2
+        # K + V; element size from dtype (bf16/fp16 = 2).
+        return (
+            2
+            * self.num_kv_heads
+            * self.block_size
+            * self.head_dim
+            * self.dtype.itemsize
+        )
 
     @property
     def total_bytes(self) -> int:
@@ -177,14 +203,20 @@ def _resolve_slab_block_size_override() -> int | None:
     return value
 
 
-def _autotune_slab_block_size(num_kv_heads: int, head_dim: int) -> int:
-    """Call the C++ L2 autotuner for one `(num_kv_heads, head_dim)`.
+def _autotune_slab_block_size(
+    num_kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype = torch.bfloat16,
+) -> int:
+    """Call the C++ L2 autotuner for one `(num_kv_heads, head_dim, dtype)`.
 
     Wrapped in a free function so tests can monkey-patch it via
     `pace_vllm.v1.kv_cache._autotune_slab_block_size` without going
     through `torch.ops.pace.*`.
     """
-    return int(torch.ops.pace.slab_autotune_block_size(num_kv_heads, head_dim))
+    return int(
+        torch.ops.pace.slab_autotune_block_size(num_kv_heads, head_dim, dtype.itemsize)
+    )
 
 
 class PaceKVCache:
@@ -199,11 +231,18 @@ class PaceKVCache:
         layer_names: list[str] | None = None,
     ) -> None:
         for i, layer in enumerate(spec.per_layer):
-            if layer.dtype != torch.bfloat16:
+            if layer.dtype not in (torch.bfloat16, torch.float16):
                 raise ValueError(
-                    f"PaceKVCache layer {i}: requires BF16 KV cache dtype, "
-                    f"got {layer.dtype}. See csrc/ops/slab_attention.cpp "
+                    f"PaceKVCache layer {i}: requires BF16 or FP16 KV cache "
+                    f"dtype, got {layer.dtype}. See csrc/ops/slab_attention.cpp "
                     "validation wrappers."
+                )
+            if layer.dtype == torch.float16 and not bool(
+                torch.ops.pace.cpu_has_avx512fp16()
+            ):
+                raise ValueError(
+                    f"PaceKVCache layer {i}: float16 requires AVX512_FP16 "
+                    "on this CPU."
                 )
         if layer_names is not None and len(layer_names) != spec.num_layers:
             raise ValueError(
@@ -218,6 +257,7 @@ class PaceKVCache:
                 layer.num_kv_heads,
                 layer.head_dim,
                 layer.block_size,
+                layer.dtype,
             )
             for layer in spec.per_layer
         ]
@@ -281,6 +321,8 @@ class PaceKVCache:
         """
         from vllm.v1.kv_cache_interface import (
             AttentionSpec,
+            CrossAttentionSpec,
+            EncoderOnlyAttentionSpec,
             MLAAttentionSpec,
             UniformTypeKVCacheSpecs,
         )
@@ -290,14 +332,13 @@ class PaceKVCache:
             raise ValueError("pace-vllm: kv_cache_config has no groups")
 
         # Walk groups → per-layer (name, AttentionSpec) in registration order.
-        # Non-attention specs (Mamba, cross-attn) live in groups we cannot
-        # service from a SlabPool; skip them so hybrid model+mamba configs
-        # don't crash. MLA is a subclass of AttentionSpec but its K/V
-        # projection shape and storage layout aren't something SlabPool
-        # can service -- raise loudly so the user reaches for a non-MLA
-        # backend or disables the plugin instead of getting silently
-        # wrong outputs. The MLA check goes *before* the AttentionSpec
-        # check in both branches because MLAAttentionSpec is a subclass.
+        # Non-attention specs (Mamba) and native-attention specs (encoder-only,
+        # cross-attention) are not SlabPool groups. Encoder-only is cacheless.
+        # Cross-attention stores encoder states and is served by vLLM's native
+        # CPU backend, so its KV must be allocated by vLLM rather than replaced
+        # with a slab. MLA subclasses AttentionSpec but its K/V layout is not
+        # something SlabPool can service -- raise loudly. That check goes
+        # before the AttentionSpec check because MLAAttentionSpec is a subclass.
         per_layer: list[tuple[str, "AttentionSpec"]] = []
         for group in groups:
             raw_spec = group.kv_cache_spec
@@ -312,6 +353,10 @@ class PaceKVCache:
                             "backend or disable VLLM_PLUGINS=pace for "
                             "this model."
                         )
+                    if isinstance(
+                        layer_spec, (EncoderOnlyAttentionSpec, CrossAttentionSpec)
+                    ):
+                        continue
                     if isinstance(layer_spec, AttentionSpec):
                         per_layer.append((name, layer_spec))
             elif isinstance(raw_spec, MLAAttentionSpec):
@@ -320,9 +365,27 @@ class PaceKVCache:
                     f"{list(group.layer_names)}). Use a non-MLA "
                     "attention backend or disable VLLM_PLUGINS=pace."
                 )
+            elif isinstance(raw_spec, (EncoderOnlyAttentionSpec, CrossAttentionSpec)):
+                continue
             elif isinstance(raw_spec, AttentionSpec):
                 for name in group.layer_names:
                     per_layer.append((name, raw_spec))
+
+        # Only FullAttentionSpec and ChunkedLocalAttentionSpec carry
+        # attention_chunk_size; SlidingWindowSpec (Gemma-3 local layers) does not.
+        chunked_layers = [
+            (name, int(chunk_size))
+            for name, spec in per_layer
+            if (chunk_size := getattr(spec, "attention_chunk_size", None)) is not None
+        ]
+        if chunked_layers:
+            raise NotImplementedError(
+                "pace-vllm: chunked-local attention is not supported because "
+                "vLLM expands requests into virtual local-attention batches "
+                "that are not yet mapped to SlabPool sequence IDs "
+                f"(layers={chunked_layers}). Disable VLLM_PLUGINS=pace for "
+                "this model."
+            )
 
         # KV-sharing: drop follower layers from the per-pool list. Only
         # the canonical target gets a SlabPool; followers share the
@@ -366,9 +429,9 @@ class PaceKVCache:
             if connector_block_size is not None
             else _resolve_slab_block_size_override()
         )
-        block_size_for: dict[tuple[int, int], int] = {}
+        block_size_for: dict[tuple[int, int, torch.dtype], int] = {}
         for _, s in per_layer:
-            key = (int(s.num_kv_heads), int(s.head_size))
+            key = (int(s.num_kv_heads), int(s.head_size), s.dtype)
             if key in block_size_for:
                 continue
             block_size_for[key] = (
@@ -378,13 +441,13 @@ class PaceKVCache:
         # Page size MUST be computed against the autotuned block_size,
         # not vLLM's spec.block_size, since the latter is what vLLM uses
         # for scheduler accounting only and is typically way smaller.
-        # bf16 -> 2 bytes/element; K + V doubles that.
+        # elem_size from dtype; K + V doubles that.
         page_sizes = [
             2
             * int(s.num_kv_heads)
             * int(s.head_size)
-            * block_size_for[(int(s.num_kv_heads), int(s.head_size))]
-            * 2
+            * block_size_for[(int(s.num_kv_heads), int(s.head_size), s.dtype)]
+            * s.dtype.itemsize
             for _, s in per_layer
         ]
         total_per_block = sum(page_sizes)
@@ -403,7 +466,9 @@ class PaceKVCache:
             PaceLayerSpec(
                 num_kv_heads=int(s.num_kv_heads),
                 head_dim=int(s.head_size),
-                block_size=block_size_for[(int(s.num_kv_heads), int(s.head_size))],
+                block_size=block_size_for[
+                    (int(s.num_kv_heads), int(s.head_size), s.dtype)
+                ],
                 dtype=s.dtype,
                 num_blocks=num_blocks,
             )
@@ -420,12 +485,15 @@ class PaceKVCache:
             num_blocks,
             num_blocks * total_per_block / (1024**3),
         )
-        for (num_kv_heads, head_dim), block_size in sorted(block_size_for.items()):
+        for (num_kv_heads, head_dim, dtype), block_size in sorted(
+            block_size_for.items(), key=lambda x: (x[0][0], x[0][1], str(x[0][2]))
+        ):
             logger.info(
-                "pace-vllm:   geometry (num_kv_heads=%d, head_dim=%d) "
+                "pace-vllm:   geometry (num_kv_heads=%d, head_dim=%d, dtype=%s) "
                 "block_size=%d (%s).",
                 num_kv_heads,
                 head_dim,
+                dtype,
                 block_size,
                 (
                     "prefix connector"

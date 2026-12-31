@@ -10,9 +10,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.testing._internal.common_utils import TestCase
+from transformers import OPTConfig, OPTForCausalLM, XGLMConfig, XGLMForCausalLM
 
-from pace.llm.step.budget import CHANNEL_ALIGNMENT
-from pace.llm.step.split import SplitFFN, SplitState
+from pace.llm.attention.specs import resolve_text_config
+from pace.llm.step.budget import CHANNEL_ALIGNMENT, ChannelSplit
+from pace.llm.step.loading import activation_of, move_to_device
+from pace.llm.step.split import SplitFFN, SplitState, install_split
 from pace.utils.device import gpu_available
 from pace.utils.logging import suppress_logging_cls
 
@@ -209,22 +212,63 @@ class TestSplitConstruction(TestCase):
         with self.assertRaises(AssertionError):
             SplitFFN(block, CHANNELS + 1, SplitState(), torch.device("cpu"), "silu")
 
-    def test_a_biased_projection_is_rejected(self):
-        for name, shape in (
-            ("gate_proj", (D_MODEL, CHANNELS)),
-            ("up_proj", (D_MODEL, CHANNELS)),
-            ("down_proj", (CHANNELS, D_MODEL)),
-        ):
-            block = GatedMLP()
-            setattr(block, name, nn.Linear(*shape, bias=True))
-            with self.assertRaises(AssertionError):
-                SplitFFN(
-                    block.to(torch.bfloat16),
-                    128,
-                    SplitState(),
-                    torch.device("cpu"),
-                    "silu",
-                )
+
+class PlainMLP(nn.Module):
+    """An FFN without a gate, with biases, as in OPT and Phi-2."""
+
+    def __init__(self, d_model=D_MODEL, channels=CHANNELS):
+        super().__init__()
+        self.up_proj = nn.Linear(d_model, channels)
+        self.down_proj = nn.Linear(channels, d_model)
+
+    def forward(self, hidden):
+        return self.down_proj(F.relu(self.up_proj(hidden)))
+
+
+def biased_blocks():
+    torch.manual_seed(0)
+    gated = GatedMLP()
+    gated.gate_proj = nn.Linear(D_MODEL, CHANNELS)
+    gated.up_proj = nn.Linear(D_MODEL, CHANNELS)
+    gated.down_proj = nn.Linear(CHANNELS, D_MODEL)
+    return {"gated": (gated, "silu"), "without a gate": (PlainMLP(), "relu")}
+
+
+@suppress_logging_cls()
+class TestBiases(TestCase):
+    """Gate and up biases split with their channels; the down bias is the whole FFN's and is added once."""
+
+    def _split(self, block, activation, gpu_channels):
+        return SplitFFN(
+            block,
+            gpu_channels,
+            SplitState(),
+            torch.device("cpu"),
+            activation,
+            residual_backend="torch",
+        )
+
+    @torch.no_grad()
+    def test_the_split_computes_the_block(self):
+        hidden = torch.randn(2, 3, D_MODEL)
+        for name, (block, activation) in biased_blocks().items():
+            with self.subTest(block=name):
+                want = block(hidden)
+                split = self._split(block, activation, 128)
+                self.assertEqual(full_output(split, hidden), want)
+                split.evict(64)
+                self.assertEqual(full_output(split, hidden), want)
+                split.restore(64)
+                self.assertEqual(split.gpu_channels, 128)
+                self.assertEqual(full_output(split, hidden), want)
+
+    @torch.no_grad()
+    def test_with_every_channel_on_the_cpu_the_down_bias_is_still_added(self):
+        hidden = torch.randn(2, 3, D_MODEL)
+        for name, (block, activation) in biased_blocks().items():
+            with self.subTest(block=name):
+                want = block(hidden)
+                self.assertEqual(self._split(block, activation, 0)(hidden), want)
 
 
 @unittest.skipUnless(gpu_available(), "co-execution needs a GPU")
@@ -297,3 +341,75 @@ class TestPlacement(TestCase):
         self.assertEqual(
             torch.cat([prefix.down_proj.weight.cpu(), residual.down], dim=1), down
         )
+
+
+def inline_decoders():
+    """Decoders that compute their FFN in the decoder layer, OPT on [tokens, hidden] and XGLM on [batch, tokens, hidden]."""
+    return {
+        "opt": lambda: OPTForCausalLM(
+            OPTConfig(
+                hidden_size=64,
+                ffn_dim=128,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                vocab_size=128,
+                max_position_embeddings=64,
+                word_embed_proj_dim=64,
+            )
+        ),
+        "xglm": lambda: XGLMForCausalLM(
+            XGLMConfig(
+                d_model=64,
+                ffn_dim=128,
+                num_layers=2,
+                attention_heads=4,
+                vocab_size=128,
+                max_position_embeddings=64,
+            )
+        ),
+    }
+
+
+@unittest.skipUnless(gpu_available(), "the prefix goes to a GPU")
+@suppress_logging_cls()
+class TestInlineDecoders(TestCase):
+
+    def test_a_split_decoder_computes_what_the_whole_one_does(self):
+        device = torch.device("cuda")
+        input_ids = torch.randint(
+            3, 128, (2, 6), generator=torch.Generator().manual_seed(0)
+        )
+        for name, build in inline_decoders().items():
+            for backend, dtype, tolerance in (
+                ("torch", torch.float32, 1e-4),
+                ("pace", torch.bfloat16, 5e-2),
+            ):
+                with self.subTest(model=name, backend=backend):
+                    torch.manual_seed(0)
+                    model = build().to(dtype).eval()
+                    with torch.no_grad():
+                        want = model(input_ids=input_ids).logits.float()
+                    # 32 channels on the CPU do not pack, so the PACE residual starts on its unpacked kernels.
+                    _, blocks = install_split(
+                        model,
+                        ChannelSplit(96, 128, 0.75, aligned=False),
+                        device,
+                        activation_of(resolve_text_config(model.config)),
+                        residual_backend=backend,
+                        disable_tqdm=True,
+                    )
+                    move_to_device(model, device)
+                    # A partial prefix, a narrower one, every channel on the CPU, then every channel back on the GPU.
+                    for step in (
+                        lambda block: None,
+                        lambda block: block.evict(64),
+                        lambda block: block.evict(32),
+                        lambda block: block.restore(128),
+                    ):
+                        for block in blocks:
+                            step(block)
+                        with torch.no_grad():
+                            got = model(input_ids=input_ids.to(device)).logits
+                        got = got.float().cpu()
+                        error = ((got - want).norm() / want.norm()).item()
+                        self.assertLess(error, tolerance)

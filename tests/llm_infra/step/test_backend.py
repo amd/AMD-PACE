@@ -21,10 +21,13 @@ from transformers import (
     Gemma4ForConditionalGeneration,
     Gemma4TextConfig,
     GenerationConfig,
+    Llama4TextConfig,
     LlamaConfig,
     LlamaForCausalLM,
     MistralConfig,
     MistralForCausalLM,
+    Phi3Config,
+    Phi3ForCausalLM,
     PreTrainedTokenizerFast,
     Qwen3Config,
     Qwen3ForCausalLM,
@@ -36,13 +39,35 @@ from pace.llm.configs import LLMOperatorType, OperatorConfig, PardSpecDecodeConf
 from pace.llm.generation import GenerationRequest, TerminationReason
 from pace.llm.generation.config import resolve_generation_backend_config
 from pace.llm.models import hf_utils
+from pace.llm.models.model_utils import get_tokenizer
 from pace.llm.ops import LLMBackendType
 from pace.llm.step import StepGenerationBackend, StepGenerationBackendConfig, StepStats
+from pace.llm.step import attention
+from pace.llm.step.attention import grouped_attention_bytes
+from pace.llm.step.budget import (
+    masked_attention_bytes,
+    plan_split,
+    prefill_activation_bytes,
+)
+from pace.llm.step.support import supported_config
 from pace.utils.device import gpu_available
 from pace.utils.logging import suppress_logging_cls
 
 VOCAB = 128
 PROMPT = torch.tensor([[2, 5, 9, 17, 33, 64, 3, 71]])
+
+
+def device_gives_the_budget(backend):
+    """Pin the device's headroom to the plan, for tests that fake PyTorch's allocated memory."""
+    return patch(
+        "pace.llm.step.backend.available_vram_bytes",
+        return_value=backend.plan.budget_bytes,
+    )
+
+
+def maskless_in_float32():
+    """Let the float32 test models prefill without masks, the way half precision does. PyTorch then builds the mask itself, which is fine at this size."""
+    return patch.object(attention, "_MASKLESS_DTYPES", (torch.float32,))
 
 
 @suppress_logging_cls()
@@ -62,13 +87,17 @@ class TestStepStats(TestCase):
             StepStats(generated=11, decode_seconds=2.0).decode_tokens_per_second, 5.0
         )
 
-    def test_describe_reports_fallback_and_eviction_only_when_they_happened(self):
+    def test_describe_reports_fallback_eviction_and_reuse_only_when_they_happened(self):
         quiet = StepStats(steps=2, committed=6, generated=6).describe()
         self.assertNotIn("plain steps", quiet)
         self.assertNotIn("evictions", quiet)
-        busy = StepStats(steps=3, committed=7, plain_steps=1, evictions=2).describe()
+        self.assertNotIn("reused", quiet)
+        busy = StepStats(
+            steps=3, committed=7, plain_steps=1, evictions=2, cached_prompt_tokens=40
+        ).describe()
         self.assertIn("1 plain steps", busy)
         self.assertIn("2 evictions", busy)
+        self.assertIn("40 prompt tokens reused", busy)
 
 
 @suppress_logging_cls()
@@ -99,6 +128,10 @@ class TestStepGenerationBackendConfig(TestCase):
     def test_pace_kernels_drive_alignment(self):
         config = StepGenerationBackendConfig()
         self.assertTrue(config.uses_pace_kernels(torch.bfloat16))
+        with patch("torch.ops.pace.cpu_has_avx512fp16", return_value=True):
+            self.assertTrue(config.uses_pace_kernels(torch.float16))
+        with patch("torch.ops.pace.cpu_has_avx512fp16", return_value=False):
+            self.assertFalse(config.uses_pace_kernels(torch.float16))
         self.assertFalse(config.uses_pace_kernels(torch.float32))
         self.assertFalse(
             StepGenerationBackendConfig(residual_backend="torch").uses_pace_kernels(
@@ -106,15 +139,19 @@ class TestStepGenerationBackendConfig(TestCase):
             )
         )
 
-    def test_a_pace_residual_needs_bfloat16(self):
+    def test_a_pace_residual_needs_bf16_or_fp16(self):
         pace = StepGenerationBackendConfig(residual_backend="pace")
         pace.check_residual_backend(torch.bfloat16)
+        with patch("torch.ops.pace.cpu_has_avx512fp16", return_value=True):
+            pace.check_residual_backend(torch.float16)
+        with patch("torch.ops.pace.cpu_has_avx512fp16", return_value=False):
+            with self.assertRaises(AssertionError):
+                pace.check_residual_backend(torch.float16)
         StepGenerationBackendConfig(residual_backend="auto").check_residual_backend(
             torch.float32
         )
-        for dtype in (torch.float16, torch.float32):
-            with self.subTest(dtype=dtype), self.assertRaises(AssertionError):
-                pace.check_residual_backend(dtype)
+        with self.assertRaises(AssertionError):
+            pace.check_residual_backend(torch.float32)
 
     def test_server_json_resolves_through_the_shared_registry(self):
         config = resolve_generation_backend_config(
@@ -250,16 +287,16 @@ def word_tokenizer():
     )
 
 
-def huggingface_greedy(directory, max_new_tokens=32):
+def huggingface_greedy(directory, max_new_tokens=32, prompt=PROMPT):
     reference = AutoModelForCausalLM.from_pretrained(
         directory, dtype=torch.float32
     ).cuda()
     generated = reference.generate(
-        PROMPT.cuda(), max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=0
+        prompt.cuda(), max_new_tokens=max_new_tokens, do_sample=False, pad_token_id=0
     )
     del reference
     torch.cuda.empty_cache()
-    return generated[0, PROMPT.shape[1] :].cpu().tolist()
+    return generated[0, prompt.shape[1] :].cpu().tolist()
 
 
 def sliding_window_models():
@@ -374,15 +411,47 @@ class TestStepGeneration(TestCase):
                 _, generated = self._generated(self._model(**settings))
                 self.assertEqual(generated, self.expected)
 
-    def test_a_hub_id_loads_without_the_native_model_check(self):
+    def test_grouped_attention_matches_huggingface(self):
+        with patch("pace.llm.step.attention._LONG_CONTEXT", 1):
+            for settings in (
+                {"draft_ratio": 0.5, "speculation": "on"},
+                {"draft_ratio": 0.5, "speculation": "off"},
+                {
+                    "draft_ratio": 0.5,
+                    "speculation": "on",
+                    "draft_kv_window": 12,
+                    "draft_kv_sink": 2,
+                },
+            ):
+                with self.subTest(settings=settings):
+                    _, generated = self._generated(self._model(**settings))
+                    self.assertEqual(generated, self.expected)
+
+    def test_a_hub_id_is_checked_from_its_config_and_tokenizer_before_its_weights(self):
+        order = []
+
+        def checked(name):
+            order.append(("config", name))
+            return supported_config(self.directory)
+
+        def tokenized(name, tokenizer_name=None):
+            order.append(("tokenizer", name))
+            return get_tokenizer(self.directory, tokenizer_name)
+
+        def downloaded(name, **_):
+            order.append(("weights", name))
+            return self.directory
+
         with (
             tempfile.TemporaryDirectory() as cache,
             patch.multiple(
                 hf_utils, snapshot_download=DEFAULT, hf_hub_download=DEFAULT
             ) as hub,
             patch.multiple(hf_utils.constants, HF_HUB_CACHE=cache, HF_HUB_OFFLINE=True),
+            patch("pace.llm.step.backend.supported_config", side_effect=checked),
+            patch("pace.llm.step.backend.get_tokenizer", side_effect=tokenized),
         ):
-            hub["snapshot_download"].return_value = self.directory
+            hub["snapshot_download"].side_effect = downloaded
             model = LLMModel(
                 "someone/any-architecture",
                 dtype=torch.float32,
@@ -391,8 +460,35 @@ class TestStepGeneration(TestCase):
                 ),
             )
         hub["hf_hub_download"].assert_not_called()
+        self.assertEqual(
+            order[:3],
+            [
+                ("config", "someone/any-architecture"),
+                ("tokenizer", "someone/any-architecture"),
+                ("weights", "someone/any-architecture"),
+            ],
+        )
         _, generated = self._generated(model)
         self.assertEqual(generated, self.expected)
+
+    def test_a_hub_id_that_cannot_be_split_downloads_no_weights(self):
+        with (
+            patch.multiple(
+                hf_utils, snapshot_download=DEFAULT, hf_hub_download=DEFAULT
+            ) as hub,
+            patch(
+                "pace.llm.step.backend.supported_config",
+                side_effect=AssertionError("routes to experts"),
+            ),
+        ):
+            with self.assertRaisesRegex(AssertionError, "routes to experts"):
+                LLMModel(
+                    "someone/mixture-of-experts",
+                    generation_backend_config=StepGenerationBackendConfig(
+                        draft_ratio=0.5
+                    ),
+                )
+        hub["snapshot_download"].assert_not_called()
 
     def test_the_whole_ffn_on_the_gpu_accepts_every_draft_token(self):
         output, _ = self._generated(
@@ -426,8 +522,9 @@ class TestStepGeneration(TestCase):
         readings = itertools.chain(
             [0, backend.plan.budget_bytes + 1], itertools.repeat(0)
         )
-        with patch(
-            "torch.cuda.memory_allocated", side_effect=lambda *_: next(readings)
+        with (
+            patch("torch.cuda.memory_allocated", side_effect=lambda *_: next(readings)),
+            device_gives_the_budget(backend),
         ):
             output, generated = self._generated(model)
         self.assertEqual(output.speculative_stats.evictions, 1)
@@ -438,8 +535,12 @@ class TestStepGeneration(TestCase):
         model = self._model(draft_ratio=0.5, speculation="on")
         backend = model._backend
         # One byte under the budget, so only the prompt's caches can push it over.
-        with patch(
-            "torch.cuda.memory_allocated", return_value=backend.plan.budget_bytes - 1
+        with (
+            patch(
+                "torch.cuda.memory_allocated",
+                return_value=backend.plan.budget_bytes - 1,
+            ),
+            device_gives_the_budget(backend),
         ):
             output, generated = self._generated(model)
         self.assertEqual(output.speculative_stats.evictions, 1)
@@ -450,7 +551,7 @@ class TestStepGeneration(TestCase):
         backend = self._model(
             draft_ratio=0.5, speculation="off", max_seq_length=64
         )._backend
-        block_bytes = backend._channel_bytes * 64
+        block_bytes = sum(backend._block_channel_bytes) * 64
         # Short of max_seq_length the room is for max_seq_length; past it, for twice the length rather than all of max_new_tokens.
         for cached, max_new_tokens, room in ((40, 32, 64), (100, 1000, 200)):
             with self.subTest(cached=cached):
@@ -463,9 +564,12 @@ class TestStepGeneration(TestCase):
                 growth = (room - cached) * backend._kv_bytes_per_token
                 moved = -(-(growth + 1) // block_bytes) * 64
                 self.assertLess(moved, backend.split.gpu_channels)
-                with patch(
-                    "torch.cuda.memory_allocated",
-                    return_value=backend.plan.budget_bytes + 1,
+                with (
+                    patch(
+                        "torch.cuda.memory_allocated",
+                        return_value=backend.plan.budget_bytes + 1,
+                    ),
+                    device_gives_the_budget(backend),
                 ):
                     backend._maybe_evict(state, cached)
                 self.assertEqual(state.backend_state.stats.evictions, 1)
@@ -473,31 +577,271 @@ class TestStepGeneration(TestCase):
                     backend.blocks[0].gpu_channels, backend.split.gpu_channels - moved
                 )
 
+    def test_a_prefill_in_pieces_stays_lossless(self):
+        for settings in (
+            {"draft_ratio": 0.5, "speculation": "on"},
+            {
+                "draft_ratio": 0.5,
+                "speculation": "on",
+                "draft_kv_window": 6,
+                "draft_kv_sink": 2,
+            },
+        ):
+            with (
+                self.subTest(**settings),
+                patch("pace.llm.step.budget.PREFILL_PIECE_TOKENS", 3),
+                maskless_in_float32(),
+            ):
+                _, generated = self._generated(self._model(**settings))
+                self.assertEqual(generated, self.expected)
+
+    def test_a_prefill_in_pieces_sizes_eviction_for_one_piece(self):
+        with (
+            patch("pace.llm.step.budget.PREFILL_PIECE_TOKENS", 3),
+            maskless_in_float32(),
+        ):
+            model = self._model(draft_ratio=0.5, speculation="on")
+            backend = model._backend
+            with patch.object(
+                backend, "_maybe_evict", wraps=backend._maybe_evict
+            ) as check:
+                self._generated(model)
+        self.assertEqual(check.call_args_list[0].kwargs["forward_tokens"], 3)
+
+    def test_a_float32_prefill_after_cached_positions_counts_its_mask(self):
+        model = self._model(draft_ratio=0.5, speculation="off")
+        backend = model._backend
+        first, _ = self._generated(model)
+        with patch.object(backend, "_maybe_evict", wraps=backend._maybe_evict) as check:
+            second = model.generate(first.output_token_ids, greedy())
+        length = first.output_token_ids.shape[1]
+        new = length - second.speculative_stats.cached_prompt_tokens
+        self.assertLess(new, length)
+        activations = prefill_activation_bytes(
+            backend.model_config,
+            torch.float32,
+            new,
+            max(block.gpu_channels for block in backend.blocks),
+        )
+        self.assertEqual(
+            check.call_args_list[0].kwargs["transient_bytes"] - activations,
+            masked_attention_bytes(backend.model_config, torch.float32, new, length),
+        )
+
+    def test_every_grouped_attention_forward_has_room_made_for_it(self):
+        attend = attention._attend
+        # The full tree's verify takes 63 queries, one short of grouped attention's limit.
+        for tree in ({}, {"tree_width": 2, "tree_depth": 5, "tree_mode": "full"}):
+            with self.subTest(**tree):
+                model = self._model(draft_ratio=0.5, speculation="on", **tree)
+                backend = model._backend
+                evict = backend._maybe_evict
+                events = []
+
+                def attended(query, key, value, mask, scale):
+                    events.append((query.shape[2], key.shape[2]))
+                    return attend(query, key, value, mask, scale)
+
+                def checked(state, tokens, **room):
+                    events.append(room.get("transient_bytes", 0))
+                    return evict(state, tokens, **room)
+
+                with (
+                    patch("pace.llm.step.attention._LONG_CONTEXT", 1),
+                    patch("pace.llm.step.attention._attend", side_effect=attended),
+                    patch.object(backend, "_maybe_evict", side_effect=checked),
+                ):
+                    first, _ = self._generated(model)
+                    # Repeating the first request leaves only its last tokens to prefill, over the cache it kept.
+                    model.generate(first.output_token_ids, greedy())
+                    room, forwards = 0, 0
+                    for event in events:
+                        if isinstance(event, int):
+                            room = event
+                            continue
+                        queries, positions = event
+                        needed = grouped_attention_bytes(
+                            backend.model_config, queries, positions
+                        )
+                        self.assertLessEqual(needed, room)
+                        forwards += 1
+                self.assertGreater(forwards, 0)
+
+    def test_the_plan_gets_the_forward_sizes_of_a_decode_round(self):
+        for speculation, queries in (("on", [1, 2, 3, 4, 3, 6, 16]), ("off", [1])):
+            with (
+                self.subTest(speculation=speculation),
+                patch("pace.llm.step.backend.plan_split", wraps=plan_split) as planned,
+            ):
+                self._model(draft_ratio=0.5, speculation=speculation)
+                self.assertEqual(
+                    list(planned.call_args.kwargs["decode_queries"]), queries
+                )
+
+    def test_without_grouped_attention_no_round_workspace_is_planned(self):
+        with (
+            patch("pace.llm.step.backend.use_grouped_attention", return_value=False),
+            patch("pace.llm.step.backend.plan_split", wraps=plan_split) as planned,
+        ):
+            self._model(draft_ratio=0.5, speculation="on")
+        self.assertEqual(list(planned.call_args.kwargs["decode_queries"]), [])
+
+    def test_the_runtime_never_searches_for_the_longest_sequence(self):
+        with patch("pace.llm.step.budget._longest_sequence") as search:
+            self._generated(self._model(draft_ratio=0.5, speculation="on"))
+        search.assert_not_called()
+
+    def test_memory_held_outside_pytorch_counts_against_the_budget(self):
+        backend = self._model(draft_ratio=0.5, speculation="off")._backend
+        state = SimpleNamespace(
+            prompt_length=8,
+            sampling_config=SimpleNamespace(max_new_tokens=1),
+            backend_state=SimpleNamespace(speculating=False, stats=StepStats()),
+        )
+        # Within the plan by PyTorch's count, but the device can give one block less than the plan assumed.
+        with (
+            patch(
+                "torch.cuda.memory_allocated",
+                return_value=backend.plan.budget_bytes - 1,
+            ),
+            patch(
+                "pace.llm.step.backend.available_vram_bytes",
+                return_value=backend.plan.budget_bytes
+                - sum(backend._block_channel_bytes) * 64,
+            ),
+        ):
+            backend._maybe_evict(state, 8)
+        self.assertEqual(state.backend_state.stats.evictions, 1)
+        self.assertLess(backend.blocks[0].gpu_channels, backend.split.gpu_channels)
+
     def test_a_prefill_eviction_counts_the_activations_each_block_frees(self):
         backend = self._model(draft_ratio=0.5, speculation="off")._backend
-        block_bytes = backend._channel_bytes * 64
+        block_bytes = sum(backend._block_channel_bytes) * 64
         state = SimpleNamespace(
             prompt_length=256,
             sampling_config=SimpleNamespace(max_new_tokens=1),
             backend_state=SimpleNamespace(speculating=False, stats=StepStats()),
         )
-        # In this model a block at 256 tokens frees as many activation bytes as weight bytes, so one block clears an excess of one and a half.
-        with patch(
-            "torch.cuda.memory_allocated", return_value=backend.plan.budget_bytes
-        ):
-            backend._maybe_evict(state, 256, transient_bytes=block_bytes * 3 // 2)
-        self.assertEqual(
-            backend.blocks[0].gpu_channels, backend.split.gpu_channels - 64
+        # In this model a block in a forward over 256 tokens frees as many activation bytes as weight bytes, so one clears an excess of one and a half. Over the last 8 of the 256, the rest reused, it takes two.
+        for forward_tokens, moved in ((256, 64), (8, 128)):
+            with self.subTest(forward_tokens=forward_tokens):
+                backend.reset()
+                with (
+                    patch(
+                        "torch.cuda.memory_allocated",
+                        return_value=backend.plan.budget_bytes,
+                    ),
+                    device_gives_the_budget(backend),
+                ):
+                    backend._maybe_evict(
+                        state,
+                        256,
+                        transient_bytes=block_bytes * 3 // 2,
+                        forward_tokens=forward_tokens,
+                    )
+                self.assertEqual(
+                    backend.blocks[0].gpu_channels, backend.split.gpu_channels - moved
+                )
+
+    def test_an_eviction_takes_from_the_wider_prefixes_what_a_narrower_one_lacks(self):
+        state = SimpleNamespace(
+            prompt_length=8,
+            sampling_config=SimpleNamespace(max_new_tokens=1),
+            backend_state=SimpleNamespace(speculating=False, stats=StepStats()),
         )
+        # Over by 200 channels with 64 and 256 held, which takes three aligned blocks; over by 65 with nothing in the first prefix, which takes two.
+        for narrow, over, left in ((64, 200, 64), (0, 65, 128)):
+            with self.subTest(narrow=narrow):
+                backend = self._model(draft_ratio=1.0, speculation="off")._backend
+                first, second = backend.blocks
+                first.evict(first.gpu_channels - narrow)
+                state.backend_state.stats = StepStats()
+                excess = over * backend._block_channel_bytes[1]
+                with (
+                    patch(
+                        "torch.cuda.memory_allocated",
+                        return_value=backend.plan.budget_bytes + excess,
+                    ),
+                    device_gives_the_budget(backend),
+                ):
+                    backend._maybe_evict(state, backend.config.max_seq_length)
+                self.assertEqual(state.backend_state.stats.evictions, 1)
+                self.assertEqual((first.gpu_channels, second.gpu_channels), (0, left))
+
+    def test_a_prefill_counts_the_activations_of_the_widest_prefix(self):
+        model = self._model(draft_ratio=0.5, speculation="off")
+        backend = model._backend
+        backend.blocks[0].evict(64)
+        with patch.object(backend, "_maybe_evict", wraps=backend._maybe_evict) as check:
+            self._generated(model)
+        widest = max(block.gpu_channels for block in backend.blocks)
+        self.assertEqual(
+            check.call_args_list[0].kwargs["transient_bytes"],
+            prefill_activation_bytes(
+                backend.model_config, torch.float32, PROMPT.shape[1], widest
+            ),
+        )
+
+    def test_a_tokenizer_past_the_embedding_is_refused_before_the_weights_resolve(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        shutil.copy(f"{self.directory}/config.json", directory)
+        tokenizer = word_tokenizer()
+        tokenizer.add_tokens([f"extra{index}" for index in range(VOCAB)])
+        tokenizer.save_pretrained(directory)
+        with (
+            patch("pace.llm.step.backend.resolve_model_path") as resolve,
+            self.assertRaisesRegex(AssertionError, "index past the embedding"),
+        ):
+            LLMModel(
+                directory,
+                dtype=torch.float32,
+                generation_backend_config=StepGenerationBackendConfig(
+                    residual_backend="torch"
+                ),
+            )
+        resolve.assert_not_called()
+
+    def test_chunked_attention_refuses_a_draft_window_before_the_weights_resolve(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        Llama4TextConfig(
+            hidden_size=128,
+            intermediate_size_mlp=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=32,
+            vocab_size=VOCAB,
+            num_local_experts=0,
+            moe_layers=[],
+            interleave_moe_layer_step=0,
+            attention_chunk_size=16,
+        ).save_pretrained(directory)
+        with (
+            patch("pace.llm.step.backend.resolve_model_path") as resolve,
+            self.assertRaisesRegex(AssertionError, "chunked attention"),
+        ):
+            LLMModel(
+                directory,
+                dtype=torch.float32,
+                generation_backend_config=StepGenerationBackendConfig(
+                    residual_backend="torch", draft_kv_window=12, draft_kv_sink=2
+                ),
+            )
+        resolve.assert_not_called()
 
     def test_an_explicit_budget_is_capped_at_what_the_device_can_give(self):
         backend = self._model(draft_ratio=0.5, vram_budget_gb=1e6)._backend
         self.assertLess(backend.plan.budget_bytes, torch.cuda.mem_get_info()[1])
 
-    def test_reset_restores_the_planned_split(self):
+    def test_reset_restores_the_planned_split_and_frees_the_kept_caches(self):
         model = self._model(draft_ratio=0.5, speculation="on")
         backend = model._backend
         planned = backend.split.gpu_channels
+        self._generated(model)
+        backend.reset()
+        self.assertGreater(backend.cache_backend.cached_tokens, 0)
         for block in backend.blocks:
             block.evict(64)
         self.assertEqual(backend.blocks[0].gpu_channels, planned - 64)
@@ -506,6 +850,7 @@ class TestStepGeneration(TestCase):
             [block.gpu_channels for block in backend.blocks],
             [planned] * len(backend.blocks),
         )
+        self.assertEqual(backend.cache_backend.cached_tokens, 0)
         _, generated = self._generated(model)
         self.assertEqual(generated, self.expected)
 
@@ -541,6 +886,34 @@ class TestStepGeneration(TestCase):
         backend.reset()
         third, _ = self._generated(model)
         self.assertIsNotNone(third.speculative_stats.speculation_stopped_at)
+
+    def test_auto_does_not_draft_with_the_whole_ffn_on_the_gpu(self):
+        output, generated = self._generated(
+            self._model(draft_ratio=1.0, speculation="auto")
+        )
+        stats = output.speculative_stats
+        self.assertEqual(stats.plain_steps, stats.steps)
+        self.assertEqual(stats.proposed, 0)
+        self.assertEqual(generated, self.expected)
+
+    def test_auto_drafts_once_an_eviction_puts_channels_on_the_cpu(self):
+        model = self._model(draft_ratio=1.0, speculation="auto")
+        backend = model._backend
+        # Prefill reads as empty, the first round one byte over the budget, and the rest as empty again.
+        readings = itertools.chain(
+            [0, backend.plan.budget_bytes + 1], itertools.repeat(0)
+        )
+        with (
+            patch("torch.cuda.memory_allocated", side_effect=lambda *_: next(readings)),
+            device_gives_the_budget(backend),
+        ):
+            first, _ = self._generated(model)
+        self.assertEqual(first.speculative_stats.evictions, 1)
+        self.assertEqual(first.speculative_stats.proposed, 0)
+
+        second, generated = self._generated(model)
+        self.assertGreater(second.speculative_stats.proposed, 0)
+        self.assertEqual(generated, self.expected)
 
     def test_a_batch_is_refused(self):
         with self.assertRaises(AssertionError):
@@ -639,6 +1012,225 @@ class TestStepGeneration(TestCase):
         self.assertEqual(request.verify_cache.get_seq_length(), state.token_count - 1)
         backend.release(state, TerminationReason.COMPLETED)
 
+    def _follow_up(self, model, first):
+        follow_up = torch.cat(
+            [first.output_token_ids, torch.tensor([[40, 41, 42]])], dim=1
+        )
+        return follow_up, model.generate(follow_up, greedy())
+
+    def _fresh(self, prompt, **settings):
+        return self._model(**settings).generate(prompt, greedy()).output_token_ids
+
+    def test_a_follow_up_prefills_only_what_it_adds(self):
+        model = self._model(draft_ratio=0.5, speculation="on")
+        first, generated = self._generated(model)
+        self.assertEqual(generated, self.expected)
+        self.assertEqual(first.speculative_stats.cached_prompt_tokens, 0)
+        follow_up, second = self._follow_up(model, first)
+        self.assertEqual(
+            second.speculative_stats.cached_prompt_tokens,
+            first.output_token_ids.shape[1] - 1,
+        )
+        self.assertEqual(
+            second.output_token_ids.tolist(),
+            self._fresh(follow_up, draft_ratio=0.5, speculation="on").tolist(),
+        )
+
+    def test_an_eviction_between_requests_keeps_the_follow_up_lossless(self):
+        model = self._model(draft_ratio=0.5, speculation="on")
+        first, _ = self._generated(model)
+        for block in model._backend.blocks:
+            block.evict(64)
+        follow_up, second = self._follow_up(model, first)
+        self.assertGreater(second.speculative_stats.cached_prompt_tokens, 0)
+        self.assertEqual(
+            second.output_token_ids.tolist(),
+            self._fresh(follow_up, draft_ratio=0.5, speculation="on").tolist(),
+        )
+
+    def test_after_an_eviction_only_the_verify_cache_is_kept(self):
+        model = self._model(draft_ratio=0.5, speculation="on")
+        backend = model._backend
+        readings = itertools.chain(
+            [0, backend.plan.budget_bytes + 1], itertools.repeat(0)
+        )
+        with (
+            patch("torch.cuda.memory_allocated", side_effect=lambda *_: next(readings)),
+            device_gives_the_budget(backend),
+        ):
+            output, _ = self._generated(model)
+        self.assertEqual(output.speculative_stats.evictions, 1)
+        kept = backend.cache_backend._kept
+        self.assertIsNotNone(kept.verify_cache)
+        self.assertIsNone(kept.draft_cache)
+
+    def test_a_windowed_draft_cache_is_kept_and_the_follow_up_stays_lossless(self):
+        settings = dict(
+            draft_ratio=0.5, speculation="on", draft_kv_window=12, draft_kv_sink=2
+        )
+        model = self._model(**settings)
+        first, _ = self._generated(model)
+        kept = model._backend.cache_backend._kept
+        self.assertIsNotNone(kept.draft_cache)
+        self.assertLess(kept.draft_entries, kept.draft_tokens)
+        follow_up, second = self._follow_up(model, first)
+        self.assertEqual(
+            second.speculative_stats.cached_prompt_tokens,
+            first.output_token_ids.shape[1] - 1,
+        )
+        # Trimmed to the window as each round starts, so it ends at most one round's accepted path and bonus past it.
+        self.assertLessEqual(
+            model._backend.cache_backend._kept.draft_entries,
+            12 + model._backend.config.tree_depth + 1,
+        )
+        for fresh in (settings, dict(draft_ratio=0.5, speculation="on")):
+            with self.subTest(**fresh):
+                self.assertEqual(
+                    second.output_token_ids.tolist(),
+                    self._fresh(follow_up, **fresh).tolist(),
+                )
+
+    def test_a_follow_up_past_a_window_without_a_sink_refills_the_draft(self):
+        settings = dict(
+            draft_ratio=0.5, speculation="on", draft_kv_window=12, draft_kv_sink=0
+        )
+        model = self._model(**settings)
+        first, _ = self._generated(model)
+        # More new tokens than the window, so none of the kept draft entries stay in it.
+        follow_up = torch.cat(
+            [first.output_token_ids, torch.arange(40, 56).unsqueeze(0)], dim=1
+        )
+        second = model.generate(follow_up, greedy())
+        self.assertGreater(second.speculative_stats.cached_prompt_tokens, 0)
+        self.assertEqual(
+            second.output_token_ids.tolist(),
+            self._fresh(follow_up, **settings).tolist(),
+        )
+
+    def test_a_cancelled_request_is_kept_and_a_failed_one_is_not(self):
+        backend = self._model(draft_ratio=0.5)._backend
+        for reason, kept in (
+            (TerminationReason.CANCELLED, PROMPT.shape[1]),
+            (TerminationReason.ERROR, 0),
+        ):
+            with self.subTest(reason=reason):
+                backend.cache_backend.clear()
+                state = backend.create_request(
+                    GenerationRequest(
+                        request_id=str(reason),
+                        input_ids=PROMPT,
+                        sampling_config=greedy(),
+                    )
+                )
+                backend.prefill([state])
+                backend.release(state, reason)
+                self.assertEqual(backend.cache_backend.cached_tokens, kept)
+
+    def test_prefix_statistics_count_every_prompt_token_and_the_reused_ones(self):
+        model = self._model(draft_ratio=0.5, speculation="on")
+        first, _ = self._generated(model)
+        follow_up, second = self._follow_up(model, first)
+        stats = model._backend.cache_backend.get_stats()["prefix_cache"]
+        self.assertEqual(
+            stats["prefix_cache_queries"], PROMPT.shape[1] + follow_up.shape[1]
+        )
+        self.assertEqual(
+            stats["prefix_cache_hits"], second.speculative_stats.cached_prompt_tokens
+        )
+
+
+@unittest.skipUnless(gpu_available(), "STeP needs a GPU")
+@suppress_logging_cls()
+class TestPrefixReuseWithLongRope(TestCase):
+    """
+    Phi-3's long-context rotary scaling picks its frequencies by the length of each forward, so a cache filled by shorter forwards only matches a fresh prefill within the original context.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.directory = tempfile.mkdtemp()
+        torch.manual_seed(0)
+        config = Phi3Config(
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=VOCAB,
+            max_position_embeddings=512,
+            original_max_position_embeddings=48,
+            rope_parameters={
+                "rope_type": "longrope",
+                "short_factor": [1.0] * 16,
+                "long_factor": [4.0] * 16,
+                "original_max_position_embeddings": 48,
+                "rope_theta": 10000.0,
+            },
+            bos_token_id=2,
+            eos_token_id=1,
+            pad_token_id=0,
+        )
+        Phi3ForCausalLM(config).save_pretrained(cls.directory)
+        word_tokenizer().save_pretrained(cls.directory)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.directory, ignore_errors=True)
+        super().tearDownClass()
+
+    def _turns(self, new_tokens):
+        model = LLMModel(
+            self.directory,
+            dtype=torch.float32,
+            generation_backend_config=StepGenerationBackendConfig(
+                draft_ratio=0.5, residual_backend="torch", max_seq_length=256
+            ),
+        )
+        first = model.generate(PROMPT, greedy(new_tokens))
+        follow_up = torch.cat(
+            [first.output_token_ids, torch.tensor([[40, 41, 42]])], dim=1
+        )
+        second = model.generate(follow_up, greedy(8))
+        model._backend.cache_backend.clear()
+        fresh = model.generate(follow_up, greedy(8))
+        return first, second, fresh
+
+    def test_caches_within_the_original_context_are_reused(self):
+        first, second, fresh = self._turns(new_tokens=24)
+        self.assertLess(first.output_token_ids.shape[1] + 3, 48)
+        self.assertEqual(
+            second.speculative_stats.cached_prompt_tokens,
+            first.output_token_ids.shape[1] - 1,
+        )
+        self.assertEqual(
+            second.output_token_ids.tolist(), fresh.output_token_ids.tolist()
+        )
+
+    def test_a_request_that_ran_past_it_is_not_reused(self):
+        first, second, _ = self._turns(new_tokens=60)
+        self.assertGreater(first.output_token_ids.shape[1], 48)
+        self.assertEqual(second.speculative_stats.cached_prompt_tokens, 0)
+
+    def test_a_prompt_past_it_prefills_as_one_forward(self):
+        prompt = torch.arange(3, 63).unsqueeze(0)
+        expected = huggingface_greedy(self.directory, 8, prompt)
+        model = LLMModel(
+            self.directory,
+            dtype=torch.float32,
+            generation_backend_config=StepGenerationBackendConfig(
+                draft_ratio=0.5, residual_backend="torch", max_seq_length=256
+            ),
+        )
+        backend = model._backend
+        with (
+            patch("pace.llm.step.budget.PREFILL_PIECE_TOKENS", 16),
+            patch.object(backend, "_maybe_evict", wraps=backend._maybe_evict) as check,
+        ):
+            output = model.generate(prompt, greedy(8))
+        self.assertEqual(check.call_args_list[0].kwargs["forward_tokens"], 60)
+        self.assertEqual(output.output_token_ids[0, 60:].tolist(), expected)
+
 
 @unittest.skipUnless(gpu_available(), "STeP needs a GPU")
 @suppress_logging_cls()
@@ -699,3 +1291,54 @@ class TestSlidingWindowGeneration(TestCase):
                 )
                 self.assertEqual(generated, expected)
                 self.assertEqual(output.speculative_stats.accepted_per_step, 3.0)
+
+    def test_grouped_attention_matches_huggingface_through_the_windows(self):
+        with patch("pace.llm.step.attention._LONG_CONTEXT", 1):
+            for name, (path, expected) in self.models.items():
+                for speculation in ("on", "off"):
+                    with self.subTest(model=name, speculation=speculation):
+                        _, generated = self._generated(
+                            path, draft_ratio=0.5, speculation=speculation
+                        )
+                        self.assertEqual(generated, expected)
+
+    def test_a_first_forward_through_windowed_layers_counts_its_mask(self):
+        tokens = PROMPT.shape[1]
+        for name, (path, _) in self.models.items():
+            with self.subTest(model=name):
+                model = LLMModel(
+                    path,
+                    dtype=torch.float32,
+                    generation_backend_config=StepGenerationBackendConfig(
+                        residual_backend="torch",
+                        max_seq_length=256,
+                        draft_ratio=0.5,
+                        speculation="off",
+                    ),
+                )
+                backend = model._backend
+                with patch.object(
+                    backend, "_maybe_evict", wraps=backend._maybe_evict
+                ) as check:
+                    model.generate(PROMPT, greedy())
+                activations = prefill_activation_bytes(
+                    backend.model_config,
+                    torch.float32,
+                    tokens,
+                    max(block.gpu_channels for block in backend.blocks),
+                )
+                self.assertEqual(
+                    check.call_args_list[0].kwargs["transient_bytes"] - activations,
+                    masked_attention_bytes(
+                        backend.model_config, torch.float32, tokens, tokens
+                    ),
+                )
+
+    def test_a_masked_prefill_in_pieces_matches_huggingface(self):
+        with patch("pace.llm.step.budget.prefill_piece_tokens", return_value=3):
+            for name, (path, expected) in self.models.items():
+                with self.subTest(model=name):
+                    _, generated = self._generated(
+                        path, draft_ratio=0.5, speculation="on"
+                    )
+                    self.assertEqual(generated, expected)

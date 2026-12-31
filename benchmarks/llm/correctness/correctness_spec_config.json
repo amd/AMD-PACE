@@ -4,11 +4,11 @@
         "dtype": "bf16",
         "llm_operators": {
             "Norm": "NATIVE",
-            "QKVProjection": "TPP",
-            "Attention": "JIT",
-            "OutProjection": "TPP",
-            "MLP": "TPP",
-            "LMHead": "TPP"
+            "QKVProjection": "NATIVE",
+            "Attention": "NATIVE",
+            "OutProjection": "NATIVE",
+            "MLP": "NATIVE",
+            "LMHead": "NATIVE"
         },
         "spec_config": {
             "model_name": "amd/PARD-Llama-3.2-1B",

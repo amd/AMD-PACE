@@ -1,5 +1,5 @@
 /******************************************************************************
- * Copyright (c) 2025 Advanced Micro Devices, Inc.
+ * Copyright (c) 2026 Advanced Micro Devices, Inc.
  * All rights reserved.
  ******************************************************************************/
 
@@ -7,6 +7,7 @@
 #include <core/logging.h>
 #include <ops/kernels/fused_rope.h>
 #include <torch/library.h>
+#include <utils/utils.h>
 
 namespace pace {
 
@@ -21,12 +22,17 @@ std::tuple<at::Tensor, at::Tensor> fused_rope_apply(
       query.dim() == 4 && key.dim() == 4,
       "fused_rope: query and key must be 4D (BNSH or BSNH)");
   TORCH_CHECK(
-      query.scalar_type() == at::kBFloat16 &&
-          key.scalar_type() == at::kBFloat16,
-      "fused_rope: query and key must be BFloat16");
+      (query.scalar_type() == at::kBFloat16 ||
+       query.scalar_type() == at::kHalf) &&
+          key.scalar_type() == query.scalar_type(),
+      "fused_rope: query and key must be the same dtype (BFloat16 or Float16)");
   TORCH_CHECK(
-      cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16,
-      "fused_rope: cos and sin must be BFloat16");
+      cos.scalar_type() == query.scalar_type() &&
+          sin.scalar_type() == query.scalar_type(),
+      "fused_rope: cos and sin must match query dtype");
+  if (query.scalar_type() == at::kHalf) {
+    check_fp16_simd_supported("fused_rope");
+  }
   TORCH_CHECK(
       unsqueeze_dim == 1 || unsqueeze_dim == 2,
       "fused_rope: unsqueeze_dim must be 1 (BNSH) or 2 (BSNH)");

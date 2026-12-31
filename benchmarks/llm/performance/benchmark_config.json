@@ -7,9 +7,9 @@
         "model_name": "facebook/opt-125m",
         "dtype": "bf16",
         "llm_operators": {
-            "Norm": "JIT",
+            "Norm": "AVX512",
             "QKVProjection": "TPP",
-            "Attention" : "JIT",
+            "Attention": "SLAB",
             "OutProjection": "TPP",
             "MLP": "TPP",
             "LMHead": "TPP"
@@ -21,7 +21,7 @@
         "input_tokens": 128,
         "output_tokens": 128,
         "batch_size": 1,
-        "kv_cache_type": "BMC",
+        "kv_cache_type": "SLAB_POOL",
         "do_sample": false,
         "manual_seed": 0
     },
@@ -33,5 +33,6 @@
         "time_to_first_token": false,
         "time_per_tokens": false
     },
-    "system_metrics": false
+    "system_metrics": false,
+    "multi_instance": null
 }

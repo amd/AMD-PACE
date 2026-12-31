@@ -1,5 +1,5 @@
 # ******************************************************************************
-# Copyright (c) 2025 Advanced Micro Devices, Inc.
+# Copyright (c) 2026 Advanced Micro Devices, Inc.
 # All rights reserved.
 # Portions of this file consist of AI-generated content
 # ******************************************************************************
@@ -10,6 +10,7 @@ from typing import Dict, List
 from torch import nn
 from transformers import PretrainedConfig
 
+from pace.llm.configs import OperatorConfig, WeightFormat
 from pace.ops.base import BackendBase
 from pace.utils.logging import PACE_LLM_ASSERT, PACE_LLM_DEBUG
 
@@ -36,6 +37,24 @@ class BaseModel(ABC, nn.Module):
             f"Config should be an instance of PretrainedConfig., got {type(config)}",
         )
         self.config = config
+
+    @classmethod
+    def auto_weight_format(
+        cls, config: PretrainedConfig, opconfig: OperatorConfig
+    ) -> WeightFormat:
+        """
+        Weight format to run in when the model is loaded with dtype="auto".
+        Models that can run a checkpoint's compact format override this; all
+        others run dense BF16.
+
+        Args:
+            config: The checkpoint's HF config.
+            opconfig: The finalized OperatorConfig the model is built with.
+
+        Returns:
+            WeightFormat: The format to build the model with.
+        """
+        return WeightFormat.DENSE
 
     def get_config(
         self,
@@ -86,6 +105,8 @@ class BaseModelForCausalLM(BaseModel):
 
     target_map: Dict[str, List[str]] = None
     supports_eviction_rope: bool = False
+    supports_selected_hidden_states: bool = False
+    supports_embedding_residual: bool = False
 
     @abstractmethod
     def forward(self, input_ids, positions, kv_cache):

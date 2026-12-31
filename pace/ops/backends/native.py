@@ -20,7 +20,9 @@ from pace.ops.enum import (
 
 
 @backend_registry.register(
-    OperatorType.LINEAR, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.LINEAR,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeLinear(BackendBase):
 
@@ -34,7 +36,9 @@ class NativeLinear(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.LAYERNORM, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.LAYERNORM,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeLayerNorm(BackendBase):
 
@@ -50,7 +54,9 @@ class NativeLayerNorm(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.RMSNORM, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.RMSNORM,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeRMSNorm(BackendBase):
 
@@ -68,20 +74,22 @@ class NativeRMSNorm(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.L2NORM, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.L2NORM,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeL2Norm(BackendBase):
 
     def execute(self, input: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-        return (input * torch.rsqrt(input.pow(2).mean(-1, keepdim=True) + eps)).type_as(
-            input
-        )
+        # fp32 math: squaring in fp16 overflows past |x| = 256.
+        x = input.float()
+        return (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)).type_as(input)
 
 
 @backend_registry.register(
     OperatorType.RMSNORM_GATED,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeRMSNormGated(BackendBase):
     """RMSNorm followed by a SiLU gate.
@@ -110,7 +118,7 @@ class NativeRMSNormGated(BackendBase):
 @backend_registry.register(
     FusedOperatorType.FUSED_LAYERNORM_RESIDUAL,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeFusedLayerNormResidual(BackendBase):
 
@@ -136,7 +144,7 @@ class NativeFusedLayerNormResidual(BackendBase):
 @backend_registry.register(
     FusedOperatorType.FUSED_RMSNORM_RESIDUAL,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeFusedRMSNormResidual(BackendBase):
 
@@ -158,7 +166,9 @@ class NativeFusedRMSNormResidual(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.SOFTMAX, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.SOFTMAX,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeSoftmax(BackendBase):
 
@@ -172,7 +182,9 @@ class NativeSoftmax(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.RELU, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.RELU,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeReLU(BackendBase):
 
@@ -185,7 +197,9 @@ class NativeReLU(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.GELU, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.GELU,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeGeLU(BackendBase):
 
@@ -198,7 +212,9 @@ class NativeGeLU(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.SILU, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.SILU,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeSiLU(BackendBase):
 
@@ -211,7 +227,9 @@ class NativeSiLU(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.TANH, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.TANH,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeTanh(BackendBase):
 
@@ -223,7 +241,9 @@ class NativeTanh(BackendBase):
 
 
 @backend_registry.register(
-    OperatorType.SIGMOID, BackendType.NATIVE, [DataType.FLOAT32, DataType.BFLOAT16]
+    OperatorType.SIGMOID,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeSigmoid(BackendBase):
 
@@ -237,7 +257,7 @@ class NativeSigmoid(BackendBase):
 @backend_registry.register(
     OperatorType.MOEROUTER_SOFTMAX,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeSoftmaxRouter(BackendBase):
     @staticmethod
@@ -268,7 +288,7 @@ class NativeSoftmaxRouter(BackendBase):
 @backend_registry.register(
     OperatorType.MOEROUTER_SIGMOID,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeSigmoidRouter(BackendBase):
     """Top-k selection by logit; weight = sigmoid(selected logit), optionally
@@ -288,7 +308,7 @@ class NativeSigmoidRouter(BackendBase):
 @backend_registry.register(
     OperatorType.MOEROUTER_GROUPED_SIGMOID,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeGroupedSigmoidRouter(BackendBase):
     """Group-limited top-k with sigmoid scoring + optional expert-bias correction
@@ -348,7 +368,7 @@ class NativeGroupedSigmoidRouter(BackendBase):
 @backend_registry.register(
     OperatorType.GATED_DELTANET_RECURRENCE,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeGatedDeltaRecurrence(BackendBase):
     """Gated delta recurrence. Dispatches prefill (chunked scan) vs decode
@@ -364,6 +384,8 @@ class NativeGatedDeltaRecurrence(BackendBase):
 
     @staticmethod
     def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+        # fp32 math: squaring in fp16 overflows past |x| = 256.
+        x = x.float()
         inv_norm = torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
         return x * inv_norm
 
@@ -517,9 +539,40 @@ class NativeGatedDeltaRecurrence(BackendBase):
 
 
 @backend_registry.register(
+    OperatorType.ROTARYEMBEDDING,
+    BackendType.NATIVE,
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
+)
+class NativeRotaryEmbedding(BackendBase):
+    """Python Neox-style RoPE apply for a query/key pair."""
+
+    @staticmethod
+    def _apply_neox_one(
+        x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int
+    ) -> torch.Tensor:
+        c = cos.unsqueeze(unsqueeze_dim)
+        s = sin.unsqueeze(unsqueeze_dim)
+        x1, x2 = torch.chunk(x, 2, dim=-1)
+        return torch.cat((x1 * c - x2 * s, x2 * c + x1 * s), dim=-1)
+
+    def execute(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        unsqueeze_dim: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return (
+            self._apply_neox_one(query, cos, sin, unsqueeze_dim),
+            self._apply_neox_one(key, cos, sin, unsqueeze_dim),
+        )
+
+
+@backend_registry.register(
     OperatorType.GATED_DELTANET_CONV1D,
     BackendType.NATIVE,
-    [DataType.FLOAT32, DataType.BFLOAT16],
+    [DataType.FLOAT32, DataType.BFLOAT16, DataType.FLOAT16],
 )
 class NativeCausalConv1dUpdate(BackendBase):
     """Depthwise causal conv1d + SiLU. Dispatches prefill (full causal conv)

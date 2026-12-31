@@ -9,12 +9,12 @@
 #include <ATen/ATen.h>
 #include <ops/attention/slab/slab_pool.h>
 #include <torch/custom_class.h>
+#include <utils/utils.h>
 
 namespace {
 
 using Pool = pace::kernels::SlabPool;
 
-// Validation wrappers
 void checked_cache_update(
     const c10::intrusive_ptr<Pool>& self,
     const std::vector<int64_t>& sequence_ids,
@@ -25,10 +25,19 @@ void checked_cache_update(
       keys.dim() == 3 || keys.dim() == 4,
       "SlabPool: keys must be 3D [T, KV, D] or 4D [B, S, KV, D]");
   TORCH_CHECK(
-      keys.scalar_type() == at::kBFloat16, "SlabPool: keys must be BFloat16");
+      keys.scalar_type() == self->pool_dtype,
+      "SlabPool: keys dtype (",
+      keys.scalar_type(),
+      ") must match pool dtype (",
+      self->pool_dtype,
+      ")");
   TORCH_CHECK(
-      values.scalar_type() == at::kBFloat16,
-      "SlabPool: values must be BFloat16");
+      values.scalar_type() == self->pool_dtype,
+      "SlabPool: values dtype (",
+      values.scalar_type(),
+      ") must match pool dtype (",
+      self->pool_dtype,
+      ")");
   TORCH_CHECK(
       values.dim() == keys.dim(),
       "SlabPool: values dim (",
@@ -83,6 +92,10 @@ void checked_cache_update(
       n_seq,
       ")");
 
+  if (self->pool_dtype == at::kHalf) {
+    pace::check_fp16_simd_supported("SlabPool::cache_update");
+  }
+
   self->cache_update(sequence_ids, keys, values, token_counts);
 }
 
@@ -95,12 +108,25 @@ at::Tensor checked_attention(
     double scale,
     int64_t sliding_window,
     const at::Tensor& sinks,
-    int64_t chunk_size) {
+    int64_t chunk_size,
+    const at::Tensor& out) {
   TORCH_CHECK(
       query.dim() == 3 || query.dim() == 4,
       "SlabPool: query must be 3D [T, H, D] or 4D [B, S, H, D]");
   TORCH_CHECK(
-      query.scalar_type() == at::kBFloat16, "SlabPool: query must be BFloat16");
+      query.scalar_type() == self->pool_dtype,
+      "SlabPool: query dtype (",
+      query.scalar_type(),
+      ") must match pool dtype (",
+      self->pool_dtype,
+      ")");
+  TORCH_CHECK(
+      query.is_cpu(),
+      "SlabPool: query must be a CPU tensor, got device ",
+      query.device());
+  TORCH_CHECK(
+      query.is_contiguous(),
+      "SlabPool: query must be contiguous so the kernel can read it directly");
 
   const int64_t hd_dim = query.dim() == 4 ? 3 : 2;
   TORCH_CHECK(
@@ -156,6 +182,18 @@ at::Tensor checked_attention(
         ") must match num_q_heads (",
         num_q_heads,
         ")");
+    TORCH_CHECK(
+        sinks.is_cpu(),
+        "SlabPool: sinks must be a CPU tensor, got device ",
+        sinks.device());
+    TORCH_CHECK(
+        sinks.is_contiguous(),
+        "SlabPool: sinks must be contiguous so the kernel can read them "
+        "directly");
+  }
+
+  if (self->pool_dtype == at::kHalf) {
+    pace::check_fp16_simd_supported("SlabPool::attention");
   }
 
   at::Tensor sinks_f32 = sinks;
@@ -171,22 +209,26 @@ at::Tensor checked_attention(
       scale,
       sliding_window,
       sinks_f32,
-      chunk_size);
+      chunk_size,
+      out);
 }
 
 TORCH_LIBRARY_FRAGMENT(pace, m) {
   m.class_<Pool>("SlabPool")
-      .def(torch::init<int64_t, int64_t, int64_t, int64_t>())
+      // Last arg: at::ScalarType (torch.bfloat16 or torch.float16).
+      .def(torch::init<int64_t, int64_t, int64_t, int64_t, at::ScalarType>())
       .def("create_sequence", &Pool::create_sequence)
       .def("remove_sequence", &Pool::remove_sequence)
       .def("truncate_sequence", &Pool::truncate_sequence)
       .def("get_sequence_length", &Pool::get_sequence_length)
       .def("get_free_block_count", &Pool::get_free_block_count)
       .def("cache_update", checked_cache_update)
+      // torch::class_ requires a torch::arg entry for every non-self argument.
       .def(
           "attention",
           checked_attention,
-          /*doc_string=*/"",
+          "Unified attention; pass `out` to write through a "
+          "preallocated contiguous CPU buffer matching pool dtype.",
           {torch::arg("sequence_ids"),
            torch::arg("query"),
            torch::arg("query_lens"),
@@ -194,7 +236,8 @@ TORCH_LIBRARY_FRAGMENT(pace, m) {
            torch::arg("scale"),
            torch::arg("sliding_window"),
            torch::arg("sinks"),
-           torch::arg("chunk_size") = 0})
+           torch::arg("chunk_size") = 0,
+           torch::arg("out") = at::Tensor{}})
       .def("get_block_indices", &Pool::get_block_indices)
       .def("reserve_blocks", &Pool::reserve_blocks)
       .def("assign_prefix_blocks", &Pool::assign_prefix_blocks)
@@ -202,15 +245,16 @@ TORCH_LIBRARY_FRAGMENT(pace, m) {
       .def("retain_blocks", &Pool::retain_blocks)
       .def("release_retained_blocks", &Pool::release_retained_blocks);
   // Pick the largest SlabPool block_size (from {32, 64, 128, 256}) whose
-  // K+V working set for `(num_kv_heads, head_dim)` bf16 fits in 1/4 of
+  // K+V working set for `(num_kv_heads, head_dim, elem_size)` fits in 1/4 of
   // L2. Geometry-only -- no SlabPool state -- so it lives as a free op
   // alongside the class binding. Schema is registered with an inline
   // implementation (CompositeImplicitAutograd) because the op takes
   // only ints (no tensors), and the dispatcher cannot pick a backend
-  // off scalar args alone.
+  // off scalar args alone. elem_size defaults to 2 (bf16/fp16).
   m.def(
-      "slab_autotune_block_size(int num_kv_heads, int head_dim) -> int",
-      pace::kernels::autotune_block_size);
+      "slab_autotune_block_size(int num_kv_heads, int head_dim, int elem_size=2) -> int",
+      static_cast<int64_t (*)(int64_t, int64_t, int64_t)>(
+          pace::kernels::autotune_block_size));
 }
 
 } // namespace

@@ -13,6 +13,7 @@
  *   head_major (default): [num_kv_heads, total_blocks, 2, block_size, head_dim]
  *   block_major:          [total_blocks, num_kv_heads, 2, block_size, head_dim]
  * Input/output layout (BSHD): [batch, seq_len, heads, head_dim]
+ * Element type is pool_dtype: bf16 or fp16 (fp16 requires AVX512_FP16).
  *
  * Natively supports:
  *   - Causal attention (sliding_window=0, sinks empty)
@@ -56,6 +57,7 @@ struct SlabPool : torch::CustomClassHolder {
   int64_t block_size;
   int64_t num_kv_heads;
   int64_t head_dim;
+  at::ScalarType pool_dtype; // at::kBFloat16 (default) or at::kHalf
 
   std::vector<BlockMetadata> blocks;
   std::vector<int64_t> free_list;
@@ -70,20 +72,20 @@ struct SlabPool : torch::CustomClassHolder {
 
   int64_t splitk_max_splits;
 
-  // Pre-allocated Split-K partial buffers (avoids 1MB heap alloc per call)
+  // Pre-allocated Split-K partial buffers (avoids a heap alloc per call)
   std::vector<PartialSoftmax> splitk_partials_buf;
 
   std::mutex pool_mutex;
   std::mutex sequence_mutex;
 
-  // Constructor
+  // dtype: at::kBFloat16 (default) or at::kHalf (requires AVX512_FP16).
   SlabPool(
       int64_t total_blocks,
       int64_t num_kv_heads,
       int64_t head_dim,
-      int64_t block_size);
+      int64_t block_size,
+      at::ScalarType dtype = at::kBFloat16);
 
-  // Sequence management (seq_id assigned by Python SlabPoolManager)
   void create_sequence(int64_t seq_id, int64_t max_seq_len);
   void remove_sequence(int64_t sequence_id);
   void truncate_sequence(int64_t sequence_id, int64_t remove_len);
@@ -101,10 +103,13 @@ struct SlabPool : torch::CustomClassHolder {
 
   // Unified attention: accepts 3D [total_tokens, H, D] (ragged) or
   // 4D [B, S, H, D] (batched). 4D is auto-reshaped to 3D internally.
-  // Per-sequence 4-way dispatch: decode_gqa, decode_head, mtd, BRGeMM prefill.
+  // Per-sequence 5-way dispatch: decode_gqa, decode_head, decode_splitk, mtd,
+  // BRGeMM prefill.
   // sliding_window: 0 = full causal, >0 = window size
   // sinks: empty tensor = no sinks, [num_heads] = sink biases
   // chunk_size: 0 = disabled, >0 = chunked (local) attention window
+  // out: optional contiguous CPU output matching pool_dtype and output
+  //   numel; must not overlap query. Undefined preserves allocate-and-return.
   at::Tensor attention(
       const std::vector<int64_t>& sequence_ids,
       const at::Tensor& query,
@@ -113,9 +118,9 @@ struct SlabPool : torch::CustomClassHolder {
       double scale,
       int64_t sliding_window = 0,
       const at::Tensor& sinks = {},
-      int64_t chunk_size = 0);
+      int64_t chunk_size = 0,
+      const at::Tensor& out = {});
 
-  // Expose physical block indices for a sequence (for prefix caching).
   std::vector<int64_t> get_block_indices(int64_t sequence_id);
 
   // Eagerly allocate blocks (without advancing seq_len) for prefix preinsert.
@@ -141,15 +146,24 @@ struct SlabPool : torch::CustomClassHolder {
   // Returns how many blocks were newly marked.
   int64_t retain_blocks(const std::vector<int64_t>& pool_block_indices);
 
-  // Release previously retained blocks back to the free list.
   void release_retained_blocks(const std::vector<int64_t>& pool_block_indices);
 
  private:
+  template <typename scalar_t>
+  void cache_update_typed(
+      const std::vector<int64_t>& sequence_ids,
+      const at::Tensor& keys,
+      const at::Tensor& values,
+      const std::vector<int64_t>& token_counts);
+
   int64_t allocate_block(int64_t sequence_id, int64_t block_index);
   std::unordered_set<int64_t> retained_blocks_;
 };
 
-int64_t autotune_block_size(int64_t num_kv_heads, int64_t head_dim);
+int64_t autotune_block_size(
+    int64_t num_kv_heads,
+    int64_t head_dim,
+    int64_t elem_size);
 
 } // namespace kernels
 } // namespace pace
